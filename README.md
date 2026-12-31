@@ -6,7 +6,7 @@
 
 [Install](#install) · [Benchmarks](docs/benchmarks.md) · [Configuration](docs/config.md) · [Examples](examples/)
 
-<a href="docs/film/aorta.mp4"><img src="docs/film/preview.webp" alt="A trip through an artery: a clog, then 800,000 readings a second going through" width="720"></a>
+<a href="docs/film/aorta.mp4"><img src="docs/film/preview.webp" alt="A glass heart: your IoT gateway is bleeding. Five test tubes compare data lost, memory and CPU of five gateways, and aorta has the least blood in it each time: 0, 6 MB, 1%. The word aorta fills with blood and does not leak." width="720"></a>
 
 </div>
 
@@ -17,6 +17,7 @@ aorta reads your machines and sensors, reshapes the data and sends it to your cl
 
 - **Speaks machine.** MQTT, Modbus, OPC UA, Sparkplug B, CoAP and HTTP in. Any MQTT broker, HTTP API, ThingsBoard or InfluxDB out.
 - **Loses nothing it confirmed.** Readings go to disk before the device hears "got it", and to the cloud when it is back.
+- **Small.** 6 MB of memory and 1% of a core at 1,000 readings a second.
 - **Everything included.** MQTT broker, disk queue, dashboard and metrics. No runtime, no plugins, no database.
 - **Two-way.** The cloud can write a setpoint or switch a pump.
 - **Secure.** TLS that always checks, client certificates, logins with their own topics.
@@ -30,17 +31,19 @@ aorta reads your machines and sensors, reshapes the data and sends it to your cl
 
 <!-- bench:main -->
 
-| | Lost: outage | Lost: outage + crash | Memory | CPU at 10,000/s | Keeps up with |
-|---|---:|---:|---:|---:|---:|
-| **aorta** | **0** | **0** | **6 MB** | **8% of a core** | **800,000+/s** |
-| Telegraf | 0 | 0 | 201 MB | 50% of a core | 50,000/s |
-| Node-RED | 67% | 68% | 175 MB | 45% of a core | 40,000/s |
-| eKuiper | 0 | 37% | 69 MB | 61% of a core | 40,000/s |
-| ThingsBoard Gateway | 0 | 0.47% | 114 MB | too slow | 4,000/s |
+| | Lost: outage | Lost: outage + crash | Memory | CPU |
+|---|---:|---:|---:|---:|
+| **aorta** | **0** | **0** | **6 MB** | **1% of a core** |
+| Telegraf | 0 | 0 | 201 MB | 6% of a core |
+| Node-RED | 67% | 68% | 175 MB | 12% of a core |
+| eKuiper | 0 | 37% | 69 MB | 7% of a core |
+| ThingsBoard Gateway | 0 | 0.47% | 114 MB | 29% of a core |
 
 <!-- /bench -->
 
-1,000 readings a second, the cloud away for 30 seconds, worst of three runs. The others need a broker, which counts in their memory and CPU. Node-RED with the nodes it comes with. [How it was measured, and how to repeat it](docs/benchmarks.md).
+All at 1,000 readings a second. Losses and memory with the cloud away for 30 seconds, worst of three runs; CPU with the cloud there and no disk queue. The others need a broker, which counts in their memory and CPU. Node-RED with the nodes it comes with. [How it was measured, and how to repeat it](docs/benchmarks.md).
+
+And speed? Few sites need more than this: Rockwell sells its edge gateway for [100 to 10,000 tags](https://rockwellautomation.com/en-gb/docs/factorytalk-edge-gateway/distributed-1-00/ft-edge-gateway-help-ditamap/data-sources/overview/gateway-status.html). aorta has room to spare, up to 800,000 a second on two cores without the disk queue.
 
 ## Install
 

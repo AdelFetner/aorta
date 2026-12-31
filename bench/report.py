@@ -36,7 +36,7 @@ for g in NAMES:
     facts[g] = {
         "runs": (len(of("outage", "lost")), len(of("kill", "lost"))), "outage": max(of("outage", "lost_pct")), "kill": max(of("kill", "lost_pct")),
         "ram": median(of("outage", "rss_mb")), "peak": max(of("outage", "peak_rss_mb") + of("kill", "peak_rss_mb")),
-        "rate": best, "cpu": median(d["cpu_s"] / 4 for d in by[10000]) if 10000 in by else None,
+        "rate": best, "calm": median(d["cpu_s"] / 4 for d in by[1000]), "cpu": median(d["cpu_s"] / 4 for d in by[10000]) if 10000 in by else None,
         "p99": median(d["p99_ms"] for d in by[10000]) if 10000 in by else None,
     }
 
@@ -54,14 +54,14 @@ def table(head, cells):
 
 
 rate = lambda f, g: f"{f['rate']:,}" + ("+" if g == "aorta" else "")
-core = lambda f: f"{100 * f['cpu']:.0f}% of a core" if f["cpu"] is not None else "too slow"
+core = lambda x: f"{100 * x:.0f}% of a core" if x is not None else "too slow"
 p99 = lambda f: f"{f['p99']:.1f} ms" if f["p99"] is not None else "too slow"
 tables = {
-    "main": table(["Lost: outage", "Lost: outage + crash", "Memory", "CPU at 10,000/s", "Keeps up with"],
-                  lambda f, g: [loss(f["outage"]), loss(f["kill"]), mb(f["peak"]), core(f), rate(f, g) + "/s"]),
+    "main": table(["Lost: outage", "Lost: outage + crash", "Memory", "CPU"],
+                  lambda f, g: [loss(f["outage"]), loss(f["kill"]), mb(f["peak"]), core(f["calm"])]),
     "loss": table(["Cloud away", "Cloud away, and a crash"], lambda f, g: [loss(f["outage"]), loss(f["kill"])]),
     "ram": table(["While all is well", "Most, during the outage"], lambda f, g: [mb(f["ram"]), mb(f["peak"])]),
-    "speed": table(["Keeps up with", "p99 latency at 10,000/s", "CPU at 10,000/s"], lambda f, g: [rate(f, g) + "/s", p99(f), core(f)]),
+    "speed": table(["CPU at 1,000/s", "CPU at 10,000/s", "p99 latency at 10,000/s", "Keeps up with"], lambda f, g: [core(f["calm"]), core(f["cpu"]), p99(f), rate(f, g) + "/s"]),
 }
 for page in ("README.md", "docs/benchmarks.md"):
     path = HERE.parent / page

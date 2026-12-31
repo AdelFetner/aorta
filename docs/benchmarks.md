@@ -47,21 +47,21 @@ The most each one used during those tests, at 1,000 readings a second, with its 
 
 ## Speed
 
-Fifty devices, QoS 0, four seconds at each rate, gateway on two cores and load on the other two. Here the buffers of the others are as large as they need. "Keeps up" means that at least 90% comes out during the run and less than 1% is lost.
+Fifty devices, QoS 0, no disk queue, four seconds at each rate, gateway on two cores and load on the other two. Here the buffers of the others are as large as they need. "Keeps up" means that at least 90% comes out during the run and less than 1% is lost.
 
 <!-- bench:speed -->
 
-| | Keeps up with | p99 latency at 10,000/s | CPU at 10,000/s |
-|---|---:|---:|---:|
-| **aorta** | **800,000+/s** | **0.6 ms** | **8% of a core** |
-| Telegraf | 50,000/s | 100.5 ms | 50% of a core |
-| Node-RED | 40,000/s | 36.7 ms | 45% of a core |
-| eKuiper | 40,000/s | 2.6 ms | 61% of a core |
-| ThingsBoard Gateway | 4,000/s | too slow | too slow |
+| | CPU at 1,000/s | CPU at 10,000/s | p99 latency at 10,000/s | Keeps up with |
+|---|---:|---:|---:|---:|
+| **aorta** | **1% of a core** | **8% of a core** | **0.6 ms** | **800,000+/s** |
+| Telegraf | 6% of a core | 50% of a core | 100.5 ms | 50,000/s |
+| Node-RED | 12% of a core | 45% of a core | 36.7 ms | 40,000/s |
+| eKuiper | 7% of a core | 61% of a core | 2.6 ms | 40,000/s |
+| ThingsBoard Gateway | 29% of a core | too slow | too slow | 4,000/s |
 
 <!-- /bench -->
 
-aorta stops where the load generator did. Few plants need this: 2,000 machines with ten values a second each are 20,000 readings. What it buys is a smaller computer, and a queue that empties fast after an outage.
+aorta stops where the load generator did. Few plants need this: 2,000 machines with ten values a second each are 20,000 readings, and Rockwell sells its edge gateway for [100 to 10,000 tags](https://rockwellautomation.com/en-gb/docs/factorytalk-edge-gateway/distributed-1-00/ft-edge-gateway-help-ditamap/data-sources/overview/gateway-status.html). What it buys is a smaller computer, and a queue that empties fast after an outage.
 
 ## Interoperability
 

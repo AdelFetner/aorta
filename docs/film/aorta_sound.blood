@@ -1,108 +1,203 @@
-/// The film's sound, all of it computed: bows, voices, horns, drums and bronze modeled from how
-/// they vibrate, by Bloodshot's ensemble. A heart that struggles, the burst, the rush, and home.
+/// The film's sound, every sample of it computed here: a heart, and very little behind it.
 ///
 /// Build it as the film: copy it into `src/examples/flagship/` of Bloodshot, run
 /// `scripts/bloodshot build aorta_sound`, and then `target/aorta_sound film.wav`.
 namespace bloodshot.aorta_sound
 
-priv const BURST: f64 = 4.6
-priv const PAGE: f64 = 10.4
-priv const TITLE: f64 = 14.0
-priv const END: f64 = 18.0
-/// Two beats a chord at the pace the heart finds once it is free.
-priv const STEP: f64 = 0.725
+priv const RATE: f32 = 48000.0
+priv const END: f32 = 17.6
 
-/// Semitones above A2.
-priv fn pitch(n: i64) -> f64 { 110.0 * std.f64.pow(2.0, n.to_f64() / 12.0) }
+priv fn sin(x: f32) -> f32 { std.f32.sin(x) }
+priv fn exp(x: f32) -> f32 { std.f32.exp(x) }
+priv fn clamp(x: f32, a: f32, b: f32) -> f32 { std.f32.max(a, std.f32.min(b, x)) }
+/// Bends what is too loud instead of cutting it.
+priv fn soft(x: f32) -> f32 { let c = clamp(x, -3.0, 3.0); c * (27.0 + c * c) / (27.0 + 9.0 * c * c) }
+priv fn hz(note: f32) -> f32 { 440.0 * exp((note - 69.0) * 0.05776227) }
 
-priv fn swell(from: f64, crest: f64, to: f64, note: i64, db: f32, pan: f32) -> bloodshot.Swell {
-    bloodshot.Swell { start_s: from, crest_s: crest, end_s: to, hz: pitch(note), level_db: db, pan }
+/// Two channels, and how much of them goes to the room.
+priv struct Bus { left: Vec<f32>, right: Vec<f32>, room: Vec<f32> }
+
+priv fn bus() -> Bus {
+    let n = (END * RATE).to_u64()
+    Bus { left: Vec.filled(n, 0.0), right: Vec.filled(n, 0.0), room: Vec.filled(n, 0.0) }
 }
 
-/// Lub, and a quarter of a second later, dub.
-priv fn heart(mut e: bloodshot.Ensemble, at: f64, db: f32) {
-    e.drum(at, 46.0, 0.55, db)
-    e.drum(at + 0.24, 60.0, 0.34, db - 5.0)
+priv fn put(mut b: Bus, i: u64, x: f32, pan: f32, room: f32) {
+    if i >= b.left.len() { return }
+    b.left[i] += x * (1.0 - std.f32.max(pan, 0.0) * 0.8)
+    b.right[i] += x * (1.0 + std.f32.min(pan, 0.0) * 0.8)
+    b.room[i] += x * room
 }
 
-priv struct Chord { from: f64, to: f64, bass: i64, notes: [i64; 3] }
+/// Noise, the same in every run.
+priv fn hiss(mut seed: u32) -> f32 {
+    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+    (seed >> 8).to_f32() / 8388608.0 - 1.0
+}
 
-priv fn score() -> audio.sfx.Track {
-    let e = bloodshot.Ensemble.new(bloodshot.ms(18_000))
-    // Stuck. Each beat pushes harder, and two bows a semitone apart lean on each other.
-    let k: f32 = 0.0
-    for at in [0.55f64, 1.55, 2.55, 3.55] {
-        heart(mut e, at, -19.0 + k)
-        k += 1.5
+/// A filter with a low, a band and a high output.
+@derive(Copy)
+priv struct Filter { low: f32, band: f32 }
+priv fn pass(mut f: Filter, x: f32, cut: f32, q: f32) -> f32 {
+    let g = clamp(6.2831853 * cut / RATE, 0.0, 0.9)
+    f.low += g * f.band
+    let high = x - f.low - q * f.band
+    f.band += g * high
+    high
+}
+
+/// One sound of the heart, as a stethoscope hears it. It is no blow: valves shut one after the other,
+/// and the blood and the walls around them shiver for a moment, each part at a pitch that stays.
+/// Each part has a pitch, when it is at its loudest, how long it is there, and how loud.
+priv fn shiver(mut b: Bus, mut seed: u32, at: f32, parts: [[f32; 4]], level: f32) {
+    let first = (at * RATE).to_u64()
+    let f = Filter { low: 0.0, band: 0.0 }
+    let last = Filter { low: 0.0, band: 0.0 }
+    let phases: Vec<f32> = []
+    let pitches: Vec<f32> = []
+    // No two beats are the same.
+    for p in parts {
+        phases.push(3.0 * hiss(mut seed))
+        pitches.push(p[0] * (1.0 + 0.035 * hiss(mut seed)))
     }
-    e.bow(swell(0.0, 4.4, 4.62, -24, -21.0, -0.2))
-    e.bow(swell(1.2, 4.5, 4.62, -12, -25.0, 0.3))
-    e.bow(swell(2.4, 4.55, 4.62, -11, -26.0, -0.4))
-    e.sing_part(swell(2.0, 4.5, 4.65, -5, -30.0, 0.1), .Bass, .U, .O)
-
-    // It gives.
-    e.drum(BURST, 38.0, 1.8, -6.0)
-    e.brass(swell(BURST - 0.02, BURST + 0.12, BURST + 1.9, -12, -17.0, 0.0), 7.0, 0.35)
-    e.bronze(swell(BURST, BURST + 0.06, BURST + 3.0, 12, -27.0, 0.3))
-
-    // The rush: A minor, F, C, G.
-    let chords: [Chord; 4] = [
-        Chord { from: BURST + 0.3, to: 7.55, bass: -12, notes: [3, 7, 12] }
-        Chord { from: 7.55, to: PAGE, bass: -16, notes: [3, 8, 12] }
-        Chord { from: PAGE, to: 12.2, bass: -9, notes: [3, 7, 10] }
-        Chord { from: 12.2, to: TITLE, bass: -14, notes: [2, 5, 10] }
-    ]
-    for c in chords {
-        let crest = c.from + 0.55
-        let out = c.to + 0.35
-        e.bow(swell(c.from - 0.1, crest, out, c.bass, -15.0, -0.15))
-        e.bow(swell(c.from, crest, out, c.bass + 12, -19.0, 0.25))
-        e.sing_part(swell(c.from, crest, out, c.notes[0], -19.0, -0.45), .Tenor, .O, .A)
-        e.sing_part(swell(c.from, crest, out, c.notes[1], -20.0, 0.45), .Alto, .O, .A)
-        e.sing_part(swell(c.from, crest, out, c.notes[2], -21.0, 0.0), .Soprano, .O, .A)
+    for i in 0..(0.26 * RATE).to_u64() {
+        let t = i.to_f32() / RATE
+        let x: f32 = 0.0
+        let loud: f32 = 0.0
+        for k in 0..parts.len {
+            let u = (t - parts[k][1]) / parts[k][2]
+            let env = exp(-u * u) * parts[k][3]
+            x += sin(6.2831853 * pitches[k] * t + phases[k]) * env
+            loud += env
+        }
+        // Flesh is not a string: a rustle goes with it.
+        let _ = pass(mut f, hiss(mut seed), 170.0, 0.9)
+        x += (f.band * 1.5 + f.low * 0.8) * loud * 0.55
+        let _ = pass(mut last, soft(1.2 * x), 650.0, 1.3)
+        put(mut b, first + i, last.low * level * clamp(t / 0.006, 0.0, 1.0) * clamp((0.26 - t) / 0.05, 0.0, 1.0), 0.0, 0.06)
     }
-    let at = BURST + STEP * 1.31
-    while at < TITLE - 0.4 {
-        heart(mut e, at, if at > PAGE { -19.0 } else { -16.5 })
-        at += STEP
+}
+
+/// The blood that goes by between the two, and after.
+priv fn flow(mut b: Bus, mut seed: u32, at: f32, long: f32, level: f32) {
+    let first = (at * RATE).to_u64()
+    let f = Filter { low: 0.0, band: 0.0 }
+    let g = Filter { low: 0.0, band: 0.0 }
+    for i in 0..(long * RATE).to_u64() {
+        let u = i.to_f32() / (long * RATE)
+        let _ = pass(mut f, hiss(mut seed), 330.0, 1.0)
+        let _ = pass(mut g, f.band, 480.0, 1.2)
+        let swell = sin(3.1415927 * std.f32.sqrt(u))
+        put(mut b, first + i, g.low * swell * swell * level, 0.0, 0.10)
     }
+}
 
-    // Home: A major, with everyone.
-    e.drum(TITLE, 41.0, 2.0, -8.0)
-    e.brass(swell(TITLE - 0.05, TITLE + 0.35, TITLE + 2.6, -12, -19.0, 0.0), 7.0, 0.15)
-    e.bronze(swell(TITLE, TITLE + 0.1, TITLE + 3.8, 0, -26.0, -0.3))
-    e.bow(swell(TITLE, TITLE + 0.7, END - 0.4, -12, -16.0, -0.2))
-    e.bow(swell(TITLE, TITLE + 0.8, END - 0.4, -5, -20.0, 0.3))
-    e.sing_part(swell(TITLE, TITLE + 0.8, END - 0.3, 4, -19.0, -0.4), .Tenor, .O, .A)
-    e.sing_part(swell(TITLE, TITLE + 0.9, END - 0.3, 7, -20.0, 0.4), .Alto, .O, .A)
-    e.sing_part(swell(TITLE, TITLE + 1.0, END - 0.3, 12, -21.0, 0.0), .Soprano, .O, .A)
-    heart(mut e, TITLE + 1.6, -17.0)
-    heart(mut e, TITLE + 2.7, -21.0)
+/// Lub, long and low, and then dub, short and a little higher.
+priv fn heart(mut b: Bus, at: f32, level: f32) {
+    let seed = (at * 1000.0).to_u32() + 19
+    shiver(mut b, mut seed, at, [[34.0, 0.040, 0.030, 0.35], [47.0, 0.034, 0.024, 0.62], [66.0, 0.030, 0.019, 0.72], [91.0, 0.050, 0.017, 0.72], [128.0, 0.027, 0.012, 0.58], [176.0, 0.052, 0.011, 0.40]], level)
+    shiver(mut b, mut seed, at + 0.27, [[52.0, 0.024, 0.018, 0.42], [78.0, 0.021, 0.014, 0.62], [112.0, 0.030, 0.011, 0.62], [158.0, 0.020, 0.009, 0.50], [214.0, 0.033, 0.008, 0.34]], level * 0.72)
+    flow(mut b, mut seed, at + 0.07, 0.20, level * 0.11)
+    flow(mut b, mut seed, at + 0.34, 0.30, level * 0.06)
+}
 
-    let t = e.hall(1.9, -15.0)
-    t.add_cinema_impact(BURST, 0.9, -12.0)
-    t.whoosh(bloodshot.ms(4560), 1500.0, 300.0, 3200.0, -0.7, 0.7, .Accent)
-    // Glass on every sixteenth while the blood runs, up and down the chord.
-    let i: u64 = 0
-    let when = BURST + STEP * 1.31
-    let walk: [u64; 8] = [0, 1, 2, 1, 2, 0, 1, 2]
-    while when < TITLE - 0.1 {
-        for c in chords {
-            if when >= c.from && when < c.to {
-                let n = c.notes[walk[i % 8]] + 24 + (if i % 8 > 3 { 12 } else { 0 })
-                t.add_harmonic_tick(when, pitch(n), if i % 2 == 0 { -0.5 } else { 0.5 }, if i % 4 == 0 { -27.0 } else { -31.0 })
+/// A soft chord that comes and goes like breath.
+priv fn breath(mut b: Bus, at: f32, long: f32, notes: [f32], level: f32) {
+    let first = (at * RATE).to_u64()
+    for k in 0..notes.len { for side in [-1.0f32, 1.0] {
+        let f = Filter { low: 0.0, band: 0.0 }
+        let g = Filter { low: 0.0, band: 0.0 }
+        let p = hz(notes[k] + side * 0.05)
+        let turn: f32 = 0.31 * k.to_f32() + 0.17 * side + 0.2
+        for i in 0..(long * RATE).to_u64() {
+            let t = i.to_f32() / RATE
+            turn += p / RATE
+            if turn >= 1.0 { turn -= 1.0 }
+            let _ = pass(mut f, 2.0 * turn - 1.0, 420.0 + 110.0 * sin(0.9 * t + k.to_f32()), 1.2)
+            let _ = pass(mut g, f.low, 700.0, 1.2)
+            let u = clamp(t / 1.3, 0.0, 1.0) * clamp((long - t) / 1.3, 0.0, 1.0)
+            put(mut b, first + i, g.low * u * u * (3.0 - 2.0 * u) * level, side * 0.8, 0.8)
+        }
+    } }
+}
+
+/// One far note, as from a piano in another room.
+priv fn far(mut b: Bus, at: f32, note: f32, level: f32) {
+    let first = (at * RATE).to_u64()
+    let p = hz(note)
+    for i in 0..(2.6 * RATE).to_u64() {
+        let t = i.to_f32() / RATE
+        let x = sin(6.2831853 * p * t) * exp(-t / 0.75) + 0.22 * sin(6.2831853 * p * 2.001 * t) * exp(-t / 0.35)
+        put(mut b, first + i, x * std.f32.min(t / 0.018, 1.0) * clamp((2.6 - t) / 0.4, 0.0, 1.0) * level, 0.15, 1.2)
+    }
+}
+
+/// A room: eight echoes that never meet, and two that blur them.
+priv fn room(send: [f32], size: f32, back: f32) -> (Vec<f32>, Vec<f32>) {
+    let out: Vec<Vec<f32>> = []
+    for side in 0..2u64 {
+        let sum: Vec<f32> = Vec.filled(send.len, 0.0)
+        for d in [1557u64, 1617, 1491, 1422, 1277, 1356, 1188, 1116] {
+            let n = (d.to_f32() * size).to_u64() + side * 23
+            let line: Vec<f32> = Vec.filled(n, 0.0)
+            let dull: f32 = 0.0
+            for i in 0..send.len {
+                let y = line[i % n]
+                dull = y * 0.72 + dull * 0.28
+                line[i % n] = send[i] + dull * back
+                sum[i] += y * 0.125
             }
         }
-        when += STEP / 4.0
-        i += 1
+        for d in [556u64, 225] {
+            let n = d + side * 23
+            let line: Vec<f32> = Vec.filled(n, 0.0)
+            for i in 0..send.len {
+                let y = line[i % n]
+                let x = sum[i]
+                line[i % n] = x + y * 0.5
+                sum[i] = y - x * 0.5
+            }
+        }
+        out.push(move sum)
     }
-    t
+    (out[0].clone(), out[1].clone())
+}
+
+priv fn song() -> audio.Buffer {
+    let beats = bus()
+    let bed = bus()
+    // Loud at first, then at rest; a little fuller on each cut.
+    for (at, level) in [
+        (0.0f32, 1.0f32), (0.9, 0.86), (1.6, 0.86), (2.2, 0.74), (3.15, 0.46), (4.1, 0.46), (5.05, 0.46), (6.0, 0.70), (7.0, 0.46), (8.0, 0.46)
+        (9.0, 0.70), (10.0, 0.46), (11.0, 0.46), (12.0, 0.84), (12.9, 0.60), (14.0, 0.74), (14.9, 0.56), (15.8, 0.50), (16.7, 0.44)
+    ] { heart(mut beats, at, level) }
+
+    // Four chords that melt into each other, and a few notes.
+    breath(mut bed, 0.6, 5.9, [41.0, 48.0, 56.0, 63.0], 0.0135)
+    breath(mut bed, 5.1, 4.8, [37.0, 49.0, 56.0, 60.0], 0.0135)
+    breath(mut bed, 8.4, 4.6, [44.0, 51.0, 58.0, 60.0], 0.0135)
+    breath(mut bed, 11.4, 6.1, [44.0, 51.0, 60.0, 63.0], 0.017)
+    for (at, note) in [(3.2f32, 72.0f32), (7.0, 68.0), (10.0, 70.0), (12.0, 75.0), (14.0, 72.0), (15.8, 68.0)] { far(mut bed, at, note, 0.0055) }
+
+    let n = beats.left.len()
+    let send: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n { send[i] = beats.room[i] + bed.room[i] }
+    let (wet_left, wet_right) = room(send.view_of(), 1.4, 0.84)
+    let out = audio.Buffer.silent(48000, n)
+    let left = Filter { low: 0.0, band: 0.0 }
+    let right = Filter { low: 0.0, band: 0.0 }
+    for i in 0..n {
+        let fade = clamp((END - i.to_f32() / RATE) / 0.6, 0.0, 1.0)
+        out.samples[i * 2] = 0.80 * soft(1.15 * pass(mut left, beats.left[i] + bed.left[i] + wet_left[i], 26.0, 1.3)) * fade
+        out.samples[i * 2 + 1] = 0.80 * soft(1.15 * pass(mut right, beats.right[i] + bed.right[i] + wet_right[i], 26.0, 1.3)) * fade
+    }
+    out
 }
 
 priv fn write() needs { std.sys.Fs, std.sys.Env } fails { bloodshot.Error } {
     let args = std.os.args()
     let path = if args.len() > 0 { args[args.len() - 1].clone() } else { "film.wav" }
-    bloodshot.write_wav_i24(path, score().master_clean(-15.0, -1.5))?
+    bloodshot.write_wav_i24(path, song())?
 }
 
 pub fn main() -> u8 {
