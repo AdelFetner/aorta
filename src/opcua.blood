@@ -1,8 +1,8 @@
 /// OPC UA over its binary protocol: opens a session with one server, subscribes to nodes, and turns
 /// their changes into JSON readings. Writes nodes on command.
 ///
-/// A pure state machine, like the broker and the uplinks. Messages are neither signed nor encrypted
-/// (security policy None), so this belongs on a trusted network.
+/// A pure state machine, like the broker and the uplinks. Messages go in the clear, signed, or signed
+/// and encrypted (security policy Basic256Sha256).
 namespace aorta.opcua
 
 @derive(Eq)
@@ -41,7 +41,26 @@ pub struct Config {
     pub topic: str
     pub nodes: Vec<Node>
     pub timeout_ms: u64 = 10_000
+    pub mode: Mode = .Clear
+    /// SHA-256 of the server's certificate, or empty if nobody has said which one to expect.
+    pub fingerprint: Vec<u8> = []
+    /// Our certificate as DER and its key as PEM. Only for signing.
+    pub cert: Vec<u8> = []
+    pub key: Vec<u8> = []
+    /// Where those two are, for whoever loads them.
+    pub cert_file: str = ""
+    pub key_file: str = ""
 }
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Clear
+    Sign
+    Encrypt
+}
+
+/// As the protocol numbers them.
+priv fn Mode.code(m: Mode) -> u32 { match m { .Clear => 1, .Sign => 2, .Encrypt => 3 } }
 
 /// `ns=2;s=Machine.Temperature`, `i=2258`, `ns=1;g=...` or `ns=1;b=...`.
 pub fn NodeId.parse(text: str) -> Option<NodeId> {
@@ -84,7 +103,7 @@ priv fn guid_bytes(text: str) -> Option<Vec<u8>> {
     .Some([raw[k] for k in GUID_ORDER])
 }
 
-priv fn hex_bytes(text: str) -> Vec<u8> fails { std.Malformed } {
+pub fn hex_bytes(text: str) -> Vec<u8> fails { std.Malformed } {
     let out = std.bytes.Bytes.new()
     let _ = out.push_hex_decoded(text)?
     out.into_vec()
@@ -323,6 +342,7 @@ priv fn data_value(b: [u8], mut r: Reader, depth: u64, mut out: std.bytes.Bytes)
 // Numbers of the binary encodings of requests and responses.
 priv const OPEN_CHANNEL: u32 = 446
 priv const CLOSE_CHANNEL: u32 = 452
+priv const GET_ENDPOINTS: u32 = 428
 priv const CREATE_SESSION: u32 = 461
 priv const ACTIVATE_SESSION: u32 = 467
 priv const CLOSE_SESSION: u32 = 473
@@ -334,15 +354,24 @@ priv const PUBLISH: u32 = 826
 priv const RESPONSE: u32 = 3
 
 priv const POLICY_NONE: str = "http://opcfoundation.org/UA/SecurityPolicy#None"
+priv const POLICY_SHA256: str = "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256"
+/// Policies that encrypt a password the way we can: RSA-OAEP with SHA-1.
+priv const OAEP: [str; 3] = [POLICY_SHA256, "http://opcfoundation.org/UA/SecurityPolicy#Aes128_Sha256_RsaOaep", "http://opcfoundation.org/UA/SecurityPolicy#Basic256"]
+/// The name in our certificate, which has to be the one we introduce ourselves with.
+pub const URI: str = "urn:aorta:gateway"
 priv const CHANNEL_MS: u32 = 3_600_000
 priv const MAX_MESSAGE: u64 = 16_777_216
 /// Publish requests kept waiting at the server, so that it can always answer.
 priv const WAITING: u64 = 2
+/// Nodes in one request.
+priv const ITEMS: u64 = 100
 
 @derive(Copy, Eq, Show)
 priv enum Phase {
     Hello
     Channel
+    /// Asking for the server's certificate, on a connection that is only for that.
+    Endpoints
     Session
     Activate
     Subscribe
@@ -352,6 +381,9 @@ priv enum Phase {
 
 /// What a write in progress belongs to.
 priv struct Write { request: u32, name: str }
+
+/// The keys of one token of a secure channel.
+priv struct Token { id: u32, ours: aorta.uacrypt.Keys, theirs: aorta.uacrypt.Keys }
 
 pub struct Client {
     pub cfg: Config
@@ -386,7 +418,24 @@ pub struct Client {
     /// The type each node was last seen with, which writes have to match.
     priv types: Vec<u8> = []
     priv pending: Vec<Write> = []
+    /// The server's certificate, once it was compared with the fingerprint.
+    priv server_cert: Vec<u8> = []
+    /// Set when the connection ends on purpose, to start another one right away.
+    priv again: bool = false
+    /// The newest token's keys and the ones before, which the server may still use for a moment.
+    priv tokens: Vec<Token> = []
+    priv nonce: Vec<u8> = []
+    /// Where the encrypted part of the message being written starts.
+    priv inner: u64 = 0
+    /// The number of the last message from the server.
+    priv heard_number: Option<u32> = .None
+    /// How many nodes the server watches already.
+    priv items: u64 = 0
+    priv watched: u64 = 0
 }
+
+/// Whether this connection is protected. The one that fetches the certificate is not.
+priv fn secure(c: Client) -> bool { !(c.cfg.mode is .Clear) && !c.server_cert.is_empty() }
 
 pub fn Client.new(move cfg: Config) -> Client {
     let types: Vec<u8> = [0 for _ in cfg.nodes]
@@ -429,6 +478,9 @@ pub fn Client.connected(mut c: Client, now: u64) {
     c.request = 0
     c.auth = [0, 0]
     c.acks.clear()
+    c.tokens.clear()
+    c.heard_number = .None
+    c.items = 0
     c.renew_at = std.u64.MAX
     // HEL: protocol version 0, buffer sizes, no limits on what we take, and the address.
     c.tx.push_bytes("HELF")
@@ -438,6 +490,18 @@ pub fn Client.connected(mut c: Client, now: u64) {
 }
 
 pub fn Client.lost(mut c: Client, why: str, now: u64) {
+    c.tokens.clear()
+    if c.again {
+        c.again = false
+        c.state = .Down
+        c.rx.clear()
+        c.tx.clear()
+        c.sent = 0
+        c.retry_at = now
+        return
+    }
+    // It may have a new certificate, which then has to match the fingerprint again.
+    if !(c.phase is .Running) { c.server_cert.clear() }
     c.state = .Down
     c.error = why.clone()
     c.errors += 1
@@ -450,7 +514,7 @@ pub fn Client.lost(mut c: Client, why: str, now: u64) {
 }
 
 /// Notices a server that went away, and renews the channel in time.
-pub fn Client.step(mut c: Client, now: u64, wall_ms: u64) fails { aorta.modbus.Broken } {
+pub fn Client.step(mut c: Client, now: u64, wall_ms: u64) needs { aorta.uacrypt.Native } fails { aorta.modbus.Broken } {
     c.wall_ms = wall_ms
     let late = "no answer within ${c.cfg.timeout_ms / 1000} s"
     match c.state {
@@ -459,7 +523,7 @@ pub fn Client.step(mut c: Client, now: u64, wall_ms: u64) fails { aorta.modbus.B
             if now >= c.heard_ms + c.keep_alive_ms { fail aorta.modbus.Broken { why: "the server went silent" } }
             if now >= c.renew_at {
                 c.renew_at = std.u64.MAX
-                open_channel(mut c, 1)
+                open_channel(mut c, 1) catch { aorta.uacrypt.Bad {} => fail aorta.modbus.Broken { why: "cannot renew the secure channel" } }
             }
         }
         _ => { if now >= c.since_ms + c.cfg.timeout_ms { fail aorta.modbus.Broken { why: move late } } }
@@ -467,18 +531,21 @@ pub fn Client.step(mut c: Client, now: u64, wall_ms: u64) fails { aorta.modbus.B
 }
 
 /// Starts a message and answers where it begins. [[seal]] ends it.
-priv fn start(mut c: Client, kind: str, service: u32) -> u64 {
+priv fn start(mut c: Client, kind: str, service: u32) -> u64 needs { aorta.uacrypt.Native } fails { aorta.uacrypt.Bad } {
     let at = c.tx.len()
     c.tx.push_str(kind)
     c.tx.push_u32_le(0)
     c.tx.push_u32_le(c.channel)
-    if kind == "OPNF" {
+    if kind != "OPNF" { c.tx.push_u32_le(c.token) } else if secure(c) {
+        put_text(mut c.tx, POLICY_SHA256)
+        put_text(mut c.tx, c.cfg.cert)
+        put_text(mut c.tx, aorta.uacrypt.thumbprint(c.server_cert)?)
+    } else {
         put_text(mut c.tx, POLICY_NONE)
         put_null(mut c.tx)
         put_null(mut c.tx)
-    } else {
-        c.tx.push_u32_le(c.token)
     }
+    c.inner = c.tx.len()
     c.sequence = c.sequence.wrapping_add(1)
     c.request = c.request.wrapping_add(1)
     c.tx.push_u32_le(c.sequence)
@@ -497,27 +564,121 @@ priv fn start(mut c: Client, kind: str, service: u32) -> u64 {
     at
 }
 
-priv fn seal(mut c: Client, at: u64) { c.tx.put_u32_le(at + 4, (c.tx.len() - at).to_u32()) }
+/// Fills in the size, and signs and encrypts what the mode asks for.
+priv fn seal(mut c: Client, at: u64) needs { aorta.uacrypt.Native } fails { aorta.uacrypt.Bad } {
+    if !secure(c) {
+        c.tx.put_u32_le(at + 4, (c.tx.len() - at).to_u32())
+        return
+    }
+    if c.tx.byte(at).eq('O') {
+        // Opening a channel is always signed and encrypted, with the certificates' own keys.
+        let theirs = aorta.uacrypt.size(c.server_cert)?
+        let ours = aorta.uacrypt.size(c.cfg.cert)?
+        let extra: u64 = if theirs > 256 { 1 } else { 0 }
+        let step = theirs - 42
+        let pad = (step - (c.tx.len() - c.inner + 1 + extra + ours) % step) % step
+        for _ in 0..pad + 1 { c.tx.push_byte((pad & 0xff).to_u8()) }
+        if extra == 1 { c.tx.push_byte((pad >> 8).to_u8()) }
+        let blocks = (c.tx.len() - c.inner + ours) / step
+        c.tx.put_u32_le(at + 4, (c.inner - at + blocks * theirs).to_u32())
+        c.tx.push_bytes(aorta.uacrypt.sign(c.cfg.key, c.tx.view_range(at, c.tx.len()))?)
+        let closed = aorta.uacrypt.seal(c.server_cert, c.tx.view_range(c.inner, c.tx.len()))?
+        c.tx.truncate(c.inner)
+        c.tx.push_bytes(closed)
+        return
+    }
+    if c.cfg.mode is .Encrypt {
+        let pad = (16 - (c.tx.len() - c.inner + 1 + 32) % 16) % 16
+        for _ in 0..pad + 1 { c.tx.push_byte(pad.to_u8()) }
+    }
+    c.tx.put_u32_le(at + 4, (c.tx.len() - at + 32).to_u32())
+    let k = c.tokens.len()
+    if k == 0 { fail aorta.uacrypt.Bad {} }
+    c.tx.push_bytes(c.tokens[k - 1].ours.mac(c.tx.view_range(at, c.tx.len()))?)
+    if c.cfg.mode is .Encrypt {
+        let closed = c.tokens[k - 1].ours.encrypt(c.tx.view_range(c.inner, c.tx.len()))?
+        c.tx.truncate(c.inner)
+        c.tx.push_bytes(closed)
+    }
+}
+
+/// Undoes what the server did to a chunk: answers what is inside, from the sequence number on.
+/// `r` is past the channel id of an opening message, or past the token of any other.
+priv fn unseal(mut c: Client, b: [u8], mut r: Reader) -> Vec<u8> needs { aorta.uacrypt.Native } fails { Bad, aorta.uacrypt.Bad } {
+    let opening = b[0] == 'O'
+    if opening {
+        let policy = text_at(b, mut r)?
+        let cert = text_at(b, mut r)?
+        let _ = text_at(b, mut r)?
+        if !policy.eq(if secure(c) { POLICY_SHA256 } else { POLICY_NONE }) { fail Bad {} }
+        if secure(c) && !cert.eq(c.server_cert) { fail aorta.uacrypt.Bad {} }
+    }
+    if !secure(c) { return b[r.at..].to_vec() }
+    let plain: Vec<u8> = []
+    let mac: u64 = 32
+    let token: u64 = 0
+    if opening {
+        plain = aorta.uacrypt.unseal(c.cfg.key, b[r.at..])?
+        mac = aorta.uacrypt.size(c.server_cert)?
+    } else {
+        let id = std.bytes.load_u32_le(b, 12)
+        token = c.tokens.len()
+        for i in 0..c.tokens.len() { if c.tokens[i].id == id { token = i } }
+        if token == c.tokens.len() { fail aorta.uacrypt.Bad {} }
+        plain = if c.cfg.mode is .Encrypt { c.tokens[token].theirs.decrypt(b[r.at..])? } else { b[r.at..].to_vec() }
+    }
+    if plain.len() < mac + 8 { fail aorta.uacrypt.Bad {} }
+    let end = plain.len() - mac
+    let signed = b[..r.at].to_vec()
+    signed.push_bytes(plain[..end])
+    if opening { aorta.uacrypt.verify(c.server_cert, signed, plain[end..])? } else { c.tokens[token].theirs.check(signed, plain[end..])? }
+    if opening || c.cfg.mode is .Encrypt {
+        // Keys over 2048 bits need padding that one byte cannot count.
+        let wide = opening && aorta.uacrypt.size(c.cfg.cert)? > 256
+        let pad = if wide { plain[end - 1].to_u64() * 256 + plain[end - 2].to_u64() + 2 } else { plain[end - 1].to_u64() + 1 }
+        if pad + 8 > end { fail aorta.uacrypt.Bad {} }
+        end -= pad
+    }
+    plain.truncate(end)
+    // Numbers go up one by one, so that nobody can repeat or leave out a message.
+    let number = std.bytes.load_u32_le(plain, 0)
+    if c.heard_number is .Some(last) {
+        if number != last.wrapping_add(1) && !(last >= 4_294_966_271 && number < 1024) { fail aorta.uacrypt.Bad {} }
+    }
+    c.heard_number = .Some(number)
+    plain
+}
 
 /// `renew` is 0 for a new channel and 1 to extend the one that is open.
-priv fn open_channel(mut c: Client, renew: u32) {
+priv fn open_channel(mut c: Client, renew: u32) needs { aorta.uacrypt.Native } fails { aorta.uacrypt.Bad } {
     // The channel exists before any session, and does not name one.
     let auth = std.mem.replace(mut c.auth, [0, 0])
-    let at = start(mut c, "OPNF", OPEN_CHANNEL)
+    let at = start(mut c, "OPNF", OPEN_CHANNEL)?
     c.auth = move auth
     c.tx.push_u32_le(0)
     c.tx.push_u32_le(renew)
-    c.tx.push_u32_le(1) // neither signed nor encrypted
-    put_null(mut c.tx)
+    c.tx.push_u32_le(if secure(c) { c.cfg.mode.code() } else { 1 })
+    if secure(c) {
+        c.nonce = aorta.uacrypt.random(32)?
+        put_text(mut c.tx, c.nonce)
+    } else { put_null(mut c.tx) }
     c.tx.push_u32_le(CHANNEL_MS)
-    seal(mut c, at)
+    seal(mut c, at)?
+}
+
+priv fn get_endpoints(mut c: Client) needs { aorta.uacrypt.Native } fails { aorta.uacrypt.Bad } {
+    let at = start(mut c, "MSGF", GET_ENDPOINTS)?
+    put_text(mut c.tx, c.cfg.url)
+    c.tx.push_u32_le(0)
+    c.tx.push_u32_le(0)
+    seal(mut c, at)?
 }
 
 priv fn push_f64_le(mut out: std.bytes.Bytes, v: f64) { out.push_u64_le(v.to_bits()) }
 
-priv fn create_session(mut c: Client) {
-    let at = start(mut c, "MSGF", CREATE_SESSION)
-    put_text(mut c.tx, "urn:aorta:gateway")
+priv fn create_session(mut c: Client) needs { aorta.uacrypt.Native } fails { aorta.uacrypt.Bad } {
+    let at = start(mut c, "MSGF", CREATE_SESSION)?
+    put_text(mut c.tx, URI)
     put_text(mut c.tx, "urn:aorta")
     c.tx.push_byte(2) // a name without a language
     put_text(mut c.tx, "aorta")
@@ -528,37 +689,54 @@ priv fn create_session(mut c: Client) {
     put_null(mut c.tx)
     put_text(mut c.tx, c.cfg.url)
     put_text(mut c.tx, "aorta ${c.cfg.name}")
-    // Some servers insist on a nonce even when nothing is signed. It protects nothing here.
-    put_text(mut c.tx, std.bytes.Bytes.zeroed(32))
-    put_null(mut c.tx)
+    // Some servers insist on a nonce even when nothing is signed.
+    put_text(mut c.tx, aorta.uacrypt.random(32)?)
+    if secure(c) { put_text(mut c.tx, c.cfg.cert) } else { put_null(mut c.tx) }
     push_f64_le(mut c.tx, 120_000.0)
     c.tx.push_u32_le(0)
-    seal(mut c, at)
+    seal(mut c, at)?
 }
 
-priv fn activate(mut c: Client, policy: [u8]) {
-    let at = start(mut c, "MSGF", ACTIVATE_SESSION)
-    put_null(mut c.tx)
-    put_null(mut c.tx)
+/// Logs in. `nonce` and `cert` are what the server sent with the session.
+priv fn activate(mut c: Client, login: Login, nonce: [u8], cert: [u8]) needs { aorta.uacrypt.Native } fails { aorta.uacrypt.Bad } {
+    let at = start(mut c, "MSGF", ACTIVATE_SESSION)?
+    if secure(c) {
+        let proof = cert.to_vec()
+        proof.push_bytes(nonce)
+        put_text(mut c.tx, "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256")
+        put_text(mut c.tx, aorta.uacrypt.sign(c.cfg.key, proof)?)
+    } else {
+        put_null(mut c.tx)
+        put_null(mut c.tx)
+    }
     c.tx.push_u32_le(0)
     c.tx.push_u32_le(0)
     let token = std.bytes.Bytes.new()
-    put_text(mut token, policy)
+    put_text(mut token, login.policy)
     if !c.cfg.user.is_empty() {
         put_text(mut token, c.cfg.user)
-        put_text(mut token, c.cfg.password)
-        put_null(mut token)
+        if login.seal {
+            let secret = std.bytes.Bytes.new()
+            secret.push_u32_le((c.cfg.password.len() + nonce.len()).to_u32())
+            secret.push_str(c.cfg.password)
+            secret.push_bytes(nonce)
+            put_text(mut token, aorta.uacrypt.seal(cert, secret)?)
+            put_text(mut token, "http://www.w3.org/2001/04/xmlenc#rsa-oaep")
+        } else {
+            put_text(mut token, c.cfg.password)
+            put_null(mut token)
+        }
     }
     put_number(mut c.tx, 0, if c.cfg.user.is_empty() { 321 } else { 324 })
     c.tx.push_byte(1)
     put_text(mut c.tx, token)
     put_null(mut c.tx)
     put_null(mut c.tx)
-    seal(mut c, at)
+    seal(mut c, at)?
 }
 
-priv fn create_subscription(mut c: Client) {
-    let at = start(mut c, "MSGF", CREATE_SUBSCRIPTION)
+priv fn create_subscription(mut c: Client) needs { aorta.uacrypt.Native } fails { aorta.uacrypt.Bad } {
+    let at = start(mut c, "MSGF", CREATE_SUBSCRIPTION)?
     push_f64_le(mut c.tx, c.cfg.every_ms.to_f64())
     // It says something at least every ten seconds or so, and dies when we are gone for a minute.
     let quiet = std.num.max<u64>(10_000 / c.cfg.every_ms, 1)
@@ -567,15 +745,17 @@ priv fn create_subscription(mut c: Client) {
     c.tx.push_u32_le(0)
     c.tx.push_byte(1)
     c.tx.push_byte(0)
-    seal(mut c, at)
+    seal(mut c, at)?
 }
 
-priv fn create_items(mut c: Client) {
-    let at = start(mut c, "MSGF", CREATE_ITEMS)
+priv fn create_items(mut c: Client) needs { aorta.uacrypt.Native } fails { aorta.uacrypt.Bad } {
+    let at = start(mut c, "MSGF", CREATE_ITEMS)?
     c.tx.push_u32_le(c.subscription)
     c.tx.push_u32_le(2)
-    c.tx.push_u32_le(c.cfg.nodes.len().to_u32())
-    for i in 0..c.cfg.nodes.len() {
+    // In small portions: servers limit both the size of a message and the nodes in it.
+    let to = std.num.min<u64>(c.items + ITEMS, c.cfg.nodes.len())
+    c.tx.push_u32_le((to - c.items).to_u32())
+    for i in c.items..to {
         put_node(mut c.tx, c.cfg.nodes[i].id)
         c.tx.push_u32_le(13) // its value
         put_null(mut c.tx)
@@ -588,31 +768,35 @@ priv fn create_items(mut c: Client) {
         c.tx.push_u32_le(1) // the newest value is enough
         c.tx.push_byte(1)
     }
-    seal(mut c, at)
+    seal(mut c, at)?
 }
 
-priv fn publish(mut c: Client) {
-    let at = start(mut c, "MSGF", PUBLISH)
+priv fn publish(mut c: Client) needs { aorta.uacrypt.Native } fails { aorta.uacrypt.Bad } {
+    let at = start(mut c, "MSGF", PUBLISH)?
     let acks = std.mem.take(mut c.acks)
     c.tx.push_u32_le(acks.len().to_u32())
     for n in acks {
         c.tx.push_u32_le(c.subscription)
         c.tx.push_u32_le(n)
     }
-    seal(mut c, at)
+    seal(mut c, at)?
 }
 
 /// Says goodbye, so that the server frees the session at once.
-pub fn Client.goodbye(mut c: Client) {
-    if c.state is .Down | .Dialing || c.phase is .Hello | .Channel | .Session { return }
-    let at = start(mut c, "MSGF", CLOSE_SESSION)
-    c.tx.push_byte(1)
-    seal(mut c, at)
-    let end = start(mut c, "CLOF", CLOSE_CHANNEL)
-    seal(mut c, end)
+pub fn Client.goodbye(mut c: Client) needs { aorta.uacrypt.Native } {
+    if c.state is .Down | .Dialing || c.phase is .Hello | .Channel | .Endpoints | .Session { return }
+    if (try close_session(mut c)) is .Err(_) { c.tx.clear() }
 }
 
-pub fn Client.input(mut c: Client, now: u64) fails { aorta.modbus.Broken } {
+priv fn close_session(mut c: Client) needs { aorta.uacrypt.Native } fails { aorta.uacrypt.Bad } {
+    let at = start(mut c, "MSGF", CLOSE_SESSION)?
+    c.tx.push_byte(1)
+    seal(mut c, at)?
+    let end = start(mut c, "CLOF", CLOSE_CHANNEL)?
+    seal(mut c, end)?
+}
+
+pub fn Client.input(mut c: Client, now: u64) needs { aorta.uacrypt.Native } fails { aorta.modbus.Broken } {
     c.heard_ms = now
     let rx = std.mem.take(mut c.rx)
     let at: u64 = 0
@@ -630,14 +814,14 @@ pub fn Client.input(mut c: Client, now: u64) fails { aorta.modbus.Broken } {
     if r is .Err(e) { fail e }
 }
 
-priv fn chunk(mut c: Client, b: [u8], now: u64) fails { aorta.modbus.Broken } {
+priv fn chunk(mut c: Client, b: [u8], now: u64) needs { aorta.uacrypt.Native } fails { aorta.modbus.Broken } {
     let kind = b[0..3]
     let r = Reader { at: 8, end: b.len() }
     try {
         if kind.eq("ACK") {
             if !(c.phase is .Hello) { fail Bad {} }
             c.phase = .Channel
-            open_channel(mut c, 0)
+            open_channel(mut c, 0)?
             return
         }
         if kind.eq("ERR") {
@@ -646,26 +830,29 @@ priv fn chunk(mut c: Client, b: [u8], now: u64) fails { aorta.modbus.Broken } {
             fail aorta.modbus.Broken { why: "the server gave up: ${meaning(status)}${if why.is_empty() { "" } else { ", $why" }}" }
         }
         if kind.eq("OPN") {
+            // Only as an answer: at the start, or when we renew.
+            if !(c.phase is .Channel | .Running) { fail Bad {} }
             let _ = u32_at(b, mut r)?
-            for _ in 0..3 { let _ = text_at(b, mut r)? }
         } else if kind.eq("MSG") {
             let _ = skip(mut r, 8)?
         } else {
             fail Bad {}
         }
-        let _ = u32_at(b, mut r)?
-        let request = u32_at(b, mut r)?
+        let inside = unseal(mut c, b, mut r)?
+        if inside.len() < 8 { fail Bad {} }
+        let request = std.bytes.load_u32_le(inside, 4)
+        let body = inside.view_of()[8..]
         match b[3] {
             'F' => {
-                if c.parts.is_empty() { message(mut c, b[r.at..], request, now)? } else {
+                if c.parts.is_empty() { message(mut c, body, request, now)? } else {
                     let whole = std.mem.take(mut c.parts)
-                    whole.push_bytes(b[r.at..])
+                    whole.push_bytes(body)
                     message(mut c, whole, request, now)?
                 }
             }
             'C' => {
                 if c.parts.len() + b.len() > MAX_MESSAGE { fail Bad {} }
-                c.parts.push_bytes(b[r.at..])
+                c.parts.push_bytes(body)
             }
             // The server changed its mind halfway.
             'A' => c.parts.clear()
@@ -673,6 +860,7 @@ priv fn chunk(mut c: Client, b: [u8], now: u64) fails { aorta.modbus.Broken } {
         }
     } catch {
         Bad {} => fail aorta.modbus.Broken { why: "the server sent something that is not OPC UA" }
+        aorta.uacrypt.Bad {} => fail aorta.modbus.Broken { why: "a signature or a key is wrong, so this may not be the server it says it is" }
         aorta.modbus.Broken { why } => fail aorta.modbus.Broken { why }
     }
 }
@@ -680,7 +868,7 @@ priv fn chunk(mut c: Client, b: [u8], now: u64) fails { aorta.modbus.Broken } {
 priv fn is_bad(status: u32) -> bool { status >= 0x8000_0000 }
 
 /// Handles one whole response.
-priv fn message(mut c: Client, b: [u8], request: u32, now: u64) fails { Bad, aorta.modbus.Broken } {
+priv fn message(mut c: Client, b: [u8], request: u32, now: u64) needs { aorta.uacrypt.Native } fails { Bad, aorta.uacrypt.Bad, aorta.modbus.Broken } {
     let r = Reader { at: 0, end: b.len() }
     let kind = node_at(b, mut r)?
     let status = header_at(b, mut r)?
@@ -706,11 +894,31 @@ priv fn message(mut c: Client, b: [u8], request: u32, now: u64) fails { Bad, aor
             c.token = u32_at(b, mut r)?
             let _ = skip(mut r, 8)?
             let life = u32_at(b, mut r)?.to_u64()
+            if secure(c) {
+                let nonce = text_at(b, mut r)?
+                if nonce.len() < 32 || c.nonce.is_empty() { fail aorta.uacrypt.Bad {} }
+                if c.tokens.len() > 1 { let _ = try c.tokens.remove(0) }
+                c.tokens.push(Token { id: c.token, ours: aorta.uacrypt.Keys.derive(nonce, c.nonce)?, theirs: aorta.uacrypt.Keys.derive(c.nonce, nonce)? })
+                c.nonce.clear()
+            }
             c.renew_at = now + std.num.max<u64>(life * 3 / 4, 1000)
             if c.phase is .Channel {
-                c.phase = .Session
-                create_session(mut c)
+                if !(c.cfg.mode is .Clear) && !secure(c) {
+                    c.phase = .Endpoints
+                    get_endpoints(mut c)?
+                } else {
+                    c.phase = .Session
+                    create_session(mut c)?
+                }
             }
+        }
+        431 => { // what the server offers
+            if !(c.phase is .Endpoints) { fail Bad {} }
+            let cert = choose(c, b, mut r)?.cert
+            recognize(c, cert)?
+            c.server_cert = move cert
+            c.again = true
+            fail aorta.modbus.Broken { why: "connecting again, now that the certificate is known" }
         }
         464 => { // there is a session
             if !(c.phase is .Session) { fail Bad {} }
@@ -719,17 +927,19 @@ priv fn message(mut c: Client, b: [u8], request: u32, now: u64) fails { Bad, aor
             let _ = node_at(b, mut r)?
             let auth = b[from..r.at].to_vec()
             let _ = skip(mut r, 8)?
-            let _ = text_at(b, mut r)?
-            let _ = text_at(b, mut r)?
-            let policy = choose_policy(c, b, mut r)?
+            let nonce = text_at(b, mut r)?
+            let cert = text_at(b, mut r)?
+            let login = choose(c, b, mut r)?.login
+            if login.seal && !secure(c) { recognize(c, cert)? }
             c.auth = move auth
             c.phase = .Activate
-            activate(mut c, policy)
+            // The channel already proves who the server is.
+            activate(mut c, login, nonce, if secure(c) { c.server_cert.clone() } else { cert.to_vec() })?
         }
         470 => { // the login was good
             if !(c.phase is .Activate) { fail Bad {} }
             c.phase = .Subscribe
-            create_subscription(mut c)
+            create_subscription(mut c)?
         }
         790 => { // there is a subscription
             if !(c.phase is .Subscribe) { fail Bad {} }
@@ -740,43 +950,64 @@ priv fn message(mut c: Client, b: [u8], request: u32, now: u64) fails { Bad, aor
             if !(every >= 0.0 && every < 1.0e9) { fail Bad {} }
             c.keep_alive_ms = std.num.min<u64>((every * quiet.to_f64()).to_u64(), 3_600_000) + c.cfg.timeout_ms
             c.phase = .Items
-            create_items(mut c)
+            create_items(mut c)?
         }
         754 => { // the nodes are watched
             if !(c.phase is .Items) { fail Bad {} }
-            let n = count_at(b, mut r)?
-            if n != c.cfg.nodes.len() { fail Bad {} }
-            let good: u64 = 0
-            c.error = ""
-            for i in 0..n {
+            let to = std.num.min<u64>(c.items + ITEMS, c.cfg.nodes.len())
+            if count_at(b, mut r)? != to - c.items { fail Bad {} }
+            if c.items == 0 {
+                c.error = ""
+                c.watched = 0
+            }
+            for i in c.items..to {
                 let result = u32_at(b, mut r)?
                 let _ = skip(mut r, 16)?
                 skip_extension(b, mut r)?
                 if is_bad(result) {
                     c.errors += 1
                     c.error = "cannot watch ${c.cfg.nodes[i].name}: ${meaning(result)}"
-                } else { good += 1 }
+                } else { c.watched += 1 }
             }
-            if good == 0 { fail aorta.modbus.Broken { why: c.error.clone() } }
+            c.items = to
+            if to < c.cfg.nodes.len() { return create_items(mut c)? }
+            if c.watched == 0 { fail aorta.modbus.Broken { why: c.error.clone() } }
             c.phase = .Running
             c.state = .Up
             c.backoff_ms = 0
-            for _ in 0..WAITING { publish(mut c) }
+            for _ in 0..WAITING { publish(mut c)? }
         }
         829 => { // something changed, or nothing did
             if !(c.phase is .Running) { fail Bad {} }
             notified(mut c, b, mut r)?
-            publish(mut c)
+            publish(mut c)?
         }
         _ => ()
     }
 }
 
-/// Finds the endpoint without security and the way to log in there, and answers its policy id.
-priv fn choose_policy(c: Client, b: [u8], mut r: Reader) -> Vec<u8> fails { Bad, aorta.modbus.Broken } {
+/// How to log in: the id of the server's policy, and whether the password has to be encrypted.
+priv struct Login { policy: Vec<u8>, seal: bool }
+
+priv struct Offer { login: Login, cert: Vec<u8> }
+
+/// Checks the server's certificate against the fingerprint someone put in the configuration.
+priv fn recognize(c: Client, cert: [u8]) needs { aorta.uacrypt.Native } fails { aorta.uacrypt.Bad, aorta.modbus.Broken } {
+    if cert.is_empty() { fail aorta.modbus.Broken { why: "the server has no certificate" } }
+    let print = aorta.uacrypt.fingerprint(cert)?
+    if print == c.cfg.fingerprint { return }
+    let text = std.enc.hex_str(print)
+    fail aorta.modbus.Broken { why: if c.cfg.fingerprint.is_empty() {
+        "is this the right server? Compare the SHA-256 of its certificate, and if it matches, set server_fingerprint = \"$text\""
+    } else { "the server's certificate has changed, or this is another server: its fingerprint is $text" } }
+}
+
+/// Finds the endpoint with the security we want, and the way to log in there.
+priv fn choose(c: Client, b: [u8], mut r: Reader) -> Offer fails { Bad, aorta.modbus.Broken } {
     let want: u32 = if c.cfg.user.is_empty() { 0 } else { 1 }
-    let open = false
-    let secret = false
+    let ours: str = if c.cfg.mode is .Clear { POLICY_NONE } else { POLICY_SHA256 }
+    let found = false
+    let strange = false
     for _ in 0..count_at(b, mut r)? {
         let _ = text_at(b, mut r)?
         let _ = text_at(b, mut r)?
@@ -786,27 +1017,33 @@ priv fn choose_policy(c: Client, b: [u8], mut r: Reader) -> Vec<u8> fails { Bad,
         let _ = text_at(b, mut r)?
         let _ = text_at(b, mut r)?
         for _ in 0..count_at(b, mut r)? { let _ = text_at(b, mut r)? }
-        let _ = text_at(b, mut r)?
+        let cert = text_at(b, mut r)?
         let mode = u32_at(b, mut r)?
-        let _ = text_at(b, mut r)?
+        let policy = text_at(b, mut r)?
+        let fits = mode == c.cfg.mode.code() && policy.eq(ours)
         for _ in 0..count_at(b, mut r)? {
             let id = text_at(b, mut r)?
             let kind = u32_at(b, mut r)?
             let _ = text_at(b, mut r)?
             let _ = text_at(b, mut r)?
-            let policy = text_at(b, mut r)?
-            if mode != 1 || kind != want { continue }
-            if want == 1 && !policy.is_empty() && !policy.eq(POLICY_NONE) { secret = true; continue }
-            return id.to_vec()
+            let own = text_at(b, mut r)?
+            if !fits || kind != want { continue }
+            let by = if own.is_empty() { policy } else { own }
+            let seal = false
+            if want == 1 && !by.eq(POLICY_NONE) {
+                for p in OAEP { if by.eq(p) { seal = true } }
+                if !seal { strange = true; continue }
+            }
+            return Offer { login: Login { policy: id.to_vec(), seal }, cert: cert.to_vec() }
         }
-        if mode == 1 { open = true }
+        if fits { found = true }
         let _ = text_at(b, mut r)?
         let _ = u8_at(b, mut r)?
     }
-    fail aorta.modbus.Broken { why: if secret {
-        "the server wants the password encrypted, which aorta cannot do yet"
-    } else if !open {
-        "the server only accepts signed or encrypted connections, which aorta cannot do yet"
+    fail aorta.modbus.Broken { why: if strange {
+        "the server wants the password encrypted in a way aorta does not know"
+    } else if !found {
+        if c.cfg.mode is .Clear { "the server only accepts signed or encrypted connections; set security = \"encrypt\"" } else { "the server does not offer Basic256Sha256 with that security" }
     } else if want == 0 {
         "the server does not let anyone in without a login; set user and password"
     } else {
@@ -862,7 +1099,7 @@ priv fn notified(mut c: Client, b: [u8], mut r: Reader) fails { Bad, aorta.modbu
 
 priv fn step_name(p: Phase) -> str {
     match p {
-        .Hello | .Channel => "opening the channel"
+        .Hello | .Channel | .Endpoints => "opening the channel"
         .Session => "opening a session"
         .Activate => "the login"
         .Subscribe | .Items => "subscribing"
@@ -879,7 +1116,7 @@ pub fn meaning(status: u32) -> str {
         0x800b => "the server does not support this"
         0x800c => "the server is shutting down"
         0x8010 => "too many nodes at once"
-        0x8013 => "a security check failed"
+        0x8012 | 0x8013 | 0x801a => "a security check failed; does the server trust the certificate of aorta?"
         0x801f => "this user may not do that"
         0x8020 | 0x8021 => "the login is wrong"
         0x8025 | 0x8026 => "the session is over"
@@ -888,7 +1125,7 @@ pub fn meaning(status: u32) -> str {
         0x803a => "the node cannot be read"
         0x803b => "the node cannot be written"
         0x803c => "the value is out of range"
-        0x8055 => "the server refuses unencrypted connections"
+        0x8055 => "the server only accepts signed or encrypted connections; set security = \"encrypt\""
         0x8056 => "the server has too many sessions"
         0x8074 => "the value has the wrong type"
         0x8083 => "the server does not know this url"
@@ -899,7 +1136,7 @@ pub fn meaning(status: u32) -> str {
 // Commands
 
 /// Takes a command such as `{"setpoint": 21.5}`. Each write is answered on `<topic>/set/result`.
-pub fn Client.command(mut c: Client, payload: [u8]) {
+pub fn Client.command(mut c: Client, payload: [u8]) needs { aorta.uacrypt.Native } {
     let r = try {
         let cur = std.json.Cursor.new(payload.trim_ascii())
         while cur.next_field()? is .Some(f) {
@@ -911,19 +1148,28 @@ pub fn Client.command(mut c: Client, payload: [u8]) {
             let value = std.bytes.Bytes.new()
             if c.types[at] == 0 { report(mut c, name, .Some("its type is not known until it has been read once")); continue }
             if !encode(c.types[at], f.value, mut value) { report(mut c, name, .Some("the value does not fit")); continue }
-            let from = start(mut c, "MSGF", WRITE)
-            c.tx.push_u32_le(1)
-            put_node(mut c.tx, c.cfg.nodes[at].id)
-            c.tx.push_u32_le(13)
-            put_null(mut c.tx)
-            c.tx.push_byte(1)
-            c.tx.push_byte(c.types[at])
-            c.tx.push_bytes(value)
-            seal(mut c, from)
+            let from = c.tx.len()
+            if (try send_write(mut c, at, value)) is .Err(_) {
+                c.tx.truncate(from)
+                report(mut c, name, .Some("it cannot be encrypted"))
+                continue
+            }
             c.pending.push(Write { request: c.request, name: move name })
         }
     }
     if r is .Err(_) { report(mut c, "command", .Some("that is not a JSON object")) }
+}
+
+priv fn send_write(mut c: Client, node: u64, value: [u8]) needs { aorta.uacrypt.Native } fails { aorta.uacrypt.Bad } {
+    let from = start(mut c, "MSGF", WRITE)?
+    c.tx.push_u32_le(1)
+    put_node(mut c.tx, c.cfg.nodes[node].id)
+    c.tx.push_u32_le(13)
+    put_null(mut c.tx)
+    c.tx.push_byte(1)
+    c.tx.push_byte(c.types[node])
+    c.tx.push_bytes(value)
+    seal(mut c, from)?
 }
 
 priv fn report(mut c: Client, name: str, why: Option<str>) {

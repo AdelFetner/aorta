@@ -1,0 +1,122 @@
+/// The cryptography of OPC UA, over AWS-LC: security policy Basic256Sha256.
+namespace aorta.uacrypt
+
+/// The C layer in `src/native/opcua.c`.
+pub shareable extern service Native {
+    priv fn size(cert: [u8]) -> i32 = "aorta_ua_size"
+    priv fn fingerprint(cert: [u8], mut out: [u8]) -> i32 = "aorta_ua_fingerprint"
+    priv fn thumbprint(cert: [u8], mut out: [u8]) -> i32 = "aorta_ua_thumbprint"
+    priv fn sign(key: [u8], data: [u8], mut out: [u8]) -> i64 = "aorta_ua_sign"
+    priv fn verify(cert: [u8], data: [u8], sig: [u8]) -> i32 = "aorta_ua_verify"
+    priv fn seal(cert: [u8], data: [u8], mut out: [u8]) -> i64 = "aorta_ua_seal"
+    priv fn unseal(key: [u8], data: [u8], mut out: [u8]) -> i64 = "aorta_ua_unseal"
+    priv fn derive(secret: [u8], seed: [u8], mut out: [u8]) -> i32 = "aorta_ua_derive"
+    priv fn mac(key: [u8], data: [u8], mut out: [u8]) -> i32 = "aorta_ua_mac"
+    priv fn same(a: [u8], b: [u8]) -> i32 = "aorta_ua_same"
+    priv fn cipher(seal: i32, key: [u8], iv: [u8], data: [u8], mut out: [u8]) -> i32 = "aorta_ua_cipher"
+    priv fn random(mut out: [u8]) -> i32 = "aorta_ua_random"
+    priv fn own(cert: [u8], key: [u8], mut out: [u8]) -> i64 = "aorta_ua_own"
+    priv fn make(uri: [u8], mut out: [u8]) -> i64 = "aorta_ua_make"
+}
+
+/// Something did not add up: a bad key, a wrong signature, a message that was changed.
+@derive(Copy, Eq, Show)
+pub struct Bad {}
+
+priv fn zeros(n: u64) -> Vec<u8> { std.bytes.Bytes.zeroed(n).into_vec() }
+
+priv fn cut(move v: Vec<u8>, n: i64) -> Vec<u8> fails { Bad } {
+    if n < 0 { fail Bad {} }
+    v.truncate(n.to_u64())
+    v
+}
+
+/// Bytes in a certificate's key. Refuses keys under 2048 bits.
+pub fn size(cert: [u8]) -> u64 needs { Native } fails { Bad } {
+    let n = Native.size(cert)
+    if n < 0 { fail Bad {} }
+    n.to_u64()
+}
+
+pub fn fingerprint(cert: [u8]) -> Vec<u8> needs { Native } fails { Bad } {
+    let out = zeros(32)
+    if Native.fingerprint(cert, mut out) != 1 { fail Bad {} }
+    out
+}
+
+pub fn thumbprint(cert: [u8]) -> Vec<u8> needs { Native } fails { Bad } {
+    let out = zeros(20)
+    if Native.thumbprint(cert, mut out) != 1 { fail Bad {} }
+    out
+}
+
+pub fn sign(key: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { Bad } {
+    let out = zeros(1024)
+    let n = Native.sign(key, data, mut out)
+    cut(move out, n)?
+}
+
+pub fn verify(cert: [u8], data: [u8], sig: [u8]) needs { Native } fails { Bad } { if Native.verify(cert, data, sig) != 1 { fail Bad {} } }
+
+/// Encrypts for whoever holds the key of `cert`.
+pub fn seal(cert: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { Bad } {
+    let k = size(cert)?
+    let out = zeros((data.len() / (k - 42) + 1) * k)
+    let n = Native.seal(cert, data, mut out)
+    cut(move out, n)?
+}
+
+pub fn unseal(key: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { Bad } {
+    let out = zeros(data.len())
+    let n = Native.unseal(key, data, mut out)
+    cut(move out, n)?
+}
+
+pub fn random(n: u64) -> Vec<u8> needs { Native } fails { Bad } {
+    let out = zeros(n)
+    if Native.random(mut out) != 1 { fail Bad {} }
+    out
+}
+
+/// The keys one side uses for one token.
+pub struct Keys { priv all: Vec<u8> }
+
+pub fn Keys.derive(secret: [u8], seed: [u8]) -> Keys needs { Native } fails { Bad } {
+    let all = zeros(80)
+    if Native.derive(secret, seed, mut all) != 1 { fail Bad {} }
+    Keys { all: move all }
+}
+
+pub fn Keys.mac(k: Keys, data: [u8]) -> Vec<u8> needs { Native } fails { Bad } {
+    let out = zeros(32)
+    if Native.mac(k.all[0..32], data, mut out) != 1 { fail Bad {} }
+    out
+}
+
+pub fn Keys.check(k: Keys, data: [u8], mac: [u8]) needs { Native } fails { Bad } { if Native.same(k.mac(data)?, mac) != 1 { fail Bad {} } }
+
+pub fn Keys.encrypt(k: Keys, data: [u8]) -> Vec<u8> needs { Native } fails { Bad } {
+    let out = zeros(data.len())
+    if Native.cipher(1, k.all[32..64], k.all[64..80], data, mut out) != 1 { fail Bad {} }
+    out
+}
+
+pub fn Keys.decrypt(k: Keys, data: [u8]) -> Vec<u8> needs { Native } fails { Bad } {
+    let out = zeros(data.len())
+    if Native.cipher(0, k.all[32..64], k.all[64..80], data, mut out) != 1 { fail Bad {} }
+    out
+}
+
+/// The DER form of a PEM certificate, if it goes with `key`.
+pub fn own(cert: [u8], key: [u8]) -> Vec<u8> needs { Native } fails { Bad } {
+    let out = zeros(16_384)
+    let n = Native.own(cert, key, mut out)
+    cut(move out, n)?
+}
+
+/// A new key and a certificate for it in one PEM text.
+pub fn make(uri: str) -> Vec<u8> needs { Native } fails { Bad } {
+    let out = zeros(8192)
+    let n = Native.make(uri, mut out)
+    cut(move out, n)?
+}

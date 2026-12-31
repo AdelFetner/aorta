@@ -58,15 +58,15 @@ pub fn Machine.dialing(mut m: Machine, now: u64) { if m.is_modbus() { m.modbus[0
 pub fn Machine.connected(mut m: Machine, now: u64) { if m.is_modbus() { m.modbus[0].connected(now) } else { m.opcua[0].connected(now) } }
 pub fn Machine.lost(mut m: Machine, why: str, now: u64) { if m.is_modbus() { m.modbus[0].lost(why, now) } else { m.opcua[0].lost(why, now) } }
 
-pub fn Machine.step(mut m: Machine, now: u64, wall_ms: u64) fails { aorta.modbus.Broken } {
+pub fn Machine.step(mut m: Machine, now: u64, wall_ms: u64) needs { aorta.uacrypt.Native } fails { aorta.modbus.Broken } {
     if m.is_modbus() { m.modbus[0].step(now)? } else { m.opcua[0].step(now, wall_ms)? }
 }
 
-pub fn Machine.input(mut m: Machine, now: u64) fails { aorta.modbus.Broken } {
+pub fn Machine.input(mut m: Machine, now: u64) needs { aorta.uacrypt.Native } fails { aorta.modbus.Broken } {
     if m.is_modbus() { m.modbus[0].input(now)? } else { m.opcua[0].input(now)? }
 }
 
-pub fn Machine.command(mut m: Machine, topic: [u8], payload: [u8]) {
+pub fn Machine.command(mut m: Machine, topic: [u8], payload: [u8]) needs { aorta.uacrypt.Native } {
     if m.is_modbus() { m.modbus[0].command(topic, payload) } else { m.opcua[0].command(payload) }
 }
 
@@ -76,6 +76,6 @@ pub fn Machine.take_ready(mut m: Machine) -> Vec<aorta.modbus.Message> {
 }
 
 /// Queues whatever its protocol says at the end.
-pub fn Machine.goodbye(mut m: Machine) { if !m.is_modbus() { m.opcua[0].goodbye() } }
+pub fn Machine.goodbye(mut m: Machine) needs { aorta.uacrypt.Native } { if !m.is_modbus() { m.opcua[0].goodbye() } }
 
 pub fn Machine.has_output(m: Machine) -> bool { if m.is_modbus() { !m.modbus[0].tx.is_empty() } else { !m.opcua[0].tx.is_empty() } }
