@@ -10,10 +10,7 @@
 
 </div>
 
-> [!WARNING]
-> **aorta is alpha.** Settings may change between versions, and no factory has run it yet.
-
-aorta reads your machines and sensors, reshapes the data and sends it to your cloud. Written in [Blood](https://github.com/anomalyco/blood), of course.
+aorta reads your machines and sensors, reshapes the data and sends it to your cloud. Written in [Blood](https://github.com/anomalyco/blood).
 
 - **Speaks machine.** MQTT, Modbus, OPC UA, Sparkplug B, CoAP and HTTP in. Any MQTT broker, HTTP API, ThingsBoard or InfluxDB out.
 - **Loses nothing it confirmed.** Readings go to disk before the device hears "got it", and to the cloud when it is back.
@@ -90,11 +87,6 @@ aorta --check aorta.toml && aorta aorta.toml
 ```
 
 ![The dashboard: messages a second, the state of each cloud, and the latest reading of every topic](docs/dashboard.png)
-
-## Not for you if
-
-- you want drag-and-drop flows: use [Node-RED](https://nodered.org).
-- you need BACnet, SNMP, CAN or Bluetooth.
 
 ## Docs
 
