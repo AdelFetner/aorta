@@ -1,0 +1,5 @@
+Number of accepted mapping handlers: 1
+bench connected to 127.0.0.1:1883 - successfully.
+Connector "bench" subscribe to devices/+/telemetry
+(<paho.mqtt.properties.Properties object at 0x7f2066fd6e40>,)
+"bench" subscription success to topic devices/+/telemetry, subscription message id = 1
