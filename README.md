@@ -1,5 +1,113 @@
 # aorta
 
-Every sensor's data runs through here. An IoT gateway written in [Blood](https://github.com/anomalyco/blood): MQTT, Modbus, CoAP and HTTP in, any cloud out.
+**Your IoT gateway has clogged arteries.**
 
-> Work in progress. Nothing to run yet.
+aorta takes readings from your devices over MQTT, Modbus, CoAP or HTTP, reshapes them, and gets them to your cloud. It is one 1.5 MB program, one config file, and a few megabytes of RAM. Written in [Blood](https://github.com/anomalyco/blood).
+
+```
+  MQTT devices ──┐                               ┌──▶ any MQTT broker, ThingsBoard
+  Modbus PLCs ───┤    ┌────────┐   ┌─────────┐   │
+  CoAP sensors ──┼──▶ │ topics │──▶│ reshape │───┼──▶ any HTTP API
+  HTTP scripts ──┘    └────────┘   │ + queue │   │
+                       ▲      │    └─────────┘   └──▶ InfluxDB
+     cloud commands ───┘      └──▶ local subscribers
+```
+
+## How fast
+
+One job for everyone: 50 devices publish JSON over MQTT, the gateway parses it, picks four fields, wraps them in a new object and publishes that to a cloud.
+
+| | Keeps up with | p99 latency at 10,000/s | CPU per reading | RAM |
+|---|---:|---:|---:|---:|
+| **aorta** | **800,000/s or more** | **0.5 ms** | **0.9 µs** | **9 MB** |
+| Telegraf 1.41.0 | 50,000/s | 102 ms ¹ | 35 µs | 359 MB |
+| Node-RED 5.0.12 | 40,000/s | 24 ms | 32 µs | 179 MB |
+| eKuiper 2.4.5 | 40,000/s | 2.5 ms | 45 µs | 66 MB |
+| ThingsBoard IoT Gateway 3.8.7 | 4,000/s | could not get there | 228 µs | 74 MB |
+
+CPU and RAM are at the highest rate each one keeps up with. 800,000/s is where the load generator topped out, not aorta.
+
+¹ Telegraf collects readings and flushes them every 100 ms, as configured here.
+
+**What this does and does not say.** Four cores of a 2.1 GHz Xeon in a cloud VM: two for the gateway, two for the load. aorta uses one. Steps lasted 4 seconds at QoS 0. aorta has its own broker; the others need one, so mosquitto ran in front of them and counts in their CPU and RAM. If you have 200 sensors reporting once a minute, every row in that table is fast enough, and what you would notice is the RAM. Run it yourself: [bench/](bench/).
+
+## Try it
+
+You need [Blood 0.0.28](https://github.com/anomalyco/blood#get-started) and Clang 16 or newer.
+
+```sh
+git clone https://github.com/AdelFetner/aorta && cd aorta
+blood build aorta.main -o aorta
+./aorta
+```
+
+With no config file, that is an MQTT broker on `127.0.0.1:1883`. To make it a gateway, save this as `aorta.toml` and run `./aorta aorta.toml`:
+
+```toml
+[mqtt]
+listen = "0.0.0.0:1883"
+
+[http]
+listen = "127.0.0.1:8080"      # POST readings here; /health and /metrics too
+
+[spool]
+dir = "/var/lib/aorta"         # keep readings here while the cloud is away
+
+[[uplink]]
+name = "cloud"
+url = "mqtt://broker.example.com"
+user = "me"
+password = "${CLOUD_PASSWORD}" # from the environment
+
+[[route]]
+from = "devices/+/telemetry"   # what to take
+to = "cloud"                   # where to send it
+topic = "site-1/{device}"      # what to call it there
+fields = ["temperature", "gps.lat as latitude"]
+```
+
+A device that publishes `{"temperature": 21.5, "gps": {"lat": -32.9}, "debug": 7}` to `devices/pump/telemetry` becomes this on `site-1/pump`:
+
+```json
+{"device":"pump","ts":1767225600000,"values":{"temperature":21.5,"latitude":-32.9}}
+```
+
+`aorta --check aorta.toml` tells you what is wrong with a config file, by name, without starting anything. More setups are in [examples/](examples/), and every setting is in [docs/config.md](docs/config.md).
+
+## What you can count on
+
+- **Nothing acknowledged gets lost.** With `[spool]`, a reading is on disk before its device hears that it arrived. The tests kill the process with `kill -9` four times under load and count.
+- **The cloud can go away.** Readings queue up on disk, in order, up to the size you set. When it is back they go out in batches.
+- **One bad reading does not block the rest.** If an HTTP cloud refuses a batch, aorta halves it until the culprit stands alone, drops that one and says so.
+- **Memory has a ceiling.** Every queue has a limit. Slow subscribers lose QoS 0 messages before they cost you the gateway, and `/metrics` counts them.
+- **A typo is an error.** An unknown setting stops the start and tells you which ones exist.
+
+## What it speaks
+
+| In | |
+|---|---|
+| MQTT 3.1, 3.1.1 and 5 | A full broker: QoS 0, 1 and 2, retained messages, wills, persistent sessions |
+| Modbus TCP | Holding, input, coil and discrete; 16 to 64-bit integers and floats, either word order |
+| CoAP | POST or PUT to a path |
+| HTTP | POST or PUT to a path |
+
+| Out | |
+|---|---|
+| MQTT 3.1.1 and 5 | QoS 0 or 1, batching, commands back down to devices |
+| HTTP | Batched POST, retries, `Retry-After` |
+| Formats | JSON, ThingsBoard, InfluxDB line protocol, or the payload untouched |
+
+## Not yet
+
+- **TLS.** Until [#19](https://github.com/AdelFetner/aorta/issues/19) is done, use it inside a trusted network or behind a tunnel.
+- OPC UA, serial Modbus, WebSockets, per-topic permissions. They have [issues](https://github.com/AdelFetner/aorta/issues).
+- Blood is a pre-alpha language, so this is young software on young tools. The tests are thorough, but nobody has run it for a year.
+
+## How it is built
+
+One thread and one event loop. Every protocol is a state machine with no sockets in it: bytes in, bytes out, and time is an argument. That is why the tests can split a packet at every byte or crash the disk queue 1,500 different ways. [docs/design.md](docs/design.md) has the reasons.
+
+```sh
+blood test                 # unit and property tests
+python3 tests/e2e.py       # the real program, with clouds that fail
+```

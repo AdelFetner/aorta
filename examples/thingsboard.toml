@@ -1,0 +1,17 @@
+# MQTT devices to ThingsBoard, through its gateway API.
+# Create a device in ThingsBoard, mark it "Is gateway" and copy its access token.
+[mqtt]
+listen = "0.0.0.0:1883"
+
+[spool]
+dir = "/var/lib/aorta"
+
+[[uplink]]
+name = "thingsboard"
+url = "mqtt://thingsboard.example.com"
+user = "${THINGSBOARD_TOKEN}"
+format = "thingsboard"
+
+[[route]]
+from = "devices/+/telemetry"
+to = "thingsboard"

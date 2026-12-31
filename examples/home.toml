@@ -1,0 +1,18 @@
+# Sensors that publish bare values, such as `21.5` on `home/kitchen/temperature`, to a webhook.
+[mqtt]
+listen = "0.0.0.0:1883"
+
+[[user]]
+name = "home"
+password = "${HOME_PASSWORD}"
+
+[[uplink]]
+name = "webhook"
+url = "http://example.com/readings"
+
+[[route]]
+from = "home/+/temperature"
+to = "webhook"
+topic = "/readings"
+device = "{2}"
+value_name = "temperature"

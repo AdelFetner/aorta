@@ -1,0 +1,38 @@
+# A PLC over Modbus TCP to InfluxDB 2, once a second.
+[mqtt]
+listen = "off"
+
+[[modbus]]
+name = "boiler"
+address = "192.168.1.10"
+unit = 1
+
+[[modbus.read]]
+name = "temperature"
+address = 0
+type = "f32"
+
+[[modbus.read]]
+name = "pressure"
+address = 2
+type = "i16"
+scale = 0.1
+
+[[modbus.read]]
+name = "burner"
+table = "coil"
+address = 0
+
+[spool]
+dir = "/var/lib/aorta"
+
+[[uplink]]
+name = "influxdb"
+url = "http://influxdb.example.com:8086/api/v2/write?org=me&bucket=plant&precision=ns"
+format = "influx"
+headers = ["Authorization: Token ${INFLUX_TOKEN}"]
+
+[[route]]
+from = "modbus/+"
+to = "influxdb"
+measurement = "machines"
