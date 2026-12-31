@@ -1,0 +1,25 @@
+# To Azure IoT Hub, as one device that signs in with an X.509 certificate.
+#
+# In the hub, create a device called "gateway" with X.509 authentication and the thumbprint of
+# gateway.crt. Azure closes the connection on topics other than the one below.
+# Written from the documentation, and not tried against a real hub yet.
+[mqtt]
+listen = "0.0.0.0:1883"
+
+[spool]
+dir = "/var/lib/aorta"
+
+[[uplink]]
+name = "azure"
+url = "mqtts://my-hub.azure-devices.net"
+client_id = "gateway"
+user = "my-hub.azure-devices.net/gateway/?api-version=2021-04-12"
+cert = "/etc/aorta/gateway.crt"
+key = "/etc/aorta/gateway.key"
+batch = 100
+commands = ["devices/gateway/messages/devicebound/# -> azure/commands"]
+
+[[route]]
+from = "devices/+/telemetry"
+to = "azure"
+topic = "devices/gateway/messages/events/"
