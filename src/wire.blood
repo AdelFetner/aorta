@@ -249,7 +249,8 @@ priv fn receive(mut s: Sock, mut scratch: std.bytes.Bytes, max: u64, mut into: s
     }
     if is_ws {
         let reply = std.bytes.Bytes.new()
-        match (try aorta.ws.unframe(mut raw, max, mut into, mut reply)) {
+        // The limit counts what follows the head of a packet, which is up to 5 bytes.
+        match (try aorta.ws.unframe(mut raw, max + 5, mut into, mut reply)) {
             .Ok(closed) => { if closed { over = true } }
             .Err(_) => return .Gone("broken WebSocket frames")
         }

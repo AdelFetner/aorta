@@ -72,6 +72,8 @@ pub struct Limits {
     /// QoS 1 and 2 messages in flight to one client.
     pub window: u64 = 64
     pub max_retained: u64 = 100_000
+    /// And the bytes in them.
+    pub max_retained_bytes: u64 = 67_108_864
     pub max_sessions: u64 = 100_000
     /// How long a persistent MQTT 3 session outlives its connection.
     pub session_expiry_s: u64 = 86_400
@@ -145,7 +147,8 @@ priv enum Stage {
     Released
 }
 
-priv fn bytes_of(m: Msg) -> u64 { m.topic.len() + m.payload.len() + m.props.len() + 64 }
+priv fn bytes_of(m: Msg) -> u64 { bytes_of_parts(m.topic, m.payload, m.props) }
+priv fn bytes_of_parts(topic: [u8], payload: [u8], props: [u8]) -> u64 { topic.len() + payload.len() + props.len() + 64 }
 
 /// Retained messages still to be sent for a new subscription, from the last one down.
 priv struct Replay {
@@ -160,6 +163,8 @@ priv struct Out {
     id: u16
     stage: Stage
     msg: Msg
+    /// Whether it went out on the connection of now.
+    sent: bool = true
 }
 
 priv struct Sub {
@@ -181,6 +186,10 @@ priv struct Session {
     next_id: u16 = 1
     inflight: Vec<Out> = []
     queue: std.VecDeque<Msg>
+    /// When the first message in `queue` is no longer worth sending.
+    stale_at: u64 = NEVER
+    /// Something in `inflight` still has to go out again, for want of room in the window.
+    behind: bool = false
     window: u64 = 64
     /// QoS 2 packet ids received but not yet released by the client.
     inbound: Vec<u16> = []
@@ -205,6 +214,54 @@ priv struct Kept {
     props: Vec<u8>
     qos: u8
     expires: u64
+}
+
+priv fn weight(topic: [u8], payload: u64, props: u64) -> u64 { topic.len() + payload + props + 64 }
+
+/// Keeps `payload` for whoever subscribes to `topic` later. Empty means to forget what was there.
+priv fn retain(mut b: Broker, topic: [u8], payload: [u8], props: [u8], how: Pub, now: u64) {
+    let had = if b.retained.index_of_slice_opt(topic) is .Some(at) {
+        let old = b.retained.values_view()[at]
+        weight(topic, old.payload.len(), old.props.len())
+    } else { 0 }
+    if payload.is_empty() {
+        let _ = b.retained.remove(topic.to_vec())
+        b.retained_bytes -= had
+        return
+    }
+    let size = weight(topic, payload.len(), props.len())
+    let full = b.retained_bytes - had + size > b.limits.max_retained_bytes || (had == 0 && b.retained.len() >= b.limits.max_retained)
+    if full && now >= b.retained_stale_at {
+        forget_stale(mut b, now)
+        return retain(mut b, topic, payload, props, how, now)
+    }
+    if full {
+        // An old value that looks like the last one is worse than none.
+        let _ = b.retained.remove(topic.to_vec())
+        b.retained_bytes -= had
+        b.stats.dropped += 1
+        return
+    }
+    b.retained.insert(topic.to_vec(), Kept { payload: payload.to_vec(), props: props.to_vec(), qos: how.qos, expires: how.expires })
+    b.retained_bytes = b.retained_bytes - had + size
+    b.retained_stale_at = std.num.min<u64>(b.retained_stale_at, how.expires)
+}
+
+/// Lets go of retained messages that expired.
+priv fn forget_stale(mut b: Broker, now: u64) {
+    let gone: Vec<Vec<u8>> = []
+    b.retained_stale_at = NEVER
+    for i in 0..b.retained.len() {
+        let expires = b.retained.values_view()[i].expires
+        if expires <= now { gone.push(b.retained.keys_view()[i].clone()) } else { b.retained_stale_at = std.num.min<u64>(b.retained_stale_at, expires) }
+    }
+    for t in gone {
+        if b.retained.index_of_slice_opt(t) is .Some(at) {
+            let old = b.retained.values_view()[at]
+            b.retained_bytes -= weight(t, old.payload.len(), old.props.len())
+        }
+        let _ = b.retained.remove(t)
+    }
 }
 
 /// The last message on a topic, for whoever is watching the dashboard.
@@ -266,6 +323,9 @@ pub struct Broker {
     /// The random key of every map here, so that nobody can pick topics that collide.
     pub key: std.crypto.SipKey
     priv retained: std.SecureMap<Vec<u8>, Kept>
+    priv retained_bytes: u64 = 0
+    /// No retained message expires before this.
+    priv retained_stale_at: u64 = NEVER
     priv hits: Vec<aorta.trie.Target>
     priv props: std.bytes.Bytes
     priv anon_seq: u64
@@ -499,6 +559,7 @@ priv fn blank_session() -> Session { Session { queue: std.VecDeque.new() } }
 /// or so.
 pub fn Broker.tick(mut b: Broker, now: u64) {
     b.spare_notes = 200
+    if now >= b.retained_stale_at.saturating_add(60_000) { forget_stale(mut b, now) }
     // Topics that nobody uses any more make room for others.
     if now >= b.watch_until && b.latest.len() >= WATCH_TOPICS { b.latest.clear() }
     for i in 0..b.conns.len() {
@@ -865,7 +926,8 @@ priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) 
             // Its will goes out as if the link had dropped, unless it asked for a delay.
             if b.sessions[s.to_u64()].will_delay_ms == 0 || q.clean { fire_will(mut b, s, now) }
         }
-        if q.clean || !same {
+        // One that was to end with its connection has nothing to hand over.
+        if q.clean || !same || (old != NONE && b.sessions[s.to_u64()].expiry_s == 0) {
             end_session(mut b, s, now)
             s = NONE
         } else {
@@ -940,20 +1002,62 @@ priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) 
     }
 }
 
-/// Repeats what the client had not finished when its last connection ended, then what waited.
+/// Repeats what the client had not finished when its last connection ended, then what waited. Its new
+/// connection may have a smaller window, or take only smaller packets.
 priv fn resend(mut b: Broker, s: u32, now: u64) {
     let k = s.to_u64()
     let c = b.sessions[k].conn.to_u64()
-    for j in 0..b.sessions[k].inflight.len() {
-        let id = b.sessions[k].inflight[j].id
-        if b.sessions[k].inflight[j].stage is .Released {
-            aorta.mqtt.push_ack(mut b.conns[c].tx, aorta.mqtt.PUBREL, id, 0, b.conns[c].v5)
-        } else {
-            push_msg(mut b.conns[c], b.sessions[k].inflight[j].msg, id, true, now)
+    let n = b.sessions[k].inflight.len()
+    let left: Vec<Out> = []
+    let was = std.mem.take(mut b.sessions[k].inflight)
+    for o in move was {
+        if o.stage is .Released {
+            aorta.mqtt.push_ack(mut b.conns[c].tx, aorta.mqtt.PUBREL, o.id, 0, b.conns[c].v5)
+            left.push(move o)
+        } else if fits(b.conns[c], o.msg) { left.push(Out { sent: false, ..move o }) } else {
+            b.sessions[k].held -= bytes_of(o.msg)
+            b.stats.dropped += 1
         }
     }
+    b.sessions[k].inflight = move left
+    b.sessions[k].behind = n > 0
     touch(mut b, c.to_u32())
     pump(mut b, s, now)
+}
+
+/// Sends again what is in flight from the last connection, as far as the window goes.
+priv fn catch_up(mut b: Broker, s: u32, now: u64) {
+    let k = s.to_u64()
+    let c = b.sessions[k].conn
+    let out: u64 = 0
+    for o in b.sessions[k].inflight { if o.sent { out += 1 } }
+    b.sessions[k].behind = false
+    for j in 0..b.sessions[k].inflight.len() {
+        if b.sessions[k].inflight[j].sent { continue }
+        if out >= b.sessions[k].window { b.sessions[k].behind = true; return }
+        b.sessions[k].inflight[j].sent = true
+        out += 1
+        push_msg(mut b.conns[c.to_u64()], b.sessions[k].inflight[j].msg, b.sessions[k].inflight[j].id, true, now)
+        touch(mut b, c)
+    }
+}
+
+/// Whether the client takes a packet as large as this message.
+priv fn fits(conn: Conn, m: Msg) -> bool { takes(conn, m.topic, m.payload.len(), m.props.len(), m.qos, m.expires != NEVER) }
+
+priv fn takes(conn: Conn, topic: [u8], payload: u64, props: u64, qos: u8, has_expiry: bool) -> bool {
+    // Nearly always there is plenty of room.
+    if topic.len() + payload + props + 32 <= conn.peer_max { return true }
+    let (name, alias) = known_as(conn, topic)
+    let p = props + (if has_expiry { 5 } else { 0 }) + (if alias { 3 } else { 0 })
+    let n = 2 + name + payload + (if qos > 0 { 2 } else { 0 }) + (if conn.v5 { aorta.mqtt.varint_len(p) + p } else { 0 })
+    1 + aorta.mqtt.varint_len(n) + n <= conn.peer_max
+}
+
+/// How long `topic` will be in the next packet, and whether a number goes with it. See [[name_for]].
+priv fn known_as(conn: Conn, topic: [u8]) -> (u64, bool) {
+    for x in conn.names { if x.view_of().eq(topic) { return (0, true) } }
+    (topic.len(), conn.names.len() < conn.names_max)
 }
 
 priv fn push_msg(mut conn: Conn, m: Msg, id: u16, dup: bool, now: u64) {
@@ -1022,9 +1126,11 @@ priv fn pump(mut b: Broker, s: u32, now: u64) {
     let c = b.sessions[k].conn
     if c == NONE { return }
     let ci = c.to_u64()
+    if b.sessions[k].behind { catch_up(mut b, s, now) }
+    if b.sessions[k].behind { return }
     while b.sessions[k].inflight.len() < b.sessions[k].window {
         let .Some(m) = b.sessions[k].queue.pop_front() else { break }
-        if m.expires <= now {
+        if m.expires <= now || !fits(b.conns[ci], m) {
             b.sessions[k].held -= bytes_of(m)
             b.stats.dropped += 1
             continue
@@ -1120,13 +1226,7 @@ priv fn publish(mut b: Broker, topic: [u8], payload: [u8], props: [u8], how: Pub
         if translated && b.flows.translation().len() > 0 { let text = b.flows.translation().to_vec(); note(mut b, topic, text, now) } else { note(mut b, topic, payload, now) }
     }
     if how.retain {
-        if payload.is_empty() {
-            let _ = b.retained.remove(topic.to_vec())
-        } else if b.retained.len() < b.limits.max_retained || b.retained.index_of_slice_opt(topic) is .Some(_) {
-            b.retained.insert(topic.to_vec(), Kept { payload: payload.to_vec(), props: props.to_vec(), qos: how.qos, expires: how.expires })
-        } else {
-            b.stats.dropped += 1
-        }
+        retain(mut b, topic, payload, props, how, now)
     }
     let hits = std.mem.take(mut b.hits)
     hits.clear()
@@ -1193,9 +1293,16 @@ priv fn share_out(mut b: Broker, g: u64, topic: [u8], payload: [u8], props: [u8]
     if n == 0 { return }
     let start = b.groups[g].turn
     let pick = start % n
+    let best: u64 = 0
+    let size = bytes_of_parts(topic, payload, props)
     for k in 0..n {
         let m = b.groups[g].members[(start + k) % n]
-        if b.sessions[m.owner.to_u64()].conn != NONE { pick = (start + k) % n; break }
+        let i = m.owner.to_u64()
+        let here = b.sessions[i].conn != NONE
+        // One that can take it now, or at least has room for it, before one that would lose it.
+        let score: u64 = if here && has_room(b, i, 0, 0, size) { 3 } else if has_room(b, i, b.limits.max_queued, b.limits.max_queued_bytes, size) { if here { 2 } else { 1 } } else { 0 }
+        if score > best { best = score; pick = (start + k) % n }
+        if best == 3 { break }
     }
     b.groups[g].turn = pick + 1
     let m = b.groups[g].members[pick]
@@ -1205,13 +1312,39 @@ priv fn share_out(mut b: Broker, g: u64, topic: [u8], payload: [u8], props: [u8]
     deliver(mut b, m.owner, topic, payload, more, std.num.min<u8>(how.qos, m.qos), false, how.expires, now)
 }
 
+/// Whether session `k` can take one more message of `size` bytes, with at most `queued` messages and
+/// `bytes` waiting. What can go out right away does not count as waiting.
+priv fn has_room(b: Broker, k: u64, queued: u64, bytes: u64, size: u64) -> bool {
+    let c = b.sessions[k].conn
+    if c != NONE {
+        let i = c.to_u64()
+        if b.conns[i].closing || b.conns[i].tx.len() - b.conns[i].sent > b.limits.max_pending / 2 { return false }
+        if b.sessions[k].queue.is_empty() && b.sessions[k].inflight.len() < b.sessions[k].window { return true }
+    }
+    b.sessions[k].queue.len() < queued && b.sessions[k].held + size <= bytes
+}
+
+/// Drops the messages in a queue that expired there.
+priv fn sweep(mut b: Broker, k: u64, now: u64) {
+    let queue = std.mem.replace(mut b.sessions[k].queue, std.VecDeque.new())
+    b.sessions[k].stale_at = NEVER
+    while queue.pop_front() is .Some(m) {
+        if m.expires <= now {
+            b.sessions[k].held -= bytes_of(m)
+            b.stats.dropped += 1
+        } else {
+            b.sessions[k].stale_at = std.num.min<u64>(b.sessions[k].stale_at, m.expires)
+            b.sessions[k].queue.push_back(move m)
+        }
+    }
+}
+
 priv fn deliver(mut b: Broker, s: u32, topic: [u8], payload: [u8], props: [u8], qos: u8, retain: bool, expires: u64, now: u64) {
     let k = s.to_u64()
     let c = b.sessions[k].conn
     if c != NONE {
         let i = c.to_u64()
-        let size = 16 + topic.len() + payload.len() + props.len()
-        if size > b.conns[i].peer_max { b.stats.dropped += 1; return }
+        if !takes(b.conns[i], topic, payload.len(), props.len(), qos, expires != NEVER) { b.stats.dropped += 1; return }
         if qos == 0 {
             if b.conns[i].closing || b.conns[i].tx.len() - b.conns[i].sent > b.limits.max_pending {
                 b.stats.dropped += 1
@@ -1234,12 +1367,15 @@ priv fn deliver(mut b: Broker, s: u32, topic: [u8], payload: [u8], props: [u8], 
     let m = Msg { topic: topic.to_vec(), payload: payload.to_vec(), props: props.to_vec(), qos, retain, expires }
     // What can go out right away does not count as waiting.
     let direct = c != NONE && b.sessions[k].queue.is_empty() && b.sessions[k].inflight.len() < b.sessions[k].window
+    let size = bytes_of(m)
+    if !direct && now >= b.sessions[k].stale_at && !has_room(b, k, b.limits.max_queued, b.limits.max_queued_bytes, size) { sweep(mut b, k, now) }
     let full = !direct && b.sessions[k].queue.len() >= b.limits.max_queued
-    if full || (b.sessions[k].held > 0 && b.sessions[k].held + bytes_of(m) > b.limits.max_queued_bytes) {
+    if full || (b.sessions[k].held > 0 && b.sessions[k].held + size > b.limits.max_queued_bytes) {
         b.stats.dropped += 1
         return
     }
-    b.sessions[k].held += bytes_of(m)
+    b.sessions[k].held += size
+    b.sessions[k].stale_at = std.num.min<u64>(b.sessions[k].stale_at, expires)
     b.sessions[k].queue.push_back(move m)
     pump(mut b, s, now)
 }
@@ -1355,12 +1491,15 @@ priv const MAX_REPLAYS: u64 = 10_000
 priv const REPLAY_STEP: u64 = 10_000
 
 /// Goes on sending retained messages to new subscribers. In portions, since one client can ask for
-/// all of them many times over. Answers whether there is more to do.
+/// all of them many times over, and no faster than the client takes them. Answers whether there is
+/// more to do right now. The rest goes on after the next acknowledgement.
 pub fn Broker.replay(mut b: Broker, now: u64) -> bool {
     if b.replays.is_empty() { return false }
     let retained = std.mem.replace(mut b.retained, std.SecureMap.with_key<Vec<u8>, Kept>(std.crypto.SipKey.from_bytes([0; 16])))
     let budget = REPLAY_STEP
-    while budget > 0 {
+    // Those in a row that had to wait for their client.
+    let waiting: u64 = 0
+    while budget > 0 && waiting < b.replays.len() {
         let .Some(r) = b.replays.pop_front() else { break }
         let c = b.sessions[r.session.to_u64()].conn
         // A session that left gets them again when it subscribes again.
@@ -1369,6 +1508,8 @@ pub fn Broker.replay(mut b: Broker, now: u64) -> bool {
             continue
         }
         let at = std.num.min<u64>(r.left, retained.len())
+        let before = budget
+        let stopped = false
         // Going down, a message removed meanwhile cannot make another one slip through.
         while at > 0 && budget > 0 {
             at -= 1
@@ -1376,13 +1517,20 @@ pub fn Broker.replay(mut b: Broker, now: u64) -> bool {
             let topic = retained.keys_view()[at]
             if !aorta.mqtt.matches(r.filter, topic) { continue }
             let x = retained.values_view()[at]
+            // Half of the queue stays free for what is new.
+            if !has_room(b, r.session.to_u64(), b.limits.max_queued / 2, b.limits.max_queued_bytes / 2, bytes_of_parts(topic, x.payload, x.props)) {
+                at += 1
+                stopped = true
+                break
+            }
             if x.expires > now { deliver(mut b, r.session, topic, x.payload, with_id(x.props, r.id), std.num.min<u8>(x.qos, r.qos), true, x.expires, now) }
         }
+        waiting = if stopped && before - budget <= 1 { waiting + 1 } else { 0 }
         // The next one gets a turn first.
         if at > 0 { b.replays.push_back(Replay { left: at, ..move r }) } else { b.sessions[r.session.to_u64()].replays -= 1 }
     }
     b.retained = move retained
-    !b.replays.is_empty()
+    waiting < b.replays.len()
 }
 
 priv fn on_unsubscribe(mut b: Broker, c: u32, s: u32, rx: [u8], f: aorta.mqtt.Frame) fails { aorta.mqtt.Bad } {

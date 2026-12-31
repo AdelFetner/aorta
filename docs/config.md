@@ -16,6 +16,7 @@ Send `SIGHUP` to apply a changed file to a running gateway. Uplinks and devices 
 | `max_connections` | `65536` | |
 | `max_packet_kb` | `1024` | Larger packets are refused |
 | `max_queued`, `max_queued_kb` | `1000`, `16384` | Messages kept per client that is away or slow, in number and in size |
+| `max_retained_mb` | `64` | Memory for retained messages. Past it, new ones are delivered but not retained |
 | `session_hours` | `24` | How long a session outlives its connection. MQTT 5 clients may ask for less |
 | `max_keep_alive` | `0` | Longest keep-alive an MQTT 5 client may use, in seconds. 0 leaves it to them |
 | `publish`, `subscribe` | everything | What clients without a login may do. See below |

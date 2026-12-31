@@ -584,3 +584,110 @@ test "the bytes waiting for a client add up" (seed: u64, mut t: std.Tape) {
         assert sum == r.b.sessions[0].held && sum <= 3000
     }
 }
+
+/// How many PUBLISH packets are in `b`.
+priv fn publishes(b: [u8]) -> u64 fails { aorta.mqtt.Bad } {
+    let n: u64 = 0
+    let at: u64 = 0
+    while aorta.mqtt.next_frame(b, at, 1_000_000)? is .Some(f) {
+        at = f.to
+        if f.kind() == aorta.mqtt.PUBLISH { n += 1 }
+    }
+    n
+}
+
+test "a session comes back within the new connection's window" {
+    let r = rig()
+    let (a, _) = join_as(mut r, "a", false, 4)
+    let _ = sub(mut r, a, "t", 1)
+    let p = join(mut r, "p")
+    for i in 0..40 { pub_as(mut r, p, "t", "$i", 1, false, i.to_u16() + 1) }
+    assert publishes(heard(mut r, a))? == 40
+    r.b.closed(a, r.now)
+    let c = r.b.open(r.now)
+    let k = r.b.by_id.values_view()[r.b.by_id.index_of_slice_opt("a") ?? 99].to_u64()
+    r.b.sessions[k].conn = c
+    r.b.sessions[k].window = 3
+    r.b.conns[c.to_u64()].session = k.to_u32()
+    resend(mut r.b, k.to_u32(), r.now)
+    let got = heard(mut r, c)
+    assert publishes(got)? == 3
+    // Each confirmation lets one more through, and none is lost.
+    let seen: u64 = 3
+    for id in 1..41 {
+        ack(mut r, c, aorta.mqtt.PUBACK, id.to_u16())
+        seen += publishes(heard(mut r, c))?
+    }
+    assert seen == 40 && r.b.sessions[k].inflight.is_empty() && r.b.sessions[k].held == 0
+}
+
+test "every retained message reaches a new subscriber that confirms them" {
+    let r = rig_with(Limits { max_queued: 10, window: 4 })
+    let p = join(mut r, "p")
+    for i in 0..200 { pub_as(mut r, p, "r/$i", "x", 1, true, 1) }
+    let a = join(mut r, "a")
+    let seen = publishes(sub(mut r, a, "r/#", 1))?
+    let id: u16 = 1
+    for _ in 0..200 {
+        ack(mut r, a, aorta.mqtt.PUBACK, id)
+        id += 1
+        seen += publishes(heard(mut r, a))?
+    }
+    assert seen == 200 && r.b.replays.is_empty() && r.b.stats.dropped == 0
+}
+
+test "retained messages have a ceiling, and expired ones make room" (seed: u64, mut t: std.Tape) {
+    let r = rig_with(Limits { max_retained: 6, max_retained_bytes: 700 })
+    for _ in 0..200 {
+        r.now += t.pick(400)
+        let payload: Vec<u8> = Vec.filled(t.pick(200), 7)
+        let expires = if t.pick(2) == 0 { NEVER } else { r.now + 1 + t.pick(3000) }
+        publish(mut r.b, "t/${t.pick(12)}", payload, "", Pub { retain: true, expires }, r.now)
+        let sum: u64 = 0
+        for i in 0..r.b.retained.len() {
+            let x = r.b.retained.values_view()[i]
+            sum += weight(r.b.retained.keys_view()[i], x.payload.len(), x.props.len())
+        }
+        assert sum == r.b.retained_bytes && sum <= 700 && r.b.retained.len() <= 6
+    }
+    r.now += 100_000
+    r.b.tick(r.now)
+    for i in 0..r.b.retained.len() { assert r.b.retained.values_view()[i].expires == NEVER }
+}
+
+test "what expired in a queue makes room for what is new" {
+    let r = rig_with(Limits { max_queued: 5 })
+    let (a, _) = join_as(mut r, "a", false, 4)
+    let _ = sub(mut r, a, "t", 1)
+    r.b.closed(a, r.now)
+    for _ in 0..5 { publish(mut r.b, "t", "old", "", Pub { qos: 1, expires: r.now + 1000 }, r.now) }
+    r.now += 2000
+    publish(mut r.b, "t", "alarm", "", Pub { qos: 1 }, r.now)
+    let (_, said) = join_as(mut r, "a", false, 4)
+    assert said.view_of().find(0, said.len(), "alarm") < said.len()
+}
+
+test "a clean session leaves nothing to whoever takes over" {
+    let r = rig()
+    let a = join(mut r, "a")
+    let _ = sub(mut r, a, "t", 1)
+    let (_, said) = join_as(mut r, "a", false, 4)
+    assert said.view_of()[..4].eq(b"\x20\x02\x00\x00") && r.b.subscriptions() == 0
+}
+
+test "a packet as large as the client allows gets through, and no larger" {
+    let kinds: [(bool, u64); 3] = [(true, 0), (true, 4), (false, 0)]
+    for (v5, names) in kinds {
+        let r = rig()
+        for n in 60..110 {
+            let (c, _) = join_as(mut r, "a", true, if v5 { 5 } else { 4 })
+            r.b.conns[c.to_u64()].peer_max = 100
+            r.b.conns[c.to_u64()].names_max = if names == 0 { 0 } else { 4 }
+            let payload: Vec<u8> = Vec.filled(n, 7)
+            let m = Msg { topic: b"topic".to_vec(), payload: move payload, props: [], qos: 1, retain: false, expires: NEVER }
+            let fit = fits(r.b.conns[c.to_u64()], m)
+            push_msg(mut r.b.conns[c.to_u64()], m, 1, false, 0)
+            assert fit == (heard(mut r, c).len() <= 100)
+        }
+    }
+}
