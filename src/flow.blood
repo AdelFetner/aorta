@@ -1,0 +1,10 @@
+/// Routes and the uplinks they feed.
+namespace aorta.flow
+
+pub struct Flows {
+    pub offered: u64 = 0
+}
+
+pub fn Flows.offer(mut f: Flows, _route: u32, _topic: [u8], _payload: [u8], _wall_ms: u64) {
+    f.offered += 1
+}

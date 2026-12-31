@@ -140,6 +140,7 @@ priv fn varint_at(b: [u8], mut r: Reader) -> u64 fails { Bad } {
 @derive(Copy, Eq, Show)
 pub struct Props {
     pub session_expiry: u32 = 0
+    pub has_session_expiry: bool = false
     pub receive_max: u16 = 65535
     pub max_packet: u32 = 0
     pub topic_alias: u16 = 0
@@ -173,7 +174,7 @@ priv fn props_at(b: [u8], mut r: Reader) -> Props fails { Bad } {
                 if v > 1 { fail Bad { why: .Property } }
             }
             2 => { p.message_expiry = u32_at(b, mut q)?; p.has_expiry = true }
-            17 => { p.session_expiry = u32_at(b, mut q)? }
+            17 => { p.session_expiry = u32_at(b, mut q)?; p.has_session_expiry = true }
             24 => { p.will_delay = u32_at(b, mut q)? }
             39 => {
                 p.max_packet = u32_at(b, mut q)?
@@ -607,4 +608,15 @@ pub fn push_disconnect(mut out: std.bytes.Bytes, code: u8) {
     out.push_byte(0xe0)
     out.push_byte(1)
     out.push_byte(code)
+}
+
+/// Why a client left. A bare DISCONNECT means a normal one.
+pub fn read_disconnect(b: [u8], f: Frame, v5: bool) -> (u8, Props) fails { Bad } {
+    if f.head & 0xf != 0 { fail Bad { why: .Flags } }
+    let r = Reader { at: f.from, end: f.to }
+    if !v5 && r.at != r.end { fail Bad { why: .Length } }
+    let code: u8 = if r.at < r.end { u8_at(b, mut r)? } else { 0 }
+    let props = if r.at < r.end { props_at(b, mut r)? } else { Props {} }
+    if r.at != r.end { fail Bad { why: .Length } }
+    (code, props)
 }
