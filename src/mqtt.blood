@@ -115,6 +115,37 @@ priv fn bytes_at(b: [u8], mut r: Reader) -> Span fails { Bad } {
     s
 }
 
+/// Appends a subscription identifier property.
+pub fn push_sub_id(mut out: std.bytes.Bytes, id: u32) {
+    out.push_byte(11)
+    push_varint(mut out, id.to_u64())
+}
+
+/// Whether everything `wanted` can match is also matched by `allowed`. Both are valid filters.
+pub fn covers(allowed: [u8], wanted: [u8]) -> bool {
+    if wanted.len() > 0 && wanted[0] == '$' && allowed.len() > 0 && (allowed[0] == '+' || allowed[0] == '#') { return false }
+    let a: u64 = 0
+    let w: u64 = 0
+    loop {
+        let ae = allowed.find_byte(a, allowed.len(), '/')
+        let we = wanted.find_byte(w, wanted.len(), '/')
+        let al = allowed[a..ae]
+        let wl = wanted[w..we]
+        if al.eq("#") { return true }
+        // A wildcard asks for more than a name or `+` allows.
+        if wl.eq("#") || (wl.eq("+") && !al.eq("+")) { return false }
+        if !al.eq("+") && !al.eq(wl) { return false }
+        let a_end = ae == allowed.len()
+        let w_end = we == wanted.len()
+        if a_end && w_end { return true }
+        // "a/#" also covers "a".
+        if w_end { return allowed[ae + 1..].eq("#") }
+        if a_end { return false }
+        a = ae + 1
+        w = we + 1
+    }
+}
+
 /// UTF-8 text without U+0000, which MQTT forbids everywhere.
 priv fn text_at(b: [u8], mut r: Reader) -> Span fails { Bad } {
     let s = bytes_at(b, mut r)?
@@ -216,7 +247,7 @@ pub fn forward_props(b: [u8], p: Props, mut out: std.bytes.Bytes) fails { Bad } 
         let id = u8_at(b, mut r)?
         let keep = match id {
             1 => { let _ = u8_at(b, mut r)?; true }
-            2 => { let _ = u32_at(b, mut r)?; false }
+            2 | 24 => { let _ = u32_at(b, mut r)?; false }
             11 => { let _ = varint_at(b, mut r)?; false }
             35 => { let _ = u16_at(b, mut r)?; false }
             3 | 8 | 9 => { let _ = bytes_at(b, mut r)?; true }
@@ -234,6 +265,7 @@ pub struct Will {
     pub qos: u8
     pub retain: bool
     pub delay: u32
+    pub props: Props
 }
 
 @derive(Copy, Eq, Show)
@@ -268,7 +300,7 @@ pub fn read_connect(b: [u8], f: Frame) -> Connect fails { Bad } {
         let topic = text_at(b, mut r)?
         if !valid_topic(b[topic.from..topic.to]) { fail Bad { why: .Topic } }
         let payload = bytes_at(b, mut r)?
-        c.will = .Some(Will { topic, payload, qos: will_qos, retain: flags & 32 != 0, delay: wp.will_delay })
+        c.will = .Some(Will { topic, payload, qos: will_qos, retain: flags & 32 != 0, delay: wp.will_delay, props: wp })
     } else if flags & 0x38 != 0 {
         fail Bad { why: .Flags }
     }
@@ -349,6 +381,8 @@ pub struct Filter {
 
 pub struct Subscribe {
     pub id: u16
+    /// The MQTT 5 subscription identifier, or 0.
+    pub sub_id: u32
     pub filters: Vec<Filter>
 }
 
@@ -359,8 +393,8 @@ pub fn read_subscribe(b: [u8], f: Frame, v5: bool) -> Subscribe fails { Bad } {
     let r = Reader { at: f.from, end: f.to }
     let id = u16_at(b, mut r)?
     if id == 0 { fail Bad { why: .PacketId } }
-    if v5 { let _ = props_at(b, mut r)? }
-    let out = Subscribe { id, filters: [] }
+    let props = if v5 { props_at(b, mut r)? } else { Props {} }
+    let out = Subscribe { id, sub_id: props.sub_id.to_u32(), filters: [] }
     while r.at < r.end {
         let text = text_at(b, mut r)?
         let x = Filter { text }
@@ -495,22 +529,24 @@ pub fn push_connect(mut out: std.bytes.Bytes, h: Hello) {
     if h.password.len() > 0 { push_text(mut out, h.password) }
 }
 
-/// What the broker tells an MQTT 5 client about itself. It always declines subscription ids and
-/// shared subscriptions, so that clients do not count on them.
+/// What the broker tells an MQTT 5 client about itself.
 pub struct Offer {
     pub assigned_id: str = ""
     pub alias_max: u16 = 0
     pub receive_max: u16 = 65535
     pub max_packet: u32 = 0
+    /// When not 0, the client must use this keep-alive instead of its own.
+    pub keep_alive: u16 = 0
 }
 
 pub fn push_connack(mut out: std.bytes.Bytes, session: bool, code: u8, v5: bool, o: Offer) {
-    let props: u64 = 4
+    let props: u64 = 0
     if v5 {
         if o.assigned_id.len() > 0 { props += 3 + o.assigned_id.len() }
         if o.alias_max > 0 { props += 3 }
         if o.receive_max < 65535 { props += 3 }
         if o.max_packet > 0 { props += 5 }
+        if o.keep_alive > 0 { props += 3 }
     }
     out.push_byte(0x20)
     push_varint(mut out, if v5 { 2 + varint_len(props) + props } else { 2 })
@@ -522,10 +558,7 @@ pub fn push_connack(mut out: std.bytes.Bytes, session: bool, code: u8, v5: bool,
         if o.alias_max > 0 { out.push_byte(34); out.push_u16_be(o.alias_max) }
         if o.receive_max < 65535 { out.push_byte(33); out.push_u16_be(o.receive_max) }
         if o.max_packet > 0 { out.push_byte(39); out.push_u32_be(o.max_packet) }
-        out.push_byte(41)
-        out.push_byte(0)
-        out.push_byte(42)
-        out.push_byte(0)
+        if o.keep_alive > 0 { out.push_byte(19); out.push_u16_be(o.keep_alive) }
     }
 }
 
@@ -539,6 +572,8 @@ pub struct Meta {
     pub id: u16 = 0
     pub has_expiry: bool = false
     pub expiry: u32 = 0
+    /// MQTT 5: stands for the topic, or gives it a number when both are sent.
+    pub alias: u16 = 0
 }
 
 /// Everything of a PUBLISH but its payload, which the caller appends: `payload_len` bytes.
@@ -547,6 +582,7 @@ pub fn push_publish_head(mut out: std.bytes.Bytes, topic: [u8], payload_len: u64
     if m.qos > 0 { n += 2 }
     let pn = props.len()
     if m.has_expiry { pn += 5 }
+    if m.alias != 0 { pn += 3 }
     if v5 { n += varint_len(pn) + pn }
     out.push_byte(0x30 | (m.qos << 1) | (if m.retain { 1 } else { 0 }) | (if m.dup { 8 } else { 0 }))
     push_varint(mut out, n)
@@ -555,6 +591,7 @@ pub fn push_publish_head(mut out: std.bytes.Bytes, topic: [u8], payload_len: u64
     if v5 {
         push_varint(mut out, pn)
         if m.has_expiry { out.push_byte(2); out.push_u32_be(m.expiry) }
+        if m.alias != 0 { out.push_byte(35); out.push_u16_be(m.alias) }
         out.push_bytes(props)
     }
 }

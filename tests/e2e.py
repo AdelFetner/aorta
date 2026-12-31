@@ -598,6 +598,27 @@ def test_websocket(tmp):
     a.stop()
 
 
+def test_hashed_passwords_and_rules(tmp):
+    web = free_port()
+    line = subprocess.run([BIN, "passwd"], input=b"hunter2\n", capture_output=True, check=True).stdout.decode().strip()
+    assert line.startswith("pbkdf2:")
+    a = Aorta(tmp, f'[http]\nlisten = "127.0.0.1:{web}"\n[[user]]\nname = "pump"\npassword = "{line}"\npublish = ["d/{{user}}/#"]\n')
+    basic = lambda w: {"Authorization": "Basic " + base64.b64encode(f"pump:{w}".encode()).decode()}
+    assert http(web, "POST", "/d/pump/t", b"1", basic("nope"))[0] == 401
+    first = time.time()
+    assert http(web, "POST", "/d/pump/t", b"1", basic("hunter2"))[0] == 204
+    first = time.time() - first
+    again = time.time()
+    assert http(web, "POST", "/d/pump/t", b"1", basic("hunter2"))[0] == 204
+    assert time.time() - again < first, "the second check should not cost anything"
+    assert http(web, "POST", "/d/other/t", b"1", basic("hunter2"))[0] == 403
+    s = socket.create_connection(("127.0.0.1", a.port))
+    f = s.makefile("rb")
+    s.sendall(packet(0x10, text("MQTT") + bytes([4, 0xC2, 0, 60]) + text("c") + text("pump") + text("hunter2")))
+    assert read_packet(f) == (0x20, b"\x00\x00")
+    a.stop()
+
+
 def test_health_says_what_is_wrong(tmp):
     web = free_port()
     a = Aorta(tmp, uplink("mqtt://127.0.0.1:1") + f'[http]\nlisten = "127.0.0.1:{web}"\n')

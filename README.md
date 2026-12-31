@@ -81,13 +81,14 @@ A device that publishes `{"temperature": 21.5, "gps": {"lat": -32.9}, "debug": 7
 - **One bad reading does not block the rest.** If an HTTP cloud refuses a batch, aorta halves it until the culprit stands alone, drops that one and says so.
 - **Memory has a ceiling.** Every queue has a limit. Slow subscribers lose QoS 0 messages before they cost you the gateway, and `/metrics` counts them.
 - **TLS is real TLS.** 1.2 and 1.3 through [AWS-LC](https://github.com/aws/aws-lc), with client certificates both ways. Certificates are always checked, and there is no switch to turn that off.
+- **A stolen login reaches only its own topics**, if you write rules such as `publish = ["devices/{client}/#"]`. Passwords can be stored as hashes.
 - **A typo is an error.** An unknown setting stops the start and tells you which ones exist.
 
 ## What it speaks
 
 | In | |
 |---|---|
-| MQTT 3.1, 3.1.1 and 5 | A full broker: QoS 0, 1 and 2, retained messages, wills, persistent sessions. Over TCP, TLS or WebSockets |
+| MQTT 3.1, 3.1.1 and 5 | A full broker: QoS 0, 1 and 2, retained messages, wills, persistent sessions, shared subscriptions. Over TCP, TLS or WebSockets |
 | Modbus TCP | Holding, input, coil and discrete; 16 to 64-bit integers and floats, either word order |
 | CoAP | POST or PUT to a path |
 | HTTP and HTTPS | POST or PUT to a path |
@@ -98,9 +99,13 @@ A device that publishes `{"temperature": 21.5, "gps": {"lat": -32.9}, "debug": 7
 | HTTP and HTTPS | Batched POST, retries, `Retry-After` |
 | Formats | JSON, ThingsBoard, InfluxDB line protocol, or the payload untouched |
 
+### Does it follow the standard?
+
+The Eclipse Paho interoperability suite is the usual judge. aorta passes 10 of 10 tests for MQTT 3.1.1 and 26 of 27 for MQTT 5. The last one wants a refused subscription to answer "unspecified error" (`0x80`), and aorta answers "not authorized" (`0x87`), which the standard also allows and which says more.
+
 ## Not yet
 
-- OPC UA, serial Modbus, per-topic permissions. They have [issues](https://github.com/AdelFetner/aorta/issues).
+- OPC UA and serial Modbus. They have [issues](https://github.com/AdelFetner/aorta/issues).
 - Blood is a pre-alpha language, so this is young software on young tools. The tests are thorough, but nobody has run it for a year.
 
 ## How it is built

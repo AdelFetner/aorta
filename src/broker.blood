@@ -9,13 +9,15 @@ priv const NEVER: u64 = std.u64.MAX
 
 priv const NO_LOCAL: u8 = 1
 priv const AS_PUBLISHED: u8 = 2
-/// Marks a target that is a route, not a session.
+/// Marks a target that is a route or a shared subscription, not a session.
 priv const ROUTE: u8 = 4
+priv const SHARED: u8 = 8
 
 // MQTT 5 reason codes; the first group has older CONNACK equivalents.
 priv const RC_VERSION: u8 = 0x84
 priv const RC_CLIENT_ID: u8 = 0x85
 priv const RC_LOGIN: u8 = 0x86
+priv const RC_DENIED: u8 = 0x87
 priv const RC_BUSY: u8 = 0x89
 priv const RC_MALFORMED: u8 = 0x81
 priv const RC_PROTOCOL: u8 = 0x82
@@ -28,9 +30,28 @@ priv const RC_QUOTA: u8 = 0x93
 priv const RC_ALIAS: u8 = 0x94
 priv const RC_TOO_BIG: u8 = 0x95
 
+/// What a client may do. Rules are topic filters where `{user}` and `{client}` stand for its own
+/// names. `None` allows everything.
+pub struct Access {
+    pub publish: Option<Vec<str>> = .None
+    pub subscribe: Option<Vec<str>> = .None
+}
+
 pub struct User {
     pub name: str
+    /// Plain text, or a hash made by `aorta passwd`.
     pub password: str
+    pub access: Access = Access {}
+}
+
+/// Where a login stands. Checking a hash takes a while on purpose, so another thread does it.
+@derive(Copy, Eq, Show)
+pub enum Login {
+    Unknown
+    /// The server has to check it and call [[Broker.checked]].
+    Asked
+    Good
+    Bad
 }
 
 pub struct Limits {
@@ -49,6 +70,8 @@ pub struct Limits {
     pub topic_aliases: u16 = 32
     /// Unfinished QoS 2 messages one client may have open.
     pub receive_max: u16 = 1024
+    /// Longest keep-alive a client may choose, in seconds. 0 leaves it to them.
+    pub max_keep_alive: u16 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -60,6 +83,7 @@ pub struct Stats {
     pub delivered: u64 = 0
     pub dropped: u64 = 0
     pub bad_packets: u64 = 0
+    pub denied: u64 = 0
 }
 
 pub struct Conn {
@@ -79,6 +103,15 @@ pub struct Conn {
     priv seen_ms: u64 = 0
     priv peer_max: u64 = NEVER
     priv aliases: Vec<Vec<u8>> = []
+    /// Topics this client knows by number, in order, and how many it allows.
+    priv names: Vec<Vec<u8>> = []
+    priv names_max: u64 = 0
+    pub login: Login = .Unknown
+    /// Expanded rules. `None` allows everything.
+    priv may_publish: Option<Vec<Vec<u8>>> = .None
+    priv may_subscribe: Option<Vec<Vec<u8>>> = .None
+    /// The last topic found allowed, because devices mostly repeat themselves.
+    priv allowed_topic: Vec<u8> = []
 }
 
 priv struct Msg {
@@ -125,8 +158,16 @@ priv struct Session {
     expires: u64 = NEVER
     will: Option<Msg> = .None
     will_delay_ms: u64 = 0
+    will_expiry_ms: u64 = NEVER
     will_at: u64 = NEVER
     v5: bool = false
+}
+
+/// The sessions sharing `$share/group/filter`. Each message goes to one of them.
+priv struct Group {
+    filter: Vec<u8> = []
+    members: Vec<aorta.trie.Target> = []
+    turn: u64 = 0
 }
 
 priv struct Kept {
@@ -145,6 +186,16 @@ pub struct Broker {
     pub limits: Limits
     priv users: Vec<User>
     priv anonymous: bool
+    /// What clients without a login may do.
+    pub strangers: Access = Access {}
+    /// Hashed logins that were right before, by a keyed digest, so they are only checked once.
+    priv known: std.SecureMap<Vec<u8>, bool>
+    /// Connections whose password the server has to check.
+    pub asked: Vec<u32> = []
+    priv groups: Vec<Group> = []
+    priv free_groups: Vec<u32> = []
+    priv group_ids: std.SecureMap<Vec<u8>, u32>
+    priv ids: std.bytes.Bytes
     priv free_conns: Vec<u32>
     priv sessions: Vec<Session>
     priv free_sessions: Vec<u32>
@@ -158,6 +209,8 @@ pub struct Broker {
     priv anon_seq: u64
 }
 
+/// Topics given a number per client. They are searched one by one, so there are few.
+priv const MAX_NAMES: u64 = 16
 priv const CACHE_TOPICS: u64 = 16_384
 
 pub fn Broker.new(key: std.crypto.SipKey, move limits: Limits, move users: Vec<User>, anonymous: bool, move flows: aorta.flow.Flows) -> Broker {
@@ -168,6 +221,7 @@ pub fn Broker.new(key: std.crypto.SipKey, move limits: Limits, move users: Vec<U
         trie: aorta.trie.Trie.new(key)
         cache: std.SecureMap.with_key<Vec<u8>, Vec<aorta.trie.Target>>(key)
         retained: std.SecureMap.with_key<Vec<u8>, Kept>(key)
+        known: std.SecureMap.with_key<Vec<u8>, bool>(key), group_ids: std.SecureMap.with_key<Vec<u8>, u32>(key), ids: std.bytes.Bytes.new()
         hits: [], props: std.bytes.Bytes.new(), anon_seq: 0
     }
 }
@@ -180,6 +234,7 @@ pub fn Broker.add_route(mut b: Broker, filter: [u8], route: u32) {
 
 /// Routes and sessions share the trie, so their owner numbers must not collide.
 priv const ROUTE_BIT: u32 = 0x8000_0000
+priv const GROUP_BIT: u32 = 0x4000_0000
 
 pub fn Broker.open_conns(b: Broker) -> u64 { b.conns.len() - b.free_conns.len() }
 pub fn Broker.session_count(b: Broker) -> u64 { b.sessions.len() - b.free_sessions.len() }
@@ -207,6 +262,12 @@ pub fn Broker.open(mut b: Broker, now: u64) -> u32 {
     b.conns[i].seen_ms = now
     b.conns[i].peer_max = NEVER
     b.conns[i].aliases.clear()
+    b.conns[i].names.clear()
+    b.conns[i].names_max = 0
+    b.conns[i].login = .Unknown
+    b.conns[i].may_publish = .None
+    b.conns[i].may_subscribe = .None
+    b.conns[i].allowed_topic.clear()
     b.conns[i].rx.clear()
     b.conns[i].tx.clear()
     c
@@ -271,7 +332,8 @@ priv fn fire_will(mut b: Broker, s: u32, now: u64) {
     b.sessions[i].will_at = NEVER
     let w = std.mem.replace(mut b.sessions[i].will, .None)
     if move w is .Some(m) {
-        publish(mut b, m.topic, m.payload, m.props, Pub { qos: m.qos, retain: m.retain, expires: m.expires, from: s }, now)
+        let expires = if b.sessions[i].will_expiry_ms == NEVER { NEVER } else { now + b.sessions[i].will_expiry_ms }
+        publish(mut b, m.topic, m.payload, m.props, Pub { qos: m.qos, retain: m.retain, expires, from: s }, now)
     }
 }
 
@@ -279,7 +341,7 @@ priv fn end_session(mut b: Broker, s: u32, now: u64) {
     fire_will(mut b, s, now)
     let i = s.to_u64()
     let gone = std.mem.replace(mut b.sessions[i], blank_session())
-    for sub in gone.subs { let _ = b.trie.remove(sub.filter, s) }
+    for sub in gone.subs { let _ = drop_sub(mut b, sub.filter, s) }
     if gone.subs.len() > 0 { b.cache.clear() }
     let _ = b.by_id.remove(gone.id)
     b.free_sessions.push(s)
@@ -317,16 +379,18 @@ pub fn Broker.input(mut b: Broker, c: u32, now: u64) {
         b.conns[i].rx.clear()
         return
     }
+    if b.conns[i].login is .Asked { return }
     b.conns[i].seen_ms = now
     // The packets are read in place while the broker changes around them.
     let rx = std.mem.take(mut b.conns[i].rx)
     let at: u64 = 0
     let r = try {
-        while !b.conns[i].closing {
+        while !b.conns[i].closing && !(b.conns[i].login is .Asked) {
             // Before CONNECT a stranger gets to buffer very little.
             let max = if b.conns[i].session == NONE { std.num.min<u64>(b.limits.max_packet, 65_536) } else { b.limits.max_packet }
             let .Some(f) = aorta.mqtt.next_frame(rx, at, max)? else { break }
             packet(mut b, c, rx, f, now)?
+            if b.conns[i].login is .Asked { break }
             at = f.to
         }
     }
@@ -422,22 +486,123 @@ priv fn refuse(mut b: Broker, c: u32, v5: bool, code: u8) {
     touch(mut b, c)
 }
 
-/// Whether a login is good enough. `None` stands for a client that gave no name.
-pub fn Broker.admits(b: Broker, user: Option<[u8]>, password: [u8]) -> bool {
-    let .Some(u) = user else { return b.anonymous }
-    let ok = false
+/// Finds the user a login belongs to. `Asked` means that its hash still has to be checked.
+priv fn check(b: Broker, user: [u8], password: [u8]) -> (Login, u64) {
+    let found: (Login, u64) = (.Bad, 0)
     // Every entry is compared, so the time taken does not say which names exist.
-    for x in b.users {
-        let name = std.crypto.ct_eq(x.name, u)
-        let word = std.crypto.ct_eq(x.password, password)
-        if name && word { ok = true }
+    for k in 0..b.users.len() {
+        if !std.crypto.ct_eq(b.users[k].name, user) { continue }
+        found = if b.users[k].password.starts_with("pbkdf2:") {
+            (if b.known.contains(digest(user, password)) { .Good } else { .Asked }, k)
+        } else {
+            (if std.crypto.ct_eq(b.users[k].password, password) { .Good } else { .Bad }, k)
+        }
     }
-    ok || (b.anonymous && b.users.is_empty())
+    found
 }
 
-priv fn allowed(b: Broker, rx: [u8], q: aorta.mqtt.Connect) -> bool {
-    let user: Option<[u8]> = if q.user is .Some(u) { .Some(rx[u.from..u.to]) } else { .None }
-    b.admits(user, if q.password is .Some(p) { rx[p.from..p.to] } else { rx[0..0] })
+priv fn digest(user: [u8], password: [u8]) -> Vec<u8> {
+    let d = std.bytes.Bytes.new()
+    d.push_u64_be(user.len())
+    d.push_bytes(user)
+    d.push_bytes(password)
+    let v: Vec<u8> = []
+    v.push_bytes(std.crypto.sha256(d))
+    v
+}
+
+/// Whether a login may publish, for HTTP. `None` stands for a client that gave no name, and
+/// `Asked` for a hash that was never checked: the caller does that and calls [[Broker.vouch]].
+pub fn Broker.admits(b: Broker, user: Option<[u8]>, password: [u8]) -> Login {
+    let .Some(u) = user else { return if b.anonymous { .Good } else { .Bad } }
+    if b.users.is_empty() { return if b.anonymous { .Good } else { .Bad } }
+    check(b, u, password).0
+}
+
+/// The hash stored for `user`, for whoever checks it.
+pub fn Broker.hash_of(b: Broker, user: [u8]) -> str {
+    for x in b.users { if user.eq(x.name) { return x.password.clone() } }
+    ""
+}
+
+/// Remembers that a hashed login was right.
+pub fn Broker.vouch(mut b: Broker, user: [u8], password: [u8]) { b.known.insert(digest(user, password), true) }
+
+/// The login a waiting connection brought: its name and password.
+pub fn Broker.login_of(b: Broker, c: u32) -> (Vec<u8>, Vec<u8>) {
+    let rx: [u8] = b.conns[c.to_u64()].rx
+    let r = try {
+        let .Some(f) = aorta.mqtt.next_frame(rx, 0, 65_536)? else { return ([], []) }
+        let q = aorta.mqtt.read_connect(rx, f)?
+        let .Some(u) = q.user else { return ([], []) }
+        let word: [u8] = if q.password is .Some(p) { rx[p.from..p.to] } else { rx[0..0] }
+        (rx[u.from..u.to].to_vec(), word.to_vec())
+    }
+    match move r {
+        .Ok(x) => x
+        .Err(_) => ([], [])
+    }
+}
+
+/// The password check is done; the CONNECT that asked for it goes on.
+pub fn Broker.checked(mut b: Broker, c: u32, gen: u32, good: bool, now: u64) {
+    let i = c.to_u64()
+    if !b.conns[i].live || b.conns[i].gen != gen || !(b.conns[i].login is .Asked) { return }
+    if good {
+        let (user, word) = b.login_of(c)
+        b.vouch(user, word)
+    }
+    b.conns[i].login = if good { .Good } else { .Bad }
+    b.input(c, now)
+}
+
+/// Rules with the client's names filled in. A name with a slash or wildcard would reach further
+/// than its owner should, so rules that need such a name are left out.
+priv fn expand(rules: Option<Vec<str>>, user: [u8], client: [u8]) -> Option<Vec<Vec<u8>>> {
+    let .Some(rs) = rules else { return .None }
+    let out: Vec<Vec<u8>> = []
+    for r in rs {
+        let text = r.clone()
+        let fine = true
+        let names: [(str, [u8]); 2] = [("{user}", user), ("{client}", client)]
+        for (hole, name) in names {
+            if !text.contains(hole) { continue }
+            for ch in name { if ch == '/' || ch == '+' || ch == '#' { fine = false } }
+            if name.is_empty() { fine = false }
+            text = text.replace(hole, std.text.from_utf8_lossy(name))
+        }
+        if fine { out.push(std.bytes.of_str(text)) }
+    }
+    .Some(move out)
+}
+
+/// Whether a user, or a stranger without a name, may publish on `topic`. For HTTP, where there is no
+/// client id: rules that need one are left out.
+pub fn Broker.lets(mut b: Broker, user: [u8], topic: [u8]) -> bool {
+    let rules = b.strangers.publish.clone()
+    for x in b.users { if user.eq(x.name) { rules = x.access.publish.clone() } }
+    let .Some(rs) = expand(rules, user, "") else { return true }
+    for r in rs { if aorta.mqtt.matches(r, topic) { return true } }
+    b.stats.denied += 1
+    false
+}
+
+priv fn may_publish(mut conn: Conn, topic: [u8]) -> bool {
+    let .Some(rules) = conn.may_publish else { return true }
+    if conn.allowed_topic.view_of().eq(topic) { return true }
+    for r in rules {
+        if aorta.mqtt.matches(r, topic) {
+            conn.allowed_topic = topic.to_vec()
+            return true
+        }
+    }
+    false
+}
+
+priv fn may_subscribe(conn: Conn, filter: [u8]) -> bool {
+    let .Some(rules) = conn.may_subscribe else { return true }
+    for r in rules { if aorta.mqtt.covers(r, filter) { return true } }
+    false
 }
 
 priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) fails { aorta.mqtt.Bad } {
@@ -451,7 +616,25 @@ priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) 
         }
     }
     let v5 = q.version == 5
-    if !allowed(b, rx, q) { return refuse(mut b, c, v5, RC_LOGIN) }
+    let access = b.strangers.clone()
+    let user: Vec<u8> = []
+    if q.user is .Some(u) && !b.users.is_empty() {
+        user = rx[u.from..u.to].to_vec()
+        let word: [u8] = if q.password is .Some(p) { rx[p.from..p.to] } else { rx[0..0] }
+        let (found, k) = check(b, user, word)
+        let verdict = if b.conns[i].login is .Unknown || !(found is .Asked) { found } else { b.conns[i].login }
+        match verdict {
+            .Good => { access = b.users[k].access.clone() }
+            .Asked => {
+                b.conns[i].login = .Asked
+                b.asked.push(c)
+                return
+            }
+            _ => return refuse(mut b, c, v5, RC_LOGIN)
+        }
+    } else if !b.anonymous {
+        return refuse(mut b, c, v5, RC_LOGIN)
+    }
     let id: Vec<u8> = rx[q.client_id.from..q.client_id.to].to_vec()
     let assigned = ""
     if id.is_empty() {
@@ -459,6 +642,14 @@ priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) 
         b.anon_seq += 1
         assigned = "aorta-${b.anon_seq}-${now}"
         id.push_bytes(assigned)
+    }
+    b.conns[i].may_publish = expand(access.publish, user, id)
+    b.conns[i].may_subscribe = expand(access.subscribe, user, id)
+    if q.will is .Some(x) {
+        if !may_publish(mut b.conns[i], rx[x.topic.from..x.topic.to]) {
+            b.stats.denied += 1
+            return refuse(mut b, c, v5, RC_DENIED)
+        }
     }
 
     let present = false
@@ -496,22 +687,31 @@ priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) 
     b.sessions[k].will_at = NEVER
     b.sessions[k].window = std.num.min<u64>(b.limits.window, q.props.receive_max.to_u64())
     b.sessions[k].expiry_s = if v5 { q.props.session_expiry.to_u64() } else if q.clean { 0 } else { b.limits.session_expiry_s }
-    b.sessions[k].will = match q.will {
-        .Some(w) => .Some(Msg {
+    b.sessions[k].will = .None
+    b.sessions[k].will_expiry_ms = NEVER
+    if q.will is .Some(w) {
+        let props = std.bytes.Bytes.new()
+        aorta.mqtt.forward_props(rx, w.props, mut props)?
+        b.sessions[k].will = .Some(Msg {
             topic: rx[w.topic.from..w.topic.to].to_vec(), payload: rx[w.payload.from..w.payload.to].to_vec()
-            props: [], qos: w.qos, retain: w.retain, expires: NEVER
+            props: props.into_vec(), qos: w.qos, retain: w.retain, expires: NEVER
         })
-        .None => .None
+        if w.props.has_expiry { b.sessions[k].will_expiry_ms = w.props.message_expiry.to_u64() * 1000 }
     }
     b.sessions[k].will_delay_ms = if q.will is .Some(w) { w.delay.to_u64() * 1000 } else { 0 }
     b.conns[i].session = s
     b.conns[i].v5 = v5
-    b.conns[i].keep_ms = q.keep_alive.to_u64() * 1500
+    let cap = b.limits.max_keep_alive
+    // Only MQTT 5 can tell the client. Older ones keep their own.
+    let capped = v5 && cap != 0 && (q.keep_alive == 0 || q.keep_alive > cap)
+    b.conns[i].keep_ms = (if capped { cap } else { q.keep_alive }).to_u64() * 1500
+    b.conns[i].names_max = std.num.min<u64>(q.props.alias_max.to_u64(), MAX_NAMES)
     b.conns[i].peer_max = if q.props.max_packet == 0 { NEVER } else { q.props.max_packet.to_u64() }
     b.stats.connects += 1
     aorta.mqtt.push_connack(mut b.conns[i].tx, present, 0, v5, aorta.mqtt.Offer {
         assigned_id: move assigned, alias_max: b.limits.topic_aliases
         receive_max: b.limits.receive_max, max_packet: b.limits.max_packet.to_u32()
+        keep_alive: if capped { cap } else { 0 }
     })
     touch(mut b, c)
     if present { resend(mut b, s, now) }
@@ -538,11 +738,21 @@ priv fn push_msg(mut conn: Conn, m: Msg, id: u16, dup: bool, now: u64) {
     let has_expiry = m.expires != NEVER
     // Rounded up, and at least a second, so that a message sent in time does not say it is dead.
     let left: u64 = if has_expiry && m.expires > now { (m.expires - now + 999) / 1000 } else { 1 }
+    let (alias, fresh) = name_for(mut conn, m.topic)
     aorta.mqtt.push_publish(
-        mut conn.tx, m.topic, m.payload
-        aorta.mqtt.Meta { qos: m.qos, retain: m.retain, dup, id, has_expiry, expiry: left.to_u32() }
+        mut conn.tx, if alias == 0 || fresh { m.topic.view_of() } else { "" }, m.payload
+        aorta.mqtt.Meta { qos: m.qos, retain: m.retain, dup, id, has_expiry, expiry: left.to_u32(), alias }
         m.props, v5
     )
+}
+
+/// The number a client knows `topic` by, and whether it is about to learn it. 0 when it has none.
+priv fn name_for(mut conn: Conn, topic: [u8]) -> (u16, bool) {
+    if conn.names_max == 0 { return (0, false) }
+    for k in 0..conn.names.len() { if conn.names[k].view_of().eq(topic) { return (k.to_u16() + 1, false) } }
+    if conn.names.len() >= conn.names_max { return (0, false) }
+    conn.names.push(topic.to_vec())
+    (conn.names.len().to_u16(), true)
 }
 
 /// Finishes the in-flight message `id` when it is at `stage` with the given QoS.
@@ -633,20 +843,27 @@ priv fn on_publish(mut b: Broker, c: u32, s: u32, rx: [u8], f: aorta.mqtt.Frame,
     props.clear()
     if p.props.raw.len() > 0 { aorta.mqtt.forward_props(rx, p.props, mut props)? }
     let payload: [u8] = rx[p.payload.from..p.payload.to]
+    let denied = false
     let a = p.props.topic_alias.to_u64()
     if a == 0 {
-        publish(mut b, rx[p.topic.from..p.topic.to], payload, props, how, now)
+        let topic = rx[p.topic.from..p.topic.to]
+        if may_publish(mut b.conns[i], topic) { publish(mut b, topic, payload, props, how, now) } else { denied = true }
     } else {
         if a > b.limits.topic_aliases.to_u64() { return hang_up(mut b, c, RC_ALIAS) }
         while b.conns[i].aliases.len() <= a { b.conns[i].aliases.push([]) }
         if p.topic.len() > 0 { b.conns[i].aliases[a] = rx[p.topic.from..p.topic.to].to_vec() }
         let topic = b.conns[i].aliases[a].clone()
         if topic.is_empty() { return hang_up(mut b, c, RC_PROTOCOL) }
-        publish(mut b, topic, payload, props, how, now)
+        if may_publish(mut b.conns[i], topic) { publish(mut b, topic, payload, props, how, now) } else { denied = true }
     }
     b.props = move props
+    if denied {
+        b.stats.denied += 1
+        // The refusal ends the exchange, so the packet id is free again.
+        if v5 && p.qos == 2 { b.sessions[s.to_u64()].inbound.retain { x => x != p.id } }
+    }
     if p.qos > 0 {
-        aorta.mqtt.push_ack(mut b.conns[i].tx, if p.qos == 1 { aorta.mqtt.PUBACK } else { aorta.mqtt.PUBREC }, p.id, 0, v5)
+        aorta.mqtt.push_ack(mut b.conns[i].tx, if p.qos == 1 { aorta.mqtt.PUBACK } else { aorta.mqtt.PUBREC }, p.id, if denied { RC_DENIED } else { 0 }, v5)
         touch(mut b, c)
     }
 }
@@ -674,35 +891,68 @@ priv fn publish(mut b: Broker, topic: [u8], payload: [u8], props: [u8], how: Pub
         for t in b.cache.values_view()[at] { hits.push(t) }
     } else {
         b.trie.lookup(topic, mut hits)
-        // Overlapping filters of one client count once, at their highest QoS.
-        if hits.len() > 1 {
-            hits.sort_by { x, y => x.owner.cmp(y.owner) }
-            let kept: u64 = 0
-            for j in 1..hits.len() {
-                if hits[j].owner == hits[kept].owner {
-                    let q = std.num.max<u8>(hits[j].qos, hits[kept].qos)
-                    hits[kept].flags = hits[kept].flags | (hits[j].flags & AS_PUBLISHED)
-                    hits[kept].flags = hits[kept].flags & (hits[j].flags | ~NO_LOCAL)
-                    hits[kept].qos = q
-                } else {
-                    kept += 1
-                    hits[kept] = hits[j]
-                }
-            }
-            hits.truncate(kept + 1)
-        }
+        // Overlapping filters of one client end up side by side.
+        if hits.len() > 1 { hits.sort_by { x, y => x.owner.cmp(y.owner) } }
         if b.cache.len() < CACHE_TOPICS { b.cache.insert(topic.to_vec(), hits.clone()) }
     }
-    for t in hits {
+    let at: u64 = 0
+    while at < hits.len() {
+        let t = hits[at]
+        at += 1
         if t.flags & ROUTE != 0 {
             b.flows.offer(t.owner & ~ROUTE_BIT, topic, payload)
-        } else {
-            if t.flags & NO_LOCAL != 0 && t.owner == how.from { continue }
-            let retain = how.retain && t.flags & AS_PUBLISHED != 0
-            deliver(mut b, t.owner, topic, payload, props, std.num.min<u8>(how.qos, t.qos), retain, how.expires, now)
+            continue
         }
+        if t.flags & SHARED != 0 {
+            share_out(mut b, (t.owner & ~GROUP_BIT).to_u64(), topic, payload, props, how, now)
+            continue
+        }
+        // One delivery per client, at the highest QoS it asked for, with every id it gave.
+        let end = at
+        while end < hits.len() && hits[end].owner == t.owner { end += 1 }
+        let qos = t.qos
+        let flags = t.flags
+        let ids = t.id != 0
+        for k in at..end {
+            qos = std.num.max<u8>(qos, hits[k].qos)
+            flags = (flags | (hits[k].flags & AS_PUBLISHED)) & (hits[k].flags | ~NO_LOCAL)
+            if hits[k].id != 0 { ids = true }
+        }
+        let first = at - 1
+        at = end
+        if flags & NO_LOCAL != 0 && t.owner == how.from { continue }
+        let retain = how.retain && flags & AS_PUBLISHED != 0
+        let q = std.num.min<u8>(how.qos, qos)
+        if !ids {
+            deliver(mut b, t.owner, topic, payload, props, q, retain, how.expires, now)
+            continue
+        }
+        let more = std.mem.take(mut b.ids)
+        more.clear()
+        more.push_bytes(props)
+        for k in first..end { if hits[k].id != 0 { aorta.mqtt.push_sub_id(mut more, hits[k].id) } }
+        deliver(mut b, t.owner, topic, payload, more, q, retain, how.expires, now)
+        b.ids = move more
     }
     b.hits = move hits
+}
+
+/// Gives the message to one member, in turns, and to one that is connected if there is any.
+priv fn share_out(mut b: Broker, g: u64, topic: [u8], payload: [u8], props: [u8], how: Pub, now: u64) {
+    let n = b.groups[g].members.len()
+    if n == 0 { return }
+    let start = b.groups[g].turn
+    let pick = start % n
+    for k in 0..n {
+        let m = b.groups[g].members[(start + k) % n]
+        if b.sessions[m.owner.to_u64()].conn != NONE { pick = (start + k) % n; break }
+    }
+    b.groups[g].turn = pick + 1
+    let m = b.groups[g].members[pick]
+    let more = std.bytes.Bytes.new()
+    more.push_bytes(props)
+    if m.id != 0 { aorta.mqtt.push_sub_id(mut more, m.id) }
+    deliver(mut b, m.owner, topic, payload, more, std.num.min<u8>(how.qos, m.qos), false, how.expires, now)
 }
 
 priv fn deliver(mut b: Broker, s: u32, topic: [u8], payload: [u8], props: [u8], qos: u8, retain: bool, expires: u64, now: u64) {
@@ -719,9 +969,10 @@ priv fn deliver(mut b: Broker, s: u32, topic: [u8], payload: [u8], props: [u8], 
             }
             let has_expiry = expires != NEVER
             let left = if has_expiry { (expires - now) / 1000 } else { 0 }
+            let (alias, fresh) = name_for(mut b.conns[i], topic)
             aorta.mqtt.push_publish(
-                mut b.conns[i].tx, topic, payload
-                aorta.mqtt.Meta { retain, has_expiry, expiry: left.to_u32() }, props, b.conns[i].v5
+                mut b.conns[i].tx, if alias == 0 || fresh { topic } else { "" }, payload
+                aorta.mqtt.Meta { retain, has_expiry, expiry: left.to_u32(), alias }, props, b.conns[i].v5
             )
             b.stats.delivered += 1
             touch(mut b, c)
@@ -741,41 +992,101 @@ priv fn on_subscribe(mut b: Broker, c: u32, s: u32, rx: [u8], f: aorta.mqtt.Fram
     let q = aorta.mqtt.read_subscribe(rx, f, v5)?
     let codes: Vec<u8> = []
     let replay: Vec<aorta.mqtt.Filter> = []
+    let k = s.to_u64()
     for x in q.filters {
-        let filter: [u8] = rx[x.text.from..x.text.to]
-        if !aorta.mqtt.valid_filter(filter) || filter.starts_with("$$share/") {
+        let full: [u8] = rx[x.text.from..x.text.to]
+        let shared = full.starts_with("$$share/")
+        let filter = plain_filter(full)
+        if !aorta.mqtt.valid_filter(filter) || (shared && (filter.len() == full.len() || x.no_local)) {
             codes.push(if v5 { RC_BAD_FILTER } else { 0x80 })
             continue
         }
-        let flags: u8 = (if x.no_local { NO_LOCAL } else { 0 }) | (if x.retain_as_published { AS_PUBLISHED } else { 0 })
-        let fresh = b.trie.insert(filter, aorta.trie.Target { owner: s, qos: x.qos, flags })
-        let k = s.to_u64()
-        if fresh {
-            b.sessions[k].subs.push(Sub { filter: filter.to_vec(), qos: x.qos })
+        if !may_subscribe(b.conns[i], filter) {
+            b.stats.denied += 1
+            codes.push(if v5 { RC_DENIED } else { 0x80 })
+            continue
         }
+        let flags: u8 = (if x.no_local { NO_LOCAL } else { 0 }) | (if x.retain_as_published { AS_PUBLISHED } else { 0 })
+        let target = aorta.trie.Target { owner: s, qos: x.qos, flags, id: q.sub_id }
+        let fresh = if shared { join_group(mut b, full, target) } else { b.trie.insert(filter, target) }
+        if fresh { b.sessions[k].subs.push(Sub { filter: full.to_vec(), qos: x.qos }) }
         codes.push(x.qos)
-        if x.retain_handling == 0 || (x.retain_handling == 1 && fresh) { replay.push(x) }
+        // Shared subscriptions never get retained messages.
+        if !shared && (x.retain_handling == 0 || (x.retain_handling == 1 && fresh)) { replay.push(x) }
     }
     b.cache.clear()
     aorta.mqtt.push_codes(mut b.conns[i].tx, aorta.mqtt.SUBACK, q.id, codes, v5)
     touch(mut b, c)
-    for x in replay { send_retained(mut b, s, rx[x.text.from..x.text.to], x.qos, now) }
+    for x in replay { send_retained(mut b, s, rx[x.text.from..x.text.to], x.qos, q.sub_id, now) }
 }
 
-priv fn send_retained(mut b: Broker, s: u32, filter: [u8], qos: u8, now: u64) {
+/// The filter inside `$share/group/filter`, or `full` itself when it is not a shared one.
+priv fn plain_filter(full: [u8]) -> [u8] from { full } {
+    if !full.starts_with("$$share/") { return full }
+    let slash = full.find_byte(7, full.len(), '/')
+    // The group needs a name without wildcards.
+    if slash == 7 || slash == full.len() || !aorta.mqtt.valid_topic(full[7..slash]) { return full }
+    full[slash + 1..]
+}
+
+/// Adds a member to the group `full` names, and answers whether it is new there.
+priv fn join_group(mut b: Broker, full: [u8], member: aorta.trie.Target) -> bool {
+    let g: u32 = 0
+    if b.group_ids.index_of_slice_opt(full) is .Some(at) { g = b.group_ids.values_view()[at] } else {
+        let fresh = Group { filter: plain_filter(full).to_vec() }
+        g = match (try b.free_groups.pop()) {
+            .Ok(k) => { b.groups[k.to_u64()] = move fresh; k }
+            .Err(_) => { b.groups.push(move fresh); (b.groups.len() - 1).to_u32() }
+        }
+        b.group_ids.insert(full.to_vec(), g)
+        let _ = b.trie.insert(plain_filter(full), aorta.trie.Target { owner: g | GROUP_BIT, qos: 2, flags: SHARED })
+    }
+    let i = g.to_u64()
+    for k in 0..b.groups[i].members.len() {
+        if b.groups[i].members[k].owner == member.owner { b.groups[i].members[k] = member; return false }
+    }
+    b.groups[i].members.push(member)
+    true
+}
+
+/// Ends one subscription of `s`, shared or not. Answers whether it existed.
+priv fn drop_sub(mut b: Broker, full: [u8], s: u32) -> bool {
+    if !full.starts_with("$$share/") { return b.trie.remove(full, s) }
+    let .Some(at) = b.group_ids.index_of_slice_opt(full) else { return false }
+    let g = b.group_ids.values_view()[at]
+    let i = g.to_u64()
+    let before = b.groups[i].members.len()
+    b.groups[i].members.retain { m => m.owner != s }
+    if b.groups[i].members.is_empty() {
+        let filter = std.mem.take(mut b.groups[i].filter)
+        let _ = b.trie.remove(filter, g | GROUP_BIT)
+        let _ = b.group_ids.remove(full.to_vec())
+        b.free_groups.push(g)
+    }
+    b.groups[i].members.len() < before
+}
+
+priv fn with_id(props: [u8], id: u32) -> Vec<u8> {
+    let v = std.bytes.Bytes.new()
+    v.push_bytes(props)
+    if id != 0 { aorta.mqtt.push_sub_id(mut v, id) }
+    v.into_vec()
+}
+
+priv fn send_retained(mut b: Broker, s: u32, filter: [u8], qos: u8, id: u32, now: u64) {
     let retained = std.mem.replace(mut b.retained, std.SecureMap.with_key<Vec<u8>, Kept>(std.crypto.SipKey.from_bytes([0; 16])))
     let wild = filter.find_byte(0, filter.len(), '+') != filter.len() || filter.ends_with("#")
     if !wild {
         if retained.index_of_slice_opt(filter) is .Some(at) {
             let r = retained.values_view()[at]
-            if r.expires > now { deliver(mut b, s, filter, r.payload, r.props, std.num.min<u8>(r.qos, qos), true, r.expires, now) }
+            if r.expires > now { deliver(mut b, s, filter, r.payload, with_id(r.props, id), std.num.min<u8>(r.qos, qos), true, r.expires, now) }
         }
     } else {
         for at in 0..retained.len() {
             let topic = retained.keys_view()[at]
             if !aorta.mqtt.matches(filter, topic) { continue }
             let r = retained.values_view()[at]
-            if r.expires > now { deliver(mut b, s, topic, r.payload, r.props, std.num.min<u8>(r.qos, qos), true, r.expires, now) }
+            if r.expires > now { deliver(mut b, s, topic, r.payload, with_id(r.props, id), std.num.min<u8>(r.qos, qos), true, r.expires, now) }
         }
     }
     b.retained = move retained
@@ -789,7 +1100,7 @@ priv fn on_unsubscribe(mut b: Broker, c: u32, s: u32, rx: [u8], f: aorta.mqtt.Fr
     let k = s.to_u64()
     for x in q.filters {
         let filter: [u8] = rx[x.text.from..x.text.to]
-        if b.trie.remove(filter, s) {
+        if drop_sub(mut b, filter, s) {
             b.sessions[k].subs.retain { y => !y.filter.view_of().eq(filter) }
             codes.push(0)
         } else {

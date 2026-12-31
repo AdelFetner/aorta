@@ -28,6 +28,8 @@ pub struct World {
     pub http: aorta.http.Server
     pub recent: aorta.coap.Recent
     pub coap_messages: u64 = 0
+    /// HTTP requests whose login has to be checked, with their `Authorization`.
+    pub http_asked: Vec<(u32, Vec<u8>)> = []
     pub started_ms: u64 = 0
     /// Our own certificate, for the TLS listeners.
     pub tls: Option<aorta.tls.Context> = .None
@@ -46,10 +48,26 @@ priv struct Link {
     said: str = ""
 }
 
-/// A host name for the resolver thread, and its answer. Looking a name up can take many seconds
-/// when the network is down, and the devices must not wait for it.
-priv struct Question { far: u32, host: str }
-priv struct Answer { far: u32, hosts: Vec<str> }
+/// Slow work for the helper thread. Looking a name up can take many seconds when the network is
+/// down, and checking a password is slow on purpose. The devices must not wait for either.
+priv enum Question {
+    Resolve { far: u32, host: str }
+    Check { who: Asker, word: Vec<u8>, hash: str }
+}
+
+/// The connection whose login is being checked. For HTTP, the name to remember when it is right.
+priv struct Asker {
+    http: bool
+    conn: u32
+    gen: u32
+    user: Vec<u8>
+    word: Vec<u8>
+}
+
+priv enum Answer {
+    Resolved { far: u32, hosts: Vec<str> }
+    Checked { who: Asker, good: bool }
+}
 
 /// Where the sockets of the state machines are.
 priv struct Desk {
@@ -89,19 +107,28 @@ pub fn run(cfg: Config, mut w: World) needs { Io, std.tasks.Tasks } fails { std.
     let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move answers)
     let done: Result<(), std.sys.IoError> = scope {
-        let resolver = fork { resolve(questions, answers, waker) }
+        let helper = fork { help(questions, answers, waker) }
         let r = try turn(cfg, mut w, mut net, watcher, questions, answers)
         std.sync.Channel.close(questions)
-        resolver.cancel()
+        helper.cancel()
         r
     }
     done?
 }
 
-priv fn resolve(questions: std.sync.Channel<Question>, answers: std.sync.Channel<Answer>, waker: std.sys.Waker) needs { std.sys.Dns } {
+priv fn help(questions: std.sync.Channel<Question>, answers: std.sync.Channel<Answer>, waker: std.sys.Waker) needs { std.sys.Dns, aorta.tls.Native } {
     while (try questions.recv()) is .Ok(q) {
-        let hosts: Option<Vec<str>> = try std.sys.Dns.resolve(q.host)
-        let _ = answers.try_send(Answer { far: q.far, hosts: hosts ?? [] })
+        let a: Answer = match move q {
+            .Resolve { far, host } => {
+                let hosts: Option<Vec<str>> = try std.sys.Dns.resolve(host)
+                .Resolved { far, hosts: hosts ?? [] }
+            }
+            .Check { who, word, hash } => {
+                let good = aorta.tls.check_password(word, hash)
+                .Checked { who: move who, good }
+            }
+        }
+        let _ = answers.try_send(move a)
         waker.wake()
     }
 }
@@ -178,10 +205,17 @@ priv fn turn(
                     if reads { read_http(mut d, mut net, mut w, key, role.peer, cfg, now) }
                     if e.writable && net.find(e.token) is .Some((_, r)) && r.kind is .Http { d.http_dirty.push(role.peer) }
                 }
+                .Leaving => net.discard(key)
                 .Far => far_ready(mut d, mut net, mut w, key, role.peer.to_u64(), now)
             }
         }
-        while answers.try_recv() is .Ok(a) { answered(mut d, mut net, mut w, a, now) }
+        while answers.try_recv() is .Ok(a) {
+            match move a {
+                .Resolved { far, hosts } => resolved(mut d, mut net, mut w, far.to_u64(), hosts, now)
+                .Checked { who, good } => checked(mut d, mut w, who, good, cfg, now)
+            }
+        }
+        ask_logins(mut w, questions)
         if now >= next_tick {
             next_tick = now + TICK_MS
             ticks += 1
@@ -191,7 +225,7 @@ priv fn turn(
                 if ticks % 5 == 0 { w.b.flows.uplinks[i].log.checkpoint() }
             }
             for c in w.http.idle(now, HTTP_IDLE_MS) { drop_http(d, mut net, mut w, c) }
-            net.resume()
+            net.tidy(now)
         }
         if w.devices.len() > 0 && now >= d.devices_due { run_devices(mut d, mut net, mut w, questions, now) }
         // Readings reach the disk before their devices hear that they arrived.
@@ -199,7 +233,7 @@ priv fn turn(
         // Closing a connection can publish its will, which gives others something to send.
         flush(d, mut net, mut w, mut dirty, now)
         answer_coap(mut d, net)
-        for c in std.mem.take(mut d.http_dirty) { write_http(d, mut net, mut w, c) }
+        for c in std.mem.take(mut d.http_dirty) { write_http(d, mut net, mut w, c, now) }
         busy = false
         let waiting: u64 = 0
         let hope = false
@@ -269,8 +303,8 @@ priv fn write_mqtt(d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32, now
         .Gone(_) => drop_mqtt(d, mut net, mut w, c, now)
         .Wait => ()
         .Done => if w.b.conns[i].closing {
-            net.goodbye(key)
-            drop_mqtt(d, mut net, mut w, c, now)
+            net.goodbye(key, now)
+            w.b.closed(c, now)
         }
     }
 }
@@ -300,11 +334,19 @@ priv fn read_http(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aor
         .Gone(_) => return drop_http(d, mut net, mut w, c)
         .Done => ()
     }
+    serve_http(mut w, c, cfg, now)
+    if w.http.conns[c.to_u64()].upgraded { become_mqtt(mut d, mut net, mut w, key, c, now) } else { d.http_dirty.push(c) }
+}
+
+priv fn serve_http(mut w: World, c: u32, cfg: Config, now: u64) {
     // The status page looks at all of `w`, so the server steps aside while it answers.
     let http = std.mem.replace(mut w.http, aorta.http.Server.new(0))
-    http.input(c, now) { r => respond(mut w, r, cfg, now) }
+    http.input(c, now) { r =>
+        let reply = respond(mut w, r, cfg, now)
+        if reply.status == 0 { w.http_asked.push((c, r.auth.clone())) }
+        reply
+    }
     w.http = move http
-    if w.http.conns[c.to_u64()].upgraded { become_mqtt(mut d, mut net, mut w, key, c, now) } else { d.http_dirty.push(c) }
 }
 
 /// A browser asked for a WebSocket, so its connection goes on as an MQTT client.
@@ -320,7 +362,7 @@ priv fn become_mqtt(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: a
     net.upgrade(key, rest)
 }
 
-priv fn write_http(d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32) needs { Io } {
+priv fn write_http(d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32, now: u64) needs { Io } {
     let i = c.to_u64()
     if !w.http.conns[i].live { return }
     let key = d.http[i]
@@ -328,8 +370,8 @@ priv fn write_http(d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32) nee
         .Gone(_) => drop_http(d, mut net, mut w, c)
         .Wait => ()
         .Done => if w.http.conns[i].closing {
-            net.goodbye(key)
-            drop_http(d, mut net, mut w, c)
+            net.goodbye(key, now)
+            w.http.closed(c)
         }
     }
 }
@@ -358,28 +400,62 @@ priv fn respond(mut w: World, r: aorta.http.Request, cfg: Config, now: u64) -> a
             aorta.http.Reply { status: 404 }
         }
         .Send => {
-            if !logged_in(w.b, r.auth) { return aorta.http.Reply { status: 401 } }
+            let login = if r.refused { aorta.broker.Login.Bad } else { logged_in(w.b, r.auth) }
+            if login is .Asked { return aorta.http.Reply { status: 0 } }
+            if !(login is .Good) { return aorta.http.Reply { status: 401 } }
             let topic: Vec<u8> = []
             topic.push_str(cfg.http_prefix)
             topic.push_bytes(r.path)
             let clean = aorta.mqtt.valid_topic(topic) && topic.len() <= 65535 && std.bytes.is_valid_utf8(topic)
                 && topic.view_of().find_byte(0, topic.len(), 0) == topic.len()
             if !clean { return aorta.http.Reply { status: 400 } }
+            let name: Vec<u8> = if basic(r.auth) is .Some((user, _)) { user.clone() } else { [] }
+            if !w.b.lets(name, topic) { return aorta.http.Reply { status: 403 } }
             w.b.publish(topic, r.body, false, now)
             aorta.http.Reply {}
         }
     }
 }
 
-/// Checks `Authorization: Basic ...` against the MQTT users.
-priv fn logged_in(b: aorta.broker.Broker, auth: [u8]) -> bool {
-    if auth.is_empty() { return b.admits(.None, "") }
-    if auth.len() < 6 || !aorta.uplink.same_name(auth[0..6], "basic ") { return false }
+/// The name and password in `Authorization: Basic ...`.
+priv fn basic(auth: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if auth.len() < 6 || !aorta.uplink.same_name(auth[0..6], "basic ") { return .None }
     let text: Option<Vec<u8>> = try std.enc.base64_decode_vec(auth[6..].trim_ascii(), .Standard)
-    let .Some(login) = text else { return false }
+    let .Some(login) = text else { return .None }
     let colon = login.view_of().find_byte(0, login.len(), ':')
-    if colon == login.len() { return false }
-    b.admits(.Some(login.view_of()[..colon]), login.view_of()[colon + 1..])
+    if colon == login.len() { return .None }
+    .Some((login.view_of()[..colon].to_vec(), login.view_of()[colon + 1..].to_vec()))
+}
+
+priv fn logged_in(b: aorta.broker.Broker, auth: [u8]) -> aorta.broker.Login {
+    if auth.is_empty() { return b.admits(.None, "") }
+    let .Some((user, word)) = basic(auth) else { return .Bad }
+    b.admits(.Some(user), word)
+}
+
+/// Sends the logins that need it to the helper thread.
+priv fn ask_logins(mut w: World, questions: std.sync.Channel<Question>) {
+    for c in std.mem.take(mut w.b.asked) {
+        let (user, word) = w.b.login_of(c)
+        let hash = w.b.hash_of(user)
+        let who = Asker { http: false, conn: c, gen: w.b.conns[c.to_u64()].gen, user: [], word: [] }
+        let _ = questions.try_send(Question.Check { who: move who, word: move word, hash: move hash })
+    }
+    for (c, auth) in std.mem.take(mut w.http_asked) {
+        let .Some((user, word)) = basic(auth) else { continue }
+        let hash = w.b.hash_of(user)
+        let who = Asker { http: true, conn: c, gen: w.http.conns[c.to_u64()].gen, user: move user, word: word.clone() }
+        let _ = questions.try_send(Question.Check { who: move who, word: move word, hash: move hash })
+    }
+}
+
+priv fn checked(mut d: Desk, mut w: World, who: Asker, good: bool, cfg: Config, now: u64) {
+    if !who.http { return w.b.checked(who.conn, who.gen, good, now) }
+    if good { w.b.vouch(who.user, who.word) }
+    if w.http.checked(who.conn, who.gen, good) {
+        serve_http(mut w, who.conn, cfg, now)
+        d.http_dirty.push(who.conn)
+    }
 }
 
 // CoAP
@@ -443,14 +519,13 @@ priv fn dial(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, quest
         d.links[i].turn += 1
         return connect(mut d, mut net, mut w, i, a, now)
     }
-    let _ = questions.try_send(Question { far: i.to_u32(), host: move host })
+    let _ = questions.try_send(Question.Resolve { far: i.to_u32(), host: move host })
 }
 
-priv fn answered(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, a: Answer, now: u64) needs { Io } {
-    let i = a.far.to_u64()
+priv fn resolved(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, hosts: Vec<str>, now: u64) needs { Io } {
     // The answer may come after the dial timed out.
     if !(far_state(w, i) is .Dialing) || d.links[i].key is .Some(_) { return }
-    d.links[i].addrs = std.sys.SocketAddr.from_dns(a.hosts, far_port(w, i)) ?? []
+    d.links[i].addrs = std.sys.SocketAddr.from_dns(hosts, far_port(w, i)) ?? []
     d.links[i].turn = 1
     if d.links[i].addrs.is_empty() { return lose(mut d, mut net, mut w, i, "cannot find the host ${far_host(w, i)}", now) }
     connect(mut d, mut net, mut w, i, d.links[i].addrs[0], now)

@@ -11,6 +11,7 @@
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -192,4 +193,10 @@ int64_t aorta_tls_peer_name(void *s, uint8_t *out, size_t len) {
     int n = len <= INT_MAX ? X509_NAME_get_text_by_NID(X509_get_subject_name(c), NID_commonName, (char *)out, (int)len) : -1;
     X509_free(c);
     return n > 0 ? n : 0;
+}
+
+/* PBKDF2-HMAC-SHA256, for stored passwords. */
+int32_t aorta_tls_pbkdf2(const uint8_t *word, size_t word_len, const uint8_t *salt, size_t salt_len, uint32_t rounds,
+                         uint8_t *out, size_t out_len) {
+    return PKCS5_PBKDF2_HMAC((const char *)word, word_len, salt, salt_len, rounds, EVP_sha256(), out_len, out);
 }

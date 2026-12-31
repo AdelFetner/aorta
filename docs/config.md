@@ -15,10 +15,29 @@ Check a file without starting anything: `aorta --check aorta.toml`.
 | `max_packet_kb` | `1024` | Larger packets are refused |
 | `max_queued` | `1000` | Messages kept per client that is away or slow |
 | `session_hours` | `24` | How long an MQTT 3 session outlives its connection |
+| `max_keep_alive` | `0` | Longest keep-alive an MQTT 5 client may use, in seconds. 0 leaves it to them |
+| `publish`, `subscribe` | everything | What clients without a login may do. See below |
 
 ## `[[user]]`: who may log in
 
-`name` and `password`. As soon as there is one user, strangers are kept out, over MQTT and HTTP alike.
+| Setting | |
+|---|---|
+| `name` | |
+| `password` | Plain text, `"${FROM_THE_ENVIRONMENT}"`, or a hash made with `aorta passwd` |
+| `publish` | Topic filters this user may publish to. Left out, it may publish anywhere |
+| `subscribe` | Topic filters this user may subscribe to, or to parts of |
+
+In rules, `{user}` and `{client}` stand for the client's own names, so one user can serve a whole fleet and each device still only reaches its own topics:
+
+```toml
+[[user]]
+name = "fleet"
+password = "pbkdf2:100000:..."
+publish = ["devices/{client}/#"]
+subscribe = ["devices/{client}/set"]
+```
+
+A client whose name contains `/`, `+` or `#` gets nothing from such a rule. As soon as there is one user, strangers are kept out, over MQTT and HTTP alike.
 
 ## `[http]` and `[coap]`: other ways in
 

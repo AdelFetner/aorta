@@ -12,6 +12,8 @@ pub enum Kind {
     Coap
     /// An uplink or a Modbus device: something aorta connects to.
     Far
+    /// We said goodbye and only wait for the other side to finish.
+    Leaving
 }
 
 @derive(Copy, Eq, Show)
@@ -46,6 +48,8 @@ pub linear struct Wires {
     priv scratch: std.bytes.Bytes
     /// Listeners that ran out of file descriptors, waiting for the next tick.
     priv paused: Vec<Key>
+    /// Connections in `Leaving`, and when to stop waiting.
+    priv leaving: Vec<(Key, u64)>
     pub max_frame: u64
 }
 
@@ -56,7 +60,7 @@ priv fn slot(key: Key) -> u64 { key.k.raw() & 0xffff_ffff }
 priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
 pub fn Wires.new(max_frame: u64) -> Wires needs { std.sys.Poll } fails { std.sys.IoError } {
-    Wires { poller: std.sys.Poll.open()?, socks: std.SlotMap.new(), roles: [], writing: [], scratch: std.bytes.Bytes.new(), paused: [], max_frame }
+    Wires { poller: std.sys.Poll.open()?, socks: std.SlotMap.new(), roles: [], writing: [], scratch: std.bytes.Bytes.new(), paused: [], leaving: [], max_frame }
 }
 
 pub fn Wires.close(move w: Wires) needs { std.sys.Poll, std.sys.Net, aorta.tls.Native } {
@@ -288,8 +292,14 @@ priv fn send_wrapped(mut s: Sock, tx: std.bytes.Bytes, mut sent: u64) -> Flow ne
     }
 }
 
-/// Ends our side politely before the socket is dropped.
-pub fn Wires.goodbye(mut w: Wires, key: Key) needs { std.sys.Net, aorta.tls.Native } {
+priv const LEAVE_MS: u64 = 5000
+
+/// Ends our side and lets the other one finish. Closing at once while it is still sending would
+/// reset the connection, and it might never read why we left.
+pub fn Wires.goodbye(mut w: Wires, key: Key, now: u64) needs { std.sys.Net, std.sys.Poll, aorta.tls.Native } {
+    w.reassign(key, Role { kind: .Leaving, peer: 0 })
+    w.leaving.push((key, now + LEAVE_MS))
+    w.watch(key, false)
     w.socks.update(key.k) { mut s =>
         if s.ws is .Some(_) {
             let bye = std.bytes.Bytes.new()
@@ -336,7 +346,28 @@ pub fn Wires.accept(mut w: Wires, listener: Key) -> Option<std.os.Fd> needs { st
     }
 }
 
-pub fn Wires.resume(mut w: Wires) needs { std.sys.Poll } {
+/// Throws away what a leaving connection still sends, and closes it when it is done.
+pub fn Wires.discard(mut w: Wires, key: Key) needs { std.sys.Net, std.sys.Poll, aorta.tls.Native } {
+    let gone = false
+    let scratch = std.mem.take(mut w.scratch)
+    w.socks.update(key.k) { mut s =>
+        scratch.clear()
+        match (try std.sys.Net.recv_upto(s.fd, mut scratch, READ_CHUNK)) {
+            .Ok(n) => { gone = n == 0 }
+            .Err(e) => { gone = !(e.kind is .WouldBlock) }
+        }
+    } ?? ()
+    w.scratch = move scratch
+    if gone { w.drop(key) }
+}
+
+/// Wakes listeners that ran out of descriptors, and drops connections that took too long to leave.
+/// Call it every second or so.
+pub fn Wires.tidy(mut w: Wires, now: u64) needs { std.sys.Net, std.sys.Poll, aorta.tls.Native } {
+    for (key, at) in std.mem.take(mut w.leaving) {
+        if !w.socks.contains(key.k) { continue }
+        if now >= at { w.drop(key) } else { w.leaving.push((key, at)) }
+    }
     for key in std.mem.take(mut w.paused) {
         if w.socks.get_view(key.k) is .Some(s) {
             let _ = try std.sys.Poll.register_fd(mut w.poller, std.os.Fd.borrow(s.fd), std.sys.Token { raw: key.k.raw() }, readable())
