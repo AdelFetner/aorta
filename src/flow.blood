@@ -78,10 +78,15 @@ priv fn run(mut f: Flows, i: u64, u: u64, topic: [u8], payload: [u8], ts: u64) {
         .Ok((sent, kept, bad)) => {
             f.readings += sent
             f.unchanged += kept
-            f.unreadable += bad
+            f.unreadable += bad + f.scratch.void
+            if bad > 0 && !f.told[i] {
+                f.told[i] = true
+                f.news.push("route ${f.routes[i].name}: a reading on ${std.text.from_utf8_lossy(topic)} was left out, for a name the cloud would not take or for its size")
+            }
         }
         .Err(_) => { f.unreadable += 1 }
     }
+    f.scratch.void = 0
     if f.scratch.blank > 0 {
         f.blank += f.scratch.blank
         f.scratch.blank = 0
@@ -98,9 +103,6 @@ priv const MAX_OUTPUT: u64 = 33_554_432
 /// Longest device name.
 priv const MAX_NAME: u64 = 1024
 
-/// Whether a server will take this topic, rather than end the connection over it.
-priv fn fits_topic(t: [u8]) -> bool { t.len() <= 65_535 && aorta.mqtt.valid_topic(t) && t.find_byte(0, t.len(), 0) == t.len() && std.bytes.is_valid_utf8(t) }
-
 /// Answers how many readings were queued, how many the filter kept back, and how many make no sense.
 priv fn queue(r: aorta.route.Route, mqtt: bool, mut only: aorta.filter.Filter, mut log: aorta.spool.Log, topic: [u8], payload: [u8], wall_ms: u64, mut w: aorta.route.Reading) -> (u64, u64, u64)
     fails { aorta.route.NotJson }
@@ -113,7 +115,7 @@ priv fn queue(r: aorta.route.Route, mqtt: bool, mut only: aorta.filter.Filter, m
     r.apply(topic, payload, wall_ms, mut w) { x =>
         bytes += x.topic.len() + x.device.len() + x.body.len()
         // Names from a payload can be anything, and one array can hold many copies of a long one.
-        if (bytes > MAX_OUTPUT && sent + kept > 0) || x.device.len() > MAX_NAME || (mqtt && !fits_topic(x.topic)) { bad += 1 } else if filtering && !only.pass(topic, x.device, x.values(r.format), x.ts) { kept += 1 } else {
+        if (bytes > MAX_OUTPUT && sent + kept > 0) || x.device.len() > MAX_NAME || (mqtt && !aorta.mqtt.fits_topic(x.topic)) { bad += 1 } else if filtering && !only.pass(topic, x.device, x.values(r.format), x.ts) { kept += 1 } else {
             log.append(r.format.code(), x.topic, x.device, x.body)
             sent += 1
         }

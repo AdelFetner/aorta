@@ -136,13 +136,16 @@ priv fn config_of(c: aorta.config.Settings, file: str) -> Config {
 }
 
 /// Runs until asked to stop.
-pub fn run(move plan: aorta.setup.Plan, file: str, version: str) needs { Io, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+pub fn run(move plan: aorta.setup.Plan, file: str, version: str) needs { Io, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, aorta.config.BadConfig } {
     let aorta.setup.Plan { cfg: s, tls, uplink_tls } = move plan
     let cfg = config_of(s, file)
     let key = std.crypto.SipKey.random()?
     let aorta.config.Settings { limits, users, anonymous, strangers, uplinks, routes, machines, .. } = move s
     let max_body = limits.max_packet
     let ups: Vec<aorta.uplink.Uplink> = []
+    let mine = aorta.setup.claim(cfg.spool)?
+    defer aorta.setup.unclaim(move mine)
+    aorta.setup.strays([u.name.clone() for u in uplinks], cfg.spool)
     for u in move uplinks {
         let log = aorta.setup.queue(u.name, cfg.spool)?
         ups.push(aorta.uplink.Uplink.new(move u, move log))
@@ -810,7 +813,7 @@ priv fn dial(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, quest
     if is_uplink(w, i) { w.b.flows.uplinks[i].dialing(now) } else { let k = device_at(w, i); w.devices[k].dialing(now) }
     if !is_uplink(w, i) && !w.devices[device_at(w, i)].line().path.is_empty() { return open_line(mut d, mut net, mut w, i, now) }
     let host = far_host(w, i)
-    let literal: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_bytes("$host:${far_port(w, i)}")
+    let literal: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_bytes(aorta.uplink.written(host, far_port(w, i)))
     if literal is .Some(a) { return connect(mut d, mut net, mut w, i, a, now) }
     // Every address found last time gets a try before asking again.
     if d.links[i].turn < d.links[i].addrs.len() {
@@ -912,7 +915,7 @@ priv fn grumble(mut d: Desk, w: World, i: u64, now: u64) needs { Io } {
 priv fn far_ready(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, i: u64, now: u64) needs { Io } {
     if far_state(w, i) is .Dialing {
         if (try net.finish_connect(key)) is .Err(e) {
-            return lose(mut d, mut net, mut w, i, "cannot connect to ${far_host(w, i)}:${far_port(w, i)}: ${e.kind.message()}", now)
+            return lose(mut d, mut net, mut w, i, "cannot connect to ${aorta.uplink.written(far_host(w, i), far_port(w, i))}: ${e.kind.message()}", now)
         }
         far_connected(mut d, mut net, mut w, i, now)
         net.watch(key, false)

@@ -433,6 +433,9 @@ pub fn read_connack(b: [u8], f: Frame, v5: bool) -> Connack fails { Bad } {
     Connack { session: flags == 1, code, props }
 }
 
+/// Whether a server will take this topic, rather than end the connection over it.
+pub fn fits_topic(t: [u8]) -> bool { t.len() <= 65_535 && valid_topic(t) && t.find_byte(0, t.len(), 0) == t.len() && std.bytes.is_valid_utf8(t) }
+
 /// A name to publish to: not empty and free of wildcards.
 pub fn valid_topic(t: [u8]) -> bool {
     if t.is_empty() { return false }

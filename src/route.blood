@@ -137,6 +137,8 @@ pub struct Reading {
     pub ts: u64 = 0
     /// Readings that had none of the route's fields.
     pub blank: u64 = 0
+    /// Readings with nothing in them that the format can say, such as `{}`, or a null for InfluxDB.
+    pub void: u64 = 0
     /// The chosen fields, as they appear in `body`.
     priv vals: std.bytes.Bytes
 }
@@ -182,7 +184,7 @@ pub fn Route.apply(r: Route, topic: [u8], payload: [u8], wall_ms: u64, mut w: Re
     try {
         if text[0] == '[' {
             while c.next_elem()? is .Some(x) {
-                if x.kind()? is .Object { one(r, topic, x, 0, wall_ms, mut w, each)? }
+                if x.kind()? is .Object { one(r, topic, x, 0, wall_ms, mut w, each)? } else { bare(r, topic, x.raw()?.trim_ascii(), wall_ms, mut w, each)? }
             }
             if c.offset() != text.len() { fail NotJson {} }
         } else if text[0] == '{' {
@@ -218,6 +220,7 @@ priv fn bare(r: Route, topic: [u8], text: [u8], wall_ms: u64, mut w: Reading, ea
         put_name(r.format, r.value_name, mut w.vals)
         if r.format is .Influx { push_influx_text(text, mut w.vals) } else { push_json_text(text, mut w.vals) }
     }
+    if w.vals.is_empty() { w.void += 1; return }
     finish(r, topic, wall_ms, mut w, each)
 }
 
@@ -228,20 +231,25 @@ priv fn one(r: Route, topic: [u8], c: std.json.Cursor, len: u64, wall_ms: u64, m
     let walk = c
     while walk.next_field()? is .Some(f) {
         let special = false
-        if r.device_field.len() > 0 && f.key_raw.eq(r.device_field) {
+        if r.device_field.len() > 0 && f.key_eq(r.device_field) {
             special = true
             w.device.clear()
             if f.value.kind()? is .Str { w.device.push_str(f.value.as_str()?) } else { w.device.push_bytes(f.value.raw()?) }
         }
-        if r.time_field.len() > 0 && f.key_raw.eq(r.time_field) && f.value.kind()? is .Number {
+        if r.time_field.len() > 0 && f.key_eq(r.time_field) && f.value.kind()? is .Number {
             special = true
             ts = read_time(f.value) ?? ts
         }
         if r.fields.is_empty() {
-            if !special { put(r.format, f.key_raw, f.value, mut w.vals)? }
+            if special { continue }
+            // JSON names go on as they came, but line protocol does not know JSON's escapes.
+            if r.format is .Influx && f.key_raw.find_byte(0, f.key_raw.len(), '\\') != f.key_raw.len() {
+                let name = f.key_str()?
+                put(r.format, name, f.value, mut w.vals)?
+            } else { put(r.format, f.key_raw, f.value, mut w.vals)? }
         } else {
             for want in r.fields {
-                if !f.key_raw.eq(want.path[0]) { continue }
+                if !f.key_eq(want.path[0]) { continue }
                 let v = f.value
                 let found = true
                 for k in 1..want.path.len() {
@@ -255,7 +263,7 @@ priv fn one(r: Route, topic: [u8], c: std.json.Cursor, len: u64, wall_ms: u64, m
     }
     if len != 0 && walk.offset() != len { fail NotJson {} }
     if w.vals.is_empty() {
-        if !r.fields.is_empty() { w.blank += 1 }
+        if r.fields.is_empty() { w.void += 1 } else { w.blank += 1 }
         return
     }
     finish(r, topic, ts, mut w, each)

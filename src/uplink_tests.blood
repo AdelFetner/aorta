@@ -426,3 +426,50 @@ test "HTTP: bad readings in a row at the start do not block the good ones" {
         assert u.log.pending() == 0 && u.rejected == 5 && u.delivered == 35
     }
 }
+
+test "HTTP: however many bad readings there are, the good ones behind them arrive" {
+    provide { std.sys.MemFs } {
+        let mixes: [(u64, u64); 3] = [(100, 50), (300, 1), (1000, 30)]
+        for (bad, good) in mixes {
+            let u = up_with(Config { name: "c", proto: .Http, batch: 100 })?
+            for i in 0..bad + good { add(mut u, "", "d", if i < bad { "\"bad\"" } else { "$i" }) }
+            let waited: u64 = 0
+            let now: u64 = 0
+            for _ in 0..4 * bad {
+                if u.hold_until > now { waited += u.hold_until - now; now = u.hold_until }
+                u.fill(now)
+                if u.tx.is_empty() { break }
+                let refuse = u.tx.to_str()?.contains("bad")
+                u.tx.clear()
+                u.rx.push_bytes(if refuse { "HTTP/1.1 422 No\r\nContent-Length: 0\r\n\r\n" } else { "HTTP/1.1 204 No Content\r\n\r\n" })
+                u.input(now)?
+            }
+            assert u.log.pending() == 0 && u.rejected == bad && u.delivered == good && waited < 60_000
+        }
+    }
+}
+
+test "readings without a topic do not end an MQTT connection" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c" })?
+        for i in 0..100 { add(mut u, "", "d", "$i") }
+        add(mut u, "t", "d", "good")
+        u.fill(0)
+        assert wrote(mut u)?.ends_with("=good") && u.rejected == 100 && u.log.pending() == 1 && u.error.contains("left out")
+    }
+}
+
+test "MQTT 5: the server sets the pace of the pings" {
+    provide { std.sys.MemFs } {
+        let u = Uplink.new(Config { name: "c", version: 5 }, aorta.spool.Log.open(aorta.spool.Options {})?)
+        u.dialing(0)
+        u.connected(0, false)
+        u.tx.clear()
+        u.rx.push_bytes(b"\x20\x06\x00\x00\x03\x13\x00\x04")
+        u.input(0)?
+        u.tick(1000)?
+        assert u.tx.is_empty()
+        u.tick(2000)?
+        assert u.tx.len() == 2
+    }
+}
