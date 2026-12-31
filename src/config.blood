@@ -335,7 +335,7 @@ priv fn place(text: str, usual: u16) -> (str, u16) {
     }
     let name = text[from..end].clone()
     if rest == text.len() { return (name, usual) }
-    let port = if text[rest..rest + 1] == ":" { std.num.parse_u64(text[rest + 1..]) ?? 0 } else { 0 }
+    let port = if text[rest..].starts_with(":") { std.num.parse_u64(text[rest + 1..]) ?? 0 } else { 0 }
     (name, if port > 65_535 { 0 } else { port.to_u16() })
 }
 

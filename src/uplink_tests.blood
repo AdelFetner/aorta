@@ -473,3 +473,76 @@ test "MQTT 5: the server sets the pace of the pings" {
         assert u.tx.len() == 2
     }
 }
+
+/// Plays an HTTP server that takes only some readings, after `drops` connections that ended without an
+/// answer. Answers how many good ones never arrived.
+priv fn lost_good(good: u64 -> bool, n: u64, drops: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Broken, std.Malformed } {
+    let u = up_with(Config { name: "c", proto: .Http, batch: 100 })?
+    add(mut u, "", "d", "g")
+    u.fill(0)
+    answer(mut u, "HTTP/1.1 204 No Content\r\n\r\n")?
+    for i in 0..n { add(mut u, "", "d", if good(i) { "[$i]" } else { "bad" }) }
+    let now: u64 = 0
+    for _ in 0..drops {
+        now = std.num.max<u64>(now, u.hold_until)
+        u.fill(now)
+        u.lost("connection closed", now)
+        now = u.retry_at
+        u.dialing(now)
+        u.connected(now, false)
+    }
+    let got: Vec<bool> = Vec.filled(n, false)
+    for _ in 0..n * 20 {
+        now = std.num.max<u64>(now, u.hold_until)
+        u.fill(now)
+        if u.tx.is_empty() { break }
+        let text = u.tx.to_str()?
+        let refuse = text.contains("bad")
+        if !refuse { for i in 0..n { if text.contains("[$i]") { got[i] = true } } }
+        u.tx.clear()
+        u.rx.push_bytes(if refuse { "HTTP/1.1 400 No\r\nContent-Length: 0\r\n\r\n" } else { "HTTP/1.1 204 No Content\r\n\r\n" })
+        u.input(now)?
+    }
+    let lost: u64 = 0
+    for i in 0..n { if good(i) && !got[i] { lost += 1 } }
+    lost + u.log.pending()
+}
+
+test "HTTP: no pattern of bad readings and lost connections costs a good one" {
+    provide { std.sys.MemFs } {
+        for drops in 0..8 {
+            assert lost_good({ i => i % 2 == 1 }, 60, drops)? == 0
+            assert lost_good({ i => i % 4 == 3 }, 60, drops)? == 0
+            assert lost_good({ i => i == 0 || i == 59 }, 60, drops)? == 0
+        }
+    }
+}
+
+test "MQTT 5: refused readings behind a good one do not keep it from going out" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c" })?
+        u.cfg.version = 5
+        add(mut u, "t", "", "good")
+        for _ in 0..30 { add(mut u, "t", "", "bad") }
+        for n in 0..3 { u.fill(n); u.tx.clear(); again(mut u, "connection closed", n)? }
+        let now: u64 = 10
+        let sends: u64 = 0
+        let good = false
+        while now < 60_000 && u.log.pending() > 0 {
+            u.fill(now)
+            let at: u64 = 0
+            while aorta.mqtt.next_frame(u.tx, at, 1_000_000)? is .Some(f) {
+                at = f.to
+                let p = aorta.mqtt.read_publish(u.tx, f, true)?
+                sends += 1
+                let fine = u.tx.view_range(p.payload.from, p.payload.to).eq("good")
+                if fine { good = true }
+                aorta.mqtt.push_ack(mut u.rx, aorta.mqtt.PUBACK, p.id, if fine { 0 } else { 0x99 }, true)
+            }
+            u.tx.clear()
+            u.input(now)?
+            now += 50
+        }
+        assert good && sends < 60 && u.log.pending() == 0 && u.delivered == 1 && u.rejected == 30
+    }
+}
