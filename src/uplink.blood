@@ -1,0 +1,597 @@
+/// The connection to one cloud, as a pure state machine like the broker: MQTT or HTTP, with
+/// batching, retries and the log of readings behind it.
+///
+/// There is no batching delay to configure. Whatever has piled up while earlier messages were on
+/// their way goes out together, so a quiet gateway sends each reading at once and a busy one
+/// sends large batches.
+namespace aorta.uplink
+
+@derive(Copy, Eq, Show)
+pub enum Proto {
+    Mqtt
+    Http
+}
+
+/// Messages the cloud publishes that should reach local devices.
+pub struct Command {
+    pub filter: str
+    pub topic: aorta.route.Template
+}
+
+pub struct Config {
+    pub name: str
+    pub proto: Proto = .Mqtt
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 1883
+    pub format: aorta.route.Format = .Json
+    /// Most readings in one message. With 1, a message is one reading and not an array.
+    pub batch: u64 = 1
+    pub max_message: u64 = 262_144
+    /// Messages sent and not yet confirmed.
+    pub window: u64 = 64
+    pub client_id: str = "aorta"
+    pub user: str = ""
+    pub password: str = ""
+    pub version: u8 = 4
+    pub qos: u8 = 1
+    pub keep_alive_s: u16 = 30
+    pub commands: Vec<Command> = []
+    /// HTTP path, when the route does not set one.
+    pub path: str = "/"
+    /// Extra HTTP headers, each as `Name: value`.
+    pub headers: Vec<str> = []
+    pub timeout_ms: u64 = 15_000
+    pub retry_min_ms: u64 = 500
+    pub retry_max_ms: u64 = 30_000
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// Not connected; dials again at `retry_at`.
+    Down
+    Dialing
+    /// CONNECT is out.
+    Greeting
+    Up
+}
+
+@derive(Copy, Eq, Show)
+priv struct Sent {
+    id: u16
+    /// The log position after this message, and how many readings it holds.
+    to: u64
+    count: u64
+    done: bool
+    at_ms: u64
+}
+
+/// Where one reading of the message being built sits in `stage`.
+@derive(Copy)
+priv struct Item {
+    device: aorta.mqtt.Span
+    body: aorta.mqtt.Span
+}
+
+/// A command from the cloud, ready to publish locally.
+pub struct Inbound {
+    pub topic: Vec<u8>
+    pub payload: Vec<u8>
+}
+
+pub struct Uplink {
+    pub cfg: Config
+    pub log: aorta.spool.Log
+    pub state: State = .Down
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub sent: u64 = 0
+    pub retry_at: u64 = 0
+    pub inbound: Vec<Inbound> = []
+    /// Readings the cloud confirmed, and readings it refused for good.
+    pub delivered: u64 = 0
+    pub rejected: u64 = 0
+    pub messages: u64 = 0
+    pub connects: u64 = 0
+    /// What went wrong last, for the log and `/health`.
+    pub error: str = ""
+    priv inflight: std.VecDeque<Sent>
+    priv next_id: u16 = 1
+    priv backoff_ms: u64 = 0
+    priv heard_ms: u64 = 0
+    priv spoke_ms: u64 = 0
+    priv since_ms: u64 = 0
+    /// The current batch limit: it halves when the cloud refuses a batch, to find the bad reading.
+    priv limit: u64 = 1
+    /// HTTP asked to wait until then.
+    priv hold_until: u64 = 0
+    priv stage: std.bytes.Bytes
+    priv items: Vec<Item> = []
+    priv body: std.bytes.Bytes
+    priv topic: std.bytes.Bytes
+}
+
+pub fn Uplink.new(move cfg: Config, move log: aorta.spool.Log) -> Uplink {
+    let limit = cfg.batch
+    Uplink {
+        cfg: move cfg, log: move log, limit
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), inflight: std.VecDeque.new()
+        stage: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), topic: std.bytes.Bytes.new()
+    }
+}
+
+pub fn Uplink.wants_dial(u: Uplink, now: u64) -> bool {
+    // Servers close idle HTTP connections, so one is only opened to send something.
+    u.state is .Down && now >= u.retry_at && (u.cfg.proto is .Mqtt || u.log.has_next())
+}
+
+/// When this uplink next needs attention without anything arriving, or `u64.MAX`.
+pub fn Uplink.wake_at(u: Uplink, now: u64) -> u64 {
+    if u.state is .Down && (u.cfg.proto is .Mqtt || u.log.has_next()) { return u.retry_at }
+    if u.state is .Up && u.hold_until > now && u.log.has_next() { return u.hold_until }
+    std.u64.MAX
+}
+
+pub fn Uplink.dialing(mut u: Uplink, now: u64) {
+    u.state = .Dialing
+    u.since_ms = now
+}
+
+/// The socket is open.
+pub fn Uplink.connected(mut u: Uplink, now: u64) {
+    u.rx.clear()
+    u.tx.clear()
+    u.sent = 0
+    u.inflight.clear()
+    u.log.rewind()
+    u.heard_ms = now
+    u.spoke_ms = now
+    u.since_ms = now
+    u.connects += 1
+    match u.cfg.proto {
+        .Http => up(mut u)
+        .Mqtt => {
+            u.state = .Greeting
+            aorta.mqtt.push_connect(mut u.tx, aorta.mqtt.Hello {
+                version: u.cfg.version, client_id: u.cfg.client_id.clone(), user: u.cfg.user.clone()
+                password: u.cfg.password.clone(), keep_alive: u.cfg.keep_alive_s
+            })
+        }
+    }
+}
+
+priv fn up(mut u: Uplink) {
+    u.state = .Up
+    u.error = ""
+}
+
+/// The connection failed or ended. Everything unconfirmed will be sent again.
+pub fn Uplink.lost(mut u: Uplink, why: str, now: u64) {
+    let idle = u.cfg.proto is .Http && u.state is .Up && u.inflight.is_empty()
+    u.state = .Down
+    u.inflight.clear()
+    u.log.rewind()
+    u.rx.clear()
+    u.tx.clear()
+    u.sent = 0
+    if idle { u.retry_at = now; return }
+    // A plain hang-up says less than what came before it.
+    if u.error.is_empty() || why != "connection closed" { u.error = why.clone() }
+    back_off(mut u)
+    u.retry_at = now + u.backoff_ms
+}
+
+priv fn back_off(mut u: Uplink) {
+    u.backoff_ms = std.num.min<u64>(std.num.max<u64>(u.backoff_ms * 2, u.cfg.retry_min_ms), u.cfg.retry_max_ms)
+}
+
+@derive(Show)
+pub struct Broken {
+    pub why: str
+}
+
+/// Handles everything waiting in `rx`.
+pub fn Uplink.input(mut u: Uplink, now: u64) needs { std.sys.Fs } fails { Broken } {
+    u.heard_ms = now
+    match u.cfg.proto {
+        .Mqtt => mqtt_input(mut u, now) catch {
+            aorta.mqtt.Bad { why } => fail Broken { why: "the server broke the MQTT protocol: $why" }
+            Broken { why } => fail Broken { why }
+        }
+        .Http => http_input(mut u, now)?
+    }
+}
+
+priv fn mqtt_input(mut u: Uplink, now: u64) needs { std.sys.Fs } fails { Broken, aorta.mqtt.Bad } {
+    let rx = std.mem.take(mut u.rx)
+    let v5 = u.cfg.version == 5
+    let at: u64 = 0
+    while aorta.mqtt.next_frame(rx, at, 16_777_216)? is .Some(f) {
+        at = f.to
+        let kind = f.kind()
+        if u.state is .Greeting {
+            if kind != aorta.mqtt.CONNACK { fail aorta.mqtt.Bad { why: .Protocol } }
+            let a = aorta.mqtt.read_connack(rx, f, v5)?
+            if a.code != 0 { fail Broken { why: "the server refused the login with code ${a.code}" } }
+            up(mut u)
+            u.backoff_ms = 0
+            if v5 { u.cfg.window = std.num.min<u64>(u.cfg.window, a.props.receive_max.to_u64()) }
+            for i in 0..u.cfg.commands.len() {
+                let id = next_id(mut u)
+                aorta.mqtt.push_subscribe(mut u.tx, id, u.cfg.commands[i].filter, 1, v5)
+            }
+            continue
+        }
+        match kind {
+            aorta.mqtt.PUBACK => {
+                let a = aorta.mqtt.read_ack(rx, f, v5)?
+                for i in 0..u.inflight.len() {
+                    let .Some(s) = u.inflight.get(i) else { break }
+                    if s.id == a.id {
+                        if a.code >= 0x80 { u.rejected += s.count; u.delivered -= std.num.min<u64>(s.count, u.delivered) }
+                        mark_done(mut u, i)
+                        break
+                    }
+                }
+                settle(mut u)
+            }
+            aorta.mqtt.PUBLISH => {
+                let p = aorta.mqtt.read_publish(rx, f, v5)?
+                let topic = rx.view_range(p.topic.from, p.topic.to)
+                for c in u.cfg.commands {
+                    if !aorta.mqtt.matches(c.filter, topic) { continue }
+                    let out = std.bytes.Bytes.new()
+                    if c.topic.is_empty() { out.push_bytes(topic) } else { c.topic.render(topic, "", mut out) }
+                    if aorta.mqtt.valid_topic(out) {
+                        u.inbound.push(Inbound { topic: out.into_vec(), payload: rx.view_range(p.payload.from, p.payload.to).to_vec() })
+                    }
+                    break
+                }
+                if p.qos == 1 { aorta.mqtt.push_ack(mut u.tx, aorta.mqtt.PUBACK, p.id, 0, v5) }
+            }
+            aorta.mqtt.SUBACK => {
+                // The code is the last byte, since each filter is asked for on its own.
+                if f.to > f.from + 2 && rx.byte(f.to - 1) >= 0x80 { u.error = "the server refused a command subscription" }
+            }
+            aorta.mqtt.PINGRESP => ()
+            aorta.mqtt.DISCONNECT => fail Broken { why: "the server disconnected" }
+            _ => fail aorta.mqtt.Bad { why: .Protocol }
+        }
+    }
+    rx.consume(at)
+    u.rx = move rx
+}
+
+priv fn next_id(mut u: Uplink) -> u16 {
+    let id = u.next_id
+    u.next_id = if id == 65535 { 1 } else { id + 1 }
+    id
+}
+
+priv fn mark_done(mut u: Uplink, i: u64) {
+    // The queue is short, and acks nearly always come in order.
+    let keep: std.VecDeque<Sent> = std.VecDeque.new()
+    if i == 0 {
+        if u.inflight.pop_front() is .Some(s) { u.inflight.push_front(Sent { id: s.id, to: s.to, count: s.count, done: true, at_ms: s.at_ms }) }
+        return
+    }
+    let k: u64 = 0
+    while u.inflight.pop_front() is .Some(s) {
+        keep.push_back(Sent { id: s.id, to: s.to, count: s.count, done: s.done || k == i, at_ms: s.at_ms })
+        k += 1
+    }
+    u.inflight = move keep
+}
+
+/// Confirms the finished messages at the front, in order.
+priv fn settle(mut u: Uplink) needs { std.sys.Fs } {
+    loop {
+        let .Some(s) = u.inflight.front() else { break }
+        if !s.done { break }
+        let (to, count) = (s.to, s.count)
+        let _ = u.inflight.pop_front()
+        u.log.ack(to, count)
+        u.delivered += count
+    }
+}
+
+/// Turns waiting readings into messages while the window and the socket have room.
+pub fn Uplink.fill(mut u: Uplink, now: u64) needs { std.sys.Fs } {
+    if !(u.state is .Up) || now < u.hold_until { return }
+    if u.cfg.proto is .Mqtt && u.cfg.qos == 0 && u.tx.is_empty() {
+        // Without acknowledgements, handing a message to the kernel is all there is to know.
+        while u.inflight.pop_front() is .Some(s) {
+            u.log.ack(s.to, s.count)
+            u.delivered += s.count
+        }
+    }
+    let window = if u.cfg.proto is .Http { 1 } else { u.cfg.window }
+    while u.inflight.len() < window && u.tx.len() - u.sent < 262_144 {
+        let count = gather(mut u)
+        if count == 0 { break }
+        let to = u.log.next
+        let id = next_id(mut u)
+        match u.cfg.proto {
+            .Mqtt => aorta.mqtt.push_publish(mut u.tx, u.topic, u.body, aorta.mqtt.Meta { qos: u.cfg.qos, id }, "", u.cfg.version == 5)
+            .Http => push_request(mut u)
+        }
+        u.messages += 1
+        u.spoke_ms = now
+        u.inflight.push_back(Sent { id, to, count, done: false, at_ms: now })
+    }
+}
+
+/// Builds the next message in `body` and `topic`, and answers how many readings are in it.
+priv fn gather(mut u: Uplink) -> u64 needs { std.sys.Fs } {
+    let .Some(first) = u.log.read(u.log.next) else { return 0 }
+    u.topic.clear()
+    u.topic.push_bytes(u.log.topic(first))
+    u.body.clear()
+    let single = u.cfg.batch <= 1 || u.cfg.format is .Raw
+    if single && !(u.cfg.format is .ThingsBoard) {
+        u.body.push_bytes(u.log.body(first))
+        u.log.next = first.to
+        return 1
+    }
+    let most: u64 = if single { 1 } else { u.limit }
+    let grouped = u.cfg.format is .ThingsBoard
+    u.stage.clear()
+    u.items.clear()
+    let count: u64 = 0
+    if u.cfg.format is .Json { u.body.push_byte('[') }
+    let r = first
+    loop {
+        if grouped {
+            let at = u.stage.len()
+            u.stage.push_bytes(u.log.device(r))
+            let mid = u.stage.len()
+            u.stage.push_bytes(u.log.body(r))
+            u.items.push(Item { device: aorta.mqtt.Span { from: at, to: mid }, body: aorta.mqtt.Span { from: mid, to: u.stage.len() } })
+        } else {
+            if count > 0 { u.body.push_byte(if u.cfg.format is .Influx { '\n' } else { ',' }) }
+            u.body.push_bytes(u.log.body(r))
+        }
+        count += 1
+        u.log.next = r.to
+        if count >= most { break }
+        let .Some(more) = u.log.read(r.to) else { break }
+        if u.body.len() + u.stage.len() + (more.to - more.at) > u.cfg.max_message { break }
+        if !u.log.topic(more).eq(u.topic) { break }
+        r = more
+    }
+    if u.cfg.format is .Json { u.body.push_byte(']') }
+    if grouped { group(mut u) }
+    count
+}
+
+/// `{"device":[reading,...],...}`, with each device once and its readings in order.
+priv fn group(mut u: Uplink) {
+    let items = std.mem.take(mut u.items)
+    let stage = std.mem.take(mut u.stage)
+    if items.len() > 1 {
+        items.sort_by { a, b =>
+            let o = std.bytes.cmp(stage.view_range(a.device.from, a.device.to), stage.view_range(b.device.from, b.device.to))
+            if o is .Equal { a.body.from.cmp(b.body.from) } else { o }
+        }
+    }
+    u.body.push_byte('{')
+    for i in 0..items.len() {
+        let device = stage.view_range(items[i].device.from, items[i].device.to)
+        let same = i > 0 && stage.view_range(items[i - 1].device.from, items[i - 1].device.to).eq(device)
+        if same {
+            u.body.push_byte(',')
+        } else {
+            if i > 0 { u.body.push_bytes("],") }
+            aorta.route.push_json_text(device, mut u.body)
+            u.body.push_bytes(":[")
+        }
+        u.body.push_bytes(stage.view_range(items[i].body.from, items[i].body.to))
+    }
+    u.body.push_bytes("]}")
+    u.items = move items
+    u.stage = move stage
+}
+
+/// Keeps the connection alive and notices when it is dead.
+pub fn Uplink.tick(mut u: Uplink, now: u64) fails { Broken } {
+    match u.state {
+        .Down => ()
+        .Dialing | .Greeting => {
+            if now > u.since_ms + u.cfg.timeout_ms { fail Broken { why: "no answer within ${u.cfg.timeout_ms / 1000} s" } }
+        }
+        .Up => {
+            if u.inflight.front() is .Some(s) && !(u.cfg.proto is .Mqtt && u.cfg.qos == 0) {
+                if now > s.at_ms + u.cfg.timeout_ms && now > u.heard_ms + u.cfg.timeout_ms {
+                    fail Broken { why: "no confirmation within ${u.cfg.timeout_ms / 1000} s" }
+                }
+            }
+            if u.cfg.proto is .Mqtt && u.cfg.keep_alive_s > 0 {
+                let ka = u.cfg.keep_alive_s.to_u64() * 1000
+                if now > u.heard_ms + ka + u.cfg.timeout_ms { fail Broken { why: "the server went silent" } }
+                if now >= u.spoke_ms + ka / 2 || now >= u.heard_ms + ka {
+                    aorta.mqtt.push_empty(mut u.tx, aorta.mqtt.PINGREQ)
+                    u.spoke_ms = now
+                }
+            }
+        }
+    }
+}
+
+// HTTP
+
+priv fn push_request(mut u: Uplink) {
+    u.tx.push_bytes("POST ")
+    if u.topic.is_empty() { u.tx.push_str(u.cfg.path) } else {
+        if u.topic.byte(0) != '/' { u.tx.push_byte('/') }
+        push_path(u.topic, mut u.tx)
+    }
+    u.tx.push_bytes(" HTTP/1.1\r\nHost: ")
+    u.tx.push_str(u.cfg.host)
+    if u.cfg.port != 80 { u.tx.push_byte(':'); u.tx.push_u64(u.cfg.port.to_u64()) }
+    u.tx.push_bytes("\r\nContent-Type: ")
+    u.tx.push_bytes(match u.cfg.format {
+        .Json | .ThingsBoard => "application/json"
+        .Influx => "text/plain; charset=utf-8"
+        .Raw => "application/octet-stream"
+    })
+    for h in u.cfg.headers {
+        u.tx.push_bytes("\r\n")
+        u.tx.push_str(h)
+    }
+    u.tx.push_bytes("\r\nContent-Length: ")
+    u.tx.push_u64(u.body.len())
+    u.tx.push_bytes("\r\n\r\n")
+    u.tx.push_bytes(u.body)
+}
+
+/// Topics come from devices, so nothing in them may end the request line early.
+priv fn push_path(s: [u8], mut out: std.bytes.Bytes) {
+    for c in s {
+        if c > 32 && c < 127 && c != '%' && c != '"' && c != '<' && c != '>' && c != '\\' { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+}
+
+priv fn http_input(mut u: Uplink, now: u64) needs { std.sys.Fs } fails { Broken } {
+    loop {
+        let .Some(r) = read_response(u.rx)? else { return }
+        u.rx.consume(r.len)
+        let code = r.status
+        // An interim answer; the real one follows.
+        if code < 200 { continue }
+        let .Some(s) = u.inflight.pop_front() else { fail Broken { why: "the server answered a question nobody asked" } }
+        if code >= 200 && code < 300 {
+            u.log.ack(s.to, s.count)
+            u.delivered += s.count
+            u.backoff_ms = 0
+            u.error = ""
+            u.limit = std.num.min<u64>(u.cfg.batch, u.limit * 2)
+        } else if code == 408 || code == 425 || code == 429 || code >= 500 || code == 401 || code == 403 {
+            // Not the readings' fault. Keep them and try again later.
+            u.error = "the server answered $code"
+            u.log.rewind()
+            back_off(mut u)
+            u.hold_until = now + std.num.max<u64>(u.backoff_ms, r.retry_after_s * 1000)
+        } else if s.count > 1 {
+            // Something in this batch is unwelcome. Halve it until the culprit stands alone.
+            u.log.rewind()
+            u.limit = s.count / 2
+        } else {
+            u.error = "the server refused a reading with $code"
+            u.log.ack(s.to, s.count)
+            u.rejected += 1
+        }
+        if r.close { fail Broken { why: "connection closed" } }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Response {
+    status: u64
+    /// Bytes of the whole response.
+    len: u64
+    close: bool
+    retry_after_s: u64
+}
+
+/// The response at the start of `b`, once all of it is there.
+priv fn read_response(b: [u8]) -> Option<Response> fails { Broken } {
+    let head = b.find(0, b.len(), "\r\n\r\n")
+    if head == b.len() {
+        if b.len() > 65_536 { fail Broken { why: "the server's answer has no end" } }
+        return .None
+    }
+    if head < 12 || !b[0..7].eq("HTTP/1.") { fail Broken { why: "that is not an HTTP server" } }
+    let status: u64 = 0
+    for c in b[9..12] {
+        if c < '0' || c > '9' { fail Broken { why: "that is not an HTTP server" } }
+        status = status * 10 + (c - '0').to_u64()
+    }
+    let r = Response { status, len: 0, close: b[7] == '0', retry_after_s: 0 }
+    let length: Option<u64> = .None
+    let chunked = false
+    let at = b.find(0, head, "\r\n")
+    while at < head {
+        let from = at + 2
+        at = b.find(from, head, "\r\n")
+        let colon = b.find_byte(from, at, ':')
+        if colon == at { continue }
+        let name = b[from..colon]
+        let value = b[colon + 1..at].trim_ascii()
+        if same_name(name, "content-length") {
+            let n: u64 = 0
+            for c in value {
+                if c < '0' || c > '9' || n > 1_000_000_000 { fail Broken { why: "bad Content-Length" } }
+                n = n * 10 + (c - '0').to_u64()
+            }
+            length = .Some(n)
+        } else if same_name(name, "transfer-encoding") {
+            chunked = same_name(value, "chunked")
+        } else if same_name(name, "connection") {
+            if same_name(value, "close") { r.close = true }
+            if same_name(value, "keep-alive") { r.close = false }
+        } else if same_name(name, "retry-after") {
+            for c in value {
+                if c < '0' || c > '9' || r.retry_after_s > 100_000 { break }
+                r.retry_after_s = r.retry_after_s * 10 + (c - '0').to_u64()
+            }
+        }
+    }
+    let body = head + 4
+    if status == 204 || status == 304 || status < 200 {
+        r.len = body
+    } else if chunked {
+        let .Some(end) = chunks_end(b, body)? else { return .None }
+        r.len = end
+    } else if length is .Some(n) {
+        if b.len() - body < n { return .None }
+        r.len = body + n
+    } else {
+        // The body lasts until the server hangs up, and nobody reads it.
+        r.len = b.len()
+        r.close = true
+    }
+    .Some(r)
+}
+
+/// Where a chunked body ends, trailers included.
+priv fn chunks_end(b: [u8], from: u64) -> Option<u64> fails { Broken } {
+    let at = from
+    loop {
+        let eol = b.find(at, b.len(), "\r\n")
+        if eol == b.len() { return .None }
+        let n: u64 = 0
+        let digits: u64 = 0
+        for c in b[at..eol] {
+            let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 99 }
+            if d == 99 { break }
+            n = n * 16 + d.to_u64()
+            digits += 1
+            if digits > 8 { fail Broken { why: "bad chunk length" } }
+        }
+        if digits == 0 { fail Broken { why: "bad chunk length" } }
+        at = eol + 2
+        if n == 0 {
+            loop {
+                let end = b.find(at, b.len(), "\r\n")
+                if end == b.len() { return .None }
+                let last = end == at
+                at = end + 2
+                if last { return .Some(at) }
+            }
+        }
+        if b.len() < at + n + 2 { return .None }
+        at += n + 2
+    }
+}
+
+/// Case-insensitive comparison with a lower-case name.
+pub fn same_name(a: [u8], lower: [u8]) -> bool {
+    if a.len() != lower.len() { return false }
+    for i in 0..a.len() {
+        let c = a[i]
+        if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != lower[i] { return false }
+    }
+    true
+}

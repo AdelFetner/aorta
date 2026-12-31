@@ -8,7 +8,7 @@ priv struct Rig {
 
 priv fn rig_with(move limits: Limits) -> Rig {
     let key = std.crypto.SipKey.from_bytes(b"0123456789abcdef")
-    Rig { b: Broker.new(key, move limits, [], true, aorta.flow.Flows {}) }
+    Rig { b: Broker.new(key, move limits, [], true, aorta.flow.Flows.new([], [])) }
 }
 priv fn rig() -> Rig { rig_with(Limits {}) }
 
@@ -275,7 +275,7 @@ test "a slow subscriber loses QoS 0 messages instead of growing" {
 
 test "passwords" {
     let key = std.crypto.SipKey.from_bytes(b"0123456789abcdef")
-    let r = Rig { b: Broker.new(key, Limits {}, [User { name: "u", password: "p" }], false, aorta.flow.Flows {}) }
+    let r = Rig { b: Broker.new(key, Limits {}, [User { name: "u", password: "p" }], false, aorta.flow.Flows.new([], [])) }
     for (user, password, code) in [("u", "p", 0u8), ("u", "x", 5), ("x", "p", 5), ("", "", 5)] {
         let c = r.b.open(0)
         let out = std.bytes.Bytes.new()

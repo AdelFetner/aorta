@@ -1,0 +1,15 @@
+# The same job the other gateways do in this benchmark: one message out per message in.
+[mqtt]
+listen = "127.0.0.1:1883"
+
+[[uplink]]
+name = "cloud"
+url = "mqtt://127.0.0.1:2883"
+qos = 0
+
+[[route]]
+from = "devices/+/telemetry"
+to = "cloud"
+topic = "telemetry"
+device_field = "device"
+fields = ["temperature", "humidity", "seq", "sent_ns"]
