@@ -1,3 +1,4 @@
 /build/
 /.blood/
 *.log
+/dist/
