@@ -152,6 +152,10 @@ One job for everyone: 50 devices publish JSON over MQTT, the gateway parses it, 
 
 With 200 sensors that report once a minute, every row in that table is fast enough, and what you would notice is the RAM.
 
+## From your keyboard
+
+There is a [Switchblade extension](extras/switchblade): press a key, type `aorta`, and see your clouds, machines and topics, or send a machine a command.
+
 ## When not to use it
 
 - You need drag-and-drop flows or your own scripts in the middle: that is what Node-RED is for.

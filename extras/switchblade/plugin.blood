@@ -139,7 +139,7 @@ pub fn on(mut s: State, ev: plugin.Event) needs { plugin.Http, plugin.Timer, plu
             if mine != id { return }
             s.waiting = .None
             match result {
-                .Err(_) => { s.error = "No gateway answers at $GATEWAY" }
+                .Err(e) => { s.error = "$GATEWAY does not answer: ${e.message("no reason given")}" }
                 .Ok(r) => match what {
                     .Command => {
                         if r.status == 204 {
@@ -171,7 +171,7 @@ pub fn on(mut s: State, ev: plugin.Event) needs { plugin.Http, plugin.Timer, plu
             }
             "command" => {
                 s.target = item_id[2..].clone()
-                s.draft = "{}"
+                s.draft = ""
                 s.error = ""
             }
             "dashboard" => if (try plugin.Shell.open("$GATEWAY/")) is .Ok(_) { plugin.Shell.close() }
@@ -210,7 +210,7 @@ priv fn ago(ms: u64) -> str {
 priv fn short(s: str) -> str { if s.len() <= 90 { s.clone() } else { "${std.text.from_utf8_lossy(std.bytes.of_str(s)[..88])}…" } }
 
 priv fn link_item(l: Link) -> plugin.ListItem {
-    let rows: Vec<plugin.MetaRow> = [plugin.meta(if l.cloud { "Cloud" } else { "Machine" }, l.place)]
+    let rows: Vec<plugin.MetaRow> = [plugin.meta("Kind", if l.cloud { "Cloud" } else { "Machine" })]
     for (name, value) in l.facts { if !value.is_empty() && value != "0" { rows.push(plugin.meta(name, value)) } }
     if !l.topic.is_empty() { rows.push(plugin.meta("Topic", l.topic)) }
     let open = plugin.action("dashboard", "Open dashboard", icon: "globe")
@@ -230,7 +230,7 @@ pub fn draw(s: State) -> plugin.View {
         return plugin.widget("aorta"
             value: if !s.seen { "" } else if bad.is_empty() { "All good" } else { "${std.text.join(bad, ", ")} ${if bad.len() == 1 { "needs" } else { "need" }} a look" }
             detail: if s.seen { "${s.links.len()} connections, ${s.topics.len()} topics" } else { "" }
-            icon: "heart.fill", loading: s.waiting is .Some(_) && !s.seen, error: s.error.clone(), command: "gateway")
+            icon: "heart", loading: s.waiting is .Some(_) && !s.seen, error: s.error.clone(), command: "gateway")
     }
     if s.login {
         return .Form(plugin.FormView {
@@ -242,16 +242,19 @@ pub fn draw(s: State) -> plugin.View {
         })
     }
     if !s.target.is_empty() {
+        // What it says now is the best example of what to write.
+        let example = "{\"setpoint\": 21.5}"
+        for t in s.topics { if t.name == s.target && is_command(t.payload) { example = short(t.payload) } }
         return .Form(plugin.FormView {
             title: "Command for ${s.target}", submit_label: "Send", loading: s.waiting is .Some(_), error: s.error.clone(), can_go_back: true
-            fields: [.TextArea { id: "command", label: "Values to write, as JSON", placeholder: "{\"setpoint\": 21.5}", value: s.draft.clone(), error: "" }]
+            fields: [.TextArea { id: "command", label: "Values to write, as JSON", placeholder: example, value: s.draft.clone(), error: "" }]
         })
     }
     let links: Vec<plugin.ListItem> = [link_item(l) for l in s.links]
     let topics: Vec<plugin.ListItem> = []
     for t in s.topics {
         topics.push(plugin.item("t:${t.name}", t.name
-            subtitle: short(t.payload), icon: "waveform.path.ecg", tint: "red", accessory: ago(t.age_ms), detail: "```\n${t.payload}\n```"
+            subtitle: short(t.payload), icon: "waveform", tint: "blue", accessory: ago(t.age_ms), detail: "```\n${t.payload}\n```"
             actions: [plugin.action("copy", "Copy reading", icon: "doc.on.doc"), plugin.action("dashboard", "Open dashboard", icon: "globe")]))
     }
     let sections: Vec<plugin.Section> = []

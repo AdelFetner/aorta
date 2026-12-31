@@ -3,7 +3,7 @@ abi = 1
 slug = "aorta"
 title = "aorta"
 version = "0.1.0"
-icon = "heart.fill"
+icon = "heart"
 tint = "red"
 wasm = "plugin.wasm"
 

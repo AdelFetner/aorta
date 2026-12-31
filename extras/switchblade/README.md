@@ -8,6 +8,8 @@
 
 A small card on the launcher's first screen says whether everything is all right.
 
+![The oven, its readings, and the command that just went through](screenshot.png)
+
 ## Install
 
 It talks to the dashboard's address, `http://127.0.0.1:8080` unless you change it. Launchers only let a plugin reach the addresses it declares, so for a gateway elsewhere on your network, write its address in both `switchblade.toml` (`http`) and `plugin.blood` (`GATEWAY`).
