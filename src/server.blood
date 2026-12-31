@@ -106,6 +106,7 @@ priv struct Desk {
     /// Passwords to check, one at a time, and whether one is being checked.
     logins: std.VecDeque<Asker>
     checking: bool = false
+    newest: bool = true
     /// When a machine next needs attention.
     devices_due: u64 = 0
 }
@@ -307,7 +308,7 @@ priv fn turn(
                 let trouble = w.b.flows.uplinks[i].log.trouble.clone()
                 if trouble != d.links[i].disk {
                     let name = far_name(w, i)
-                    if trouble.is_empty() { say("$name: the disk works again") } else { say("$name: $trouble; readings are only in memory for now") }
+                    if trouble.is_empty() { say("$name: the disk works again") } else { say("$name: $trouble") }
                     d.links[i].disk = move trouble
                 }
             }
@@ -322,18 +323,19 @@ priv fn turn(
         // Readings reach the disk before their devices hear that they arrived.
         for i in 0..w.b.flows.uplinks.len() { w.b.flows.uplinks[i].log.sync() }
         for c in std.mem.take(mut d.writable) { w.b.touch(c) }
+        busy = w.b.replay(now)
         // Closing a connection can publish its will, which gives others something to send.
         flush(d, mut net, mut w, mut dirty, now)
         answer_coap(mut d, net)
         while !d.http_dirty.is_empty() {
             for c in std.mem.take(mut d.http_dirty) { write_http(mut d, mut net, mut w, c, cfg, now) }
         }
-        busy = w.b.replay(now)
         let waiting: u64 = 0
         let hope = false
         for i in 0..w.b.flows.uplinks.len() {
             if w.b.flows.uplinks[i].wants_dial(now) { dial(mut d, mut net, mut w, i, questions, now) }
             if feed(mut d, mut net, mut w, i, now) { busy = true }
+            complain(mut d, w, i, now)
             let left = w.b.flows.uplinks[i].log.pending()
             waiting += left
             if left > 0 && w.b.flows.uplinks[i].state is .Up { hope = true }
@@ -579,6 +581,11 @@ priv fn read_http(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aor
         .Gone(_) => return drop_http(d, mut net, mut w, c)
         .Done => ()
     }
+    served(mut d, mut net, mut w, key, c, cfg, now)
+}
+
+/// Answers what waits in a connection, and sees to what follows from that.
+priv fn served(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, c: u32, cfg: Config, now: u64) needs { Io } {
     serve_http(mut w, c, cfg, now)
     pace_http(d, mut net, w, c)
     if w.http.conns[c.to_u64()].upgraded { become_mqtt(mut d, mut net, mut w, key, c, now) } else { d.http_dirty.push(c) }
@@ -625,10 +632,8 @@ priv fn write_http(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32,
     }
     if w.http.go_on(c) {
         // There is room again for the answers to what it asked earlier.
-        serve_http(mut w, c, cfg, now)
-        pace_http(d, mut net, w, c)
-        d.http_dirty.push(c)
-    }
+        served(mut d, mut net, mut w, key, c, cfg, now)
+    } else if net.is_held(key) { pace_http(d, mut net, w, c) }
 }
 
 /// A page on another site must not use a visitor's browser to reach a gateway on their network.
@@ -714,7 +719,10 @@ priv fn ask_logins(mut d: Desk, mut w: World, checks: std.sync.Channel<Question>
         d.logins.push_back(Asker { http: true, conn: c, gen: w.http.conns[c.to_u64()].gen, user: move user, word: move word, hash: move hash })
     }
     while !d.checking {
-        let .Some(who) = d.logins.pop_front() else { return }
+        // From both ends in turn: the first in line must not wait for ever, and a crowd of wrong
+        // passwords must not keep everyone who comes after it waiting.
+        d.newest = !d.newest
+        let .Some(who) = (if d.newest { d.logins.pop_back() } else { d.logins.pop_front() }) else { return }
         if !(if who.http { w.http.waits(who.conn, who.gen) } else { w.b.waits(who.conn, who.gen) }) { continue }
         let (word, hash) = (who.word.clone(), who.hash.clone())
         d.checking = checks.try_send(Question.Check { who: move who, word: move word, hash: move hash }) is .Ok(_)
@@ -739,9 +747,7 @@ priv fn checked(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, who: Asker
             w.b.checked(conn, gen, right, now)
             pace(d, mut net, w, conn)
         } else if w.http.checked(conn, gen, right) {
-            serve_http(mut w, conn, cfg, now)
-            pace_http(d, mut net, w, conn)
-            d.http_dirty.push(conn)
+            served(mut d, mut net, mut w, d.http[conn.to_u64()], conn, cfg, now)
         }
     }
 }

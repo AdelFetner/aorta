@@ -26,7 +26,7 @@ curl -fsSL https://github.com/AdelFetner/aorta/releases/latest/download/install.
 aorta
 ```
 
-That is a broker with a dashboard, for this computer only. Open <http://127.0.0.1:8080> and send it something:
+(If there is no release to download yet, build it from source, below.) That is a broker with a dashboard, for this computer only. Open <http://127.0.0.1:8080> and send it something:
 
 ```sh
 mosquitto_pub -t devices/pump/telemetry -m '{"temperature": 21.5, "gps": {"lat": -32.9}}'

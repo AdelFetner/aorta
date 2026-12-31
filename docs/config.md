@@ -144,7 +144,7 @@ write = true
 | `url` | required | `opc.tcp://host:port/path`; the port is 4840 if left out |
 | `user`, `password` | | Log in with a user name |
 | `security` | `"none"` | `"sign"` or `"encrypt"`, with the policy Basic256Sha256 |
-| `server_fingerprint` | | SHA-256 of the server's certificate. Needed to sign or encrypt |
+| `server_fingerprint` | | SHA-256 of the server's certificate. Needed to sign or encrypt. Without either, it keeps aorta from sending the password in the clear |
 | `cert`, `key` | made by aorta | PEM files with an RSA key, if you would rather bring your own |
 | `every_ms` | `1000` | How often the server looks at the values and reports changes |
 | `timeout_ms` | `10000` | How long to wait for an answer |
@@ -204,7 +204,7 @@ There is no batching delay to set. Whatever piled up while the last message was 
 | Any other HTTP error or a redirect | Nothing is lost. aorta waits, longer each time or as long as `Retry-After` says, and tries again |
 | MQTT 5 "bad topic" and "bad payload format" | The message is left out |
 | Any other MQTT 5 refusal, such as "over the quota" | aorta connects again after a while and repeats it |
-| The connection ends over the same reading three times | aorta tries the next one. If the cloud takes it, the first is left out. If not, the cloud is the problem, and nothing is lost |
+| The connection ends over the same reading three times | aorta tries readings from further ahead. If the cloud takes one, and the first still ends the connection, twice, that one is left out. If not, the cloud is the problem, and nothing is lost. The cloud may see the ones it tried twice |
 
 The log says when a reading is left out, and `/metrics` counts them in `aorta_uplink_rejected_total`.
 

@@ -624,7 +624,8 @@ priv fn unseal(mut c: Client, b: [u8], mut r: Reader) -> Vec<u8> needs { aorta.u
         let cert = text_at(b, mut r)?
         let _ = text_at(b, mut r)?
         if !policy.eq(if secure(c) { POLICY_SHA256 } else { POLICY_NONE }) { fail Bad {} }
-        if secure(c) && !cert.eq(c.server_cert) { fail aorta.uacrypt.Bad {} }
+        // It may send its whole chain in one place and only its own certificate in another.
+        if secure(c) && aorta.uacrypt.fingerprint(cert)? != aorta.uacrypt.fingerprint(c.server_cert)? { fail aorta.uacrypt.Bad {} }
     }
     if !secure(c) { return b[r.at..].to_vec() }
     let plain: Vec<u8> = []
@@ -943,7 +944,10 @@ priv fn message(mut c: Client, b: [u8], request: u32, now: u64) needs { aorta.ua
             let nonce = text_at(b, mut r)?
             let cert = text_at(b, mut r)?
             let login = choose(c, b, mut r)?.login
-            if login.seal && !secure(c) { recognize(c, cert)? }
+            if !secure(c) && (login.seal || !c.cfg.fingerprint.is_empty()) { recognize(c, cert)? }
+            if !login.seal && !secure(c) && !c.cfg.user.is_empty() && !c.cfg.fingerprint.is_empty() {
+                fail aorta.modbus.Broken { why: "the server wants the password in the clear; set security = \"encrypt\", or leave server_fingerprint out to send it anyway" }
+            }
             c.auth = move auth
             c.phase = .Activate
             // The channel already proves who the server is.

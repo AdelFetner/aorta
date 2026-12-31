@@ -174,6 +174,8 @@ priv struct Session {
     user: Vec<u8> = []
     /// Bytes in `queue` and `inflight`.
     held: u64 = 0
+    /// Subscriptions that wait for their retained messages.
+    replays: u64 = 0
     conn: u32 = NONE
     subs: Vec<Sub> = []
     next_id: u16 = 1
@@ -335,6 +337,17 @@ pub fn Broker.set_users(mut b: Broker, move users: Vec<User>, anonymous: bool, m
         let barred = if b.sessions[k].will is .Some(m) { !may_publish(mut b.conns[i], m.topic) } else { false }
         if barred { b.sessions[k].will = .None }
         if !stays { hang_up(mut b, i.to_u32(), RC_ADMIN) }
+    }
+    // Clients that are away may have left a last message for later.
+    for k in 0..b.sessions.len() {
+        if !b.sessions[k].used || b.sessions[k].conn != NONE { continue }
+        let .Some(m) = b.sessions[k].will else { continue }
+        let topic = m.topic.clone()
+        let user = b.sessions[k].user.clone()
+        let known = user.is_empty() && anonymous
+        let rules = b.strangers.publish.clone()
+        for x in b.users { if user.view_of().eq(x.name) { known = true; rules = x.access.publish.clone() } }
+        if !known || !allows_topic(expand(rules, user, b.sessions[k].id), topic) { b.sessions[k].will = .None }
     }
 }
 
@@ -760,6 +773,12 @@ pub fn Broker.lets(mut b: Broker, user: [u8], topic: [u8]) -> bool {
     let .Some(rs) = expand(rules, user, "") else { return true }
     for r in rs { if aorta.mqtt.matches(r, topic) { return true } }
     b.stats.denied += 1
+    false
+}
+
+priv fn allows_topic(which: Option<Vec<Vec<u8>>>, topic: [u8]) -> bool {
+    let .Some(rules) = which else { return true }
+    for r in rules { if aorta.mqtt.matches(r, topic) { return true } }
     false
 }
 
@@ -1257,7 +1276,7 @@ priv fn on_subscribe(mut b: Broker, c: u32, s: u32, rx: [u8], f: aorta.mqtt.Fram
     aorta.mqtt.push_codes(mut b.conns[i].tx, aorta.mqtt.SUBACK, q.id, codes, v5)
     touch(mut b, c)
     for x in replay { send_retained(mut b, s, rx[x.text.from..x.text.to], x.qos, q.sub_id, now) }
-    if b.replays.len() > MAX_REPLAYS { hang_up(mut b, c, RC_QUOTA) }
+    if b.sessions[k].replays > MAX_REPLAYS { hang_up(mut b, c, RC_QUOTA) }
 }
 
 /// The filter inside `$share/group/filter`, or `full` itself when it is not a shared one.
@@ -1316,7 +1335,10 @@ priv fn with_id(props: [u8], id: u32) -> Vec<u8> {
 priv fn send_retained(mut b: Broker, s: u32, filter: [u8], qos: u8, id: u32, now: u64) {
     let wild = filter.find_byte(0, filter.len(), '+') != filter.len() || filter.ends_with("#")
     if wild {
-        if b.retained.len() > 0 { b.replays.push_back(Replay { session: s, filter: filter.to_vec(), qos, id, left: b.retained.len() }) }
+        if b.retained.len() > 0 {
+            b.sessions[s.to_u64()].replays += 1
+            b.replays.push_back(Replay { session: s, filter: filter.to_vec(), qos, id, left: b.retained.len() })
+        }
         return
     }
     let retained = std.mem.replace(mut b.retained, std.SecureMap.with_key<Vec<u8>, Kept>(std.crypto.SipKey.from_bytes([0; 16])))
@@ -1342,7 +1364,10 @@ pub fn Broker.replay(mut b: Broker, now: u64) -> bool {
         let .Some(r) = b.replays.pop_front() else { break }
         let c = b.sessions[r.session.to_u64()].conn
         // A session that left gets them again when it subscribes again.
-        if c == NONE || b.conns[c.to_u64()].closing { continue }
+        if c == NONE || b.conns[c.to_u64()].closing {
+            b.sessions[r.session.to_u64()].replays -= 1
+            continue
+        }
         let at = std.num.min<u64>(r.left, retained.len())
         // Going down, a message removed meanwhile cannot make another one slip through.
         while at > 0 && budget > 0 {
@@ -1354,7 +1379,7 @@ pub fn Broker.replay(mut b: Broker, now: u64) -> bool {
             if x.expires > now { deliver(mut b, r.session, topic, x.payload, with_id(x.props, r.id), std.num.min<u8>(x.qos, r.qos), true, x.expires, now) }
         }
         // The next one gets a turn first.
-        if at > 0 { b.replays.push_back(Replay { left: at, ..move r }) }
+        if at > 0 { b.replays.push_back(Replay { left: at, ..move r }) } else { b.sessions[r.session.to_u64()].replays -= 1 }
     }
     b.retained = move retained
     !b.replays.is_empty()

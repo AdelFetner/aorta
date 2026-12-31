@@ -149,6 +149,10 @@ pub struct Device {
     priv quiet_ms: u64 = 0
     /// After a timeout on a serial line: ask nothing before this, and ignore what comes.
     priv rest_until: u64 = 0
+    /// However noisy the line is, not longer than this.
+    priv rest_limit: u64 = 0
+    /// The connection ends on purpose. The poll goes on with the next one.
+    priv again: bool = false
     /// Requests without an answer since the last one that had one.
     priv misses: u64 = 0
     /// Whether the last request was a write, so that writes and reads take turns.
@@ -248,16 +252,26 @@ pub fn Device.connected(mut d: Device, now: u64) {
     d.rx.clear()
     d.tx.clear()
     d.sent = 0
-    d.at = d.blocks.len()
+    if !d.again {
+        d.at = d.blocks.len()
+        d.misses = 0
+    }
+    d.again = false
     d.asked = .Nothing
     d.rest_until = 0
-    d.misses = 0
     d.quiet_ms = now
     d.next_poll = std.num.max<u64>(d.next_poll, now)
 }
 
 pub fn Device.lost(mut d: Device, why: str, now: u64) {
     d.state = .Down
+    if d.again {
+        d.rx.clear()
+        d.tx.clear()
+        d.sent = 0
+        d.retry_at = now
+        return
+    }
     d.error = why.clone()
     d.errors += 1
     d.rx.clear()
@@ -291,10 +305,21 @@ pub fn Device.step(mut d: Device, now: u64) fails { Broken } {
                 if !d.cfg.rtu && d.misses >= units(d) { fail Broken { why: "no answer within ${d.cfg.timeout_ms} ms" } }
                 // A late answer on a serial line looks just like the answer to the next question. So
                 // wait for it, and for silence.
-                if d.cfg.rtu { d.rest_until = now + std.num.min<u64>(d.cfg.timeout_ms, 1000) }
+                let line = d.cfg.rtu && !d.cfg.serial.path.is_empty()
+                if line {
+                    // Longer each time in a row, since how late it will be is anyone's guess.
+                    let factor: u64 = 1 << std.num.min<u64>(d.misses - 1, 3)
+                    d.rest_until = now + std.num.min<u64>(std.num.max<u64>(d.cfg.timeout_ms, 100) * factor, 10_000)
+                    d.rest_limit = d.rest_until + 2000
+                }
                 d.rx.clear()
                 if d.asked is .Write { fail_write(mut d, "no answer") } else { skip_unit(mut d) }
                 done(mut d, now)
+                if d.cfg.rtu && !line {
+                    // Over TCP there is a better way to be rid of a late answer: a new connection.
+                    d.again = true
+                    fail Broken { why: "connecting again, to be rid of a late answer" }
+                }
             }
             ask(mut d, now)
         }
@@ -409,7 +434,7 @@ pub fn Device.input(mut d: Device, now: u64) fails { Broken } {
     if d.asked is .Nothing && now < d.rest_until {
         // It is not over yet: a late answer, or a line full of noise.
         d.rx.clear()
-        d.rest_until = std.num.max<u64>(d.rest_until, now + 50)
+        d.rest_until = std.num.min<u64>(std.num.max<u64>(d.rest_until, now + 50), d.rest_limit)
         return
     }
     while next_answer(mut d)? is .Some(f) {
