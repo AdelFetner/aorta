@@ -168,6 +168,12 @@ priv fn Wires.listen_for(mut w: Wires, key: Key, deaf: bool, writing: bool) need
     }
 }
 
+/// Whether TLS is done with its handshake, or there is none.
+pub fn Wires.is_ready(w: Wires, key: Key) -> bool needs { aorta.tls.Native } {
+    let .Some(s) = w.socks.get_view(key.k) else { return false }
+    if s.tls is .Some(t) { t.is_ready() } else { true }
+}
+
 pub fn Wires.is_held(w: Wires, key: Key) -> bool { w.deaf[slot(key)] }
 
 pub fn Wires.is_waiting(w: Wires, key: Key) -> bool { w.writing[slot(key)] }
@@ -266,6 +272,9 @@ priv fn flush(mut s: Sock) -> Flow needs { std.sys.Net } {
     s.out_sent = 0
     .Done
 }
+
+/// Starts the TLS handshake of a connection that has nothing to say yet.
+pub fn Wires.greet(mut w: Wires, key: Key) needs { std.sys.Net, std.sys.Poll } { w.settle(key) }
 
 /// Sends what TLS or WebSocket had to say on their own.
 priv fn Wires.settle(mut w: Wires, key: Key) needs { std.sys.Net, std.sys.Poll } {

@@ -822,6 +822,41 @@ def test_client_certificates(tmp):
     a.stop()
 
 
+def test_https_cloud(tmp):
+    certificates(tmp)
+    got = []
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            got.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    s.handle_error = lambda *_: None
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(f"{tmp}/server.crt", f"{tmp}/server.key")
+    s.socket = ctx.wrap_socket(s.socket, server_side=True)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    log = lambda: (Path(tmp) / "log").read_text()
+    url = f"https://localhost:{s.server_port}/in"
+    a = Aorta(tmp, uplink(url))
+    c = Client(a.port, "dev")
+    c.publish("devices/d/telemetry", '{"seq": 1}', 1)
+    # Nobody vouches for this certificate.
+    assert until(lambda: "certificate" in log()) and "is up" not in log(), log()
+    a.file.write_text(a.file.read_text().replace(f'url = "{url}"', f'url = "{url}"\nca = "{tmp}/ca.crt"'))
+    a.p.send_signal(signal.SIGHUP)
+    assert until(lambda: got), log()
+    assert got[0][0]["values"] == {"seq": 1} and "is up" in log()
+    a.stop()
+
+
 def test_tls_cloud(tmp):
     at = certificates(tmp)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

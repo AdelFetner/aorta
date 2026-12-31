@@ -30,27 +30,40 @@ pub fn Flows.set_routes(mut f: Flows, move routes: Vec<aorta.route.Route>, key: 
 pub fn Flows.offer(mut f: Flows, route: u32, topic: [u8], payload: [u8]) {
     let i = route.to_u64()
     let u = f.routes[i].uplink.to_u64()
-    match (try queue(f.routes[i], mut f.filters[i], mut f.uplinks[u].log, topic, payload, f.wall_ms, mut f.scratch)) {
-        .Ok((sent, kept)) => {
+    match (try queue(f.routes[i], f.uplinks[u].cfg.proto is .Mqtt, mut f.filters[i], mut f.uplinks[u].log, topic, payload, f.wall_ms, mut f.scratch)) {
+        .Ok((sent, kept, bad)) => {
             f.readings += sent
             f.unchanged += kept
+            f.unreadable += bad
         }
         .Err(_) => { f.unreadable += 1 }
     }
 }
 
-/// Answers how many readings were queued, and how many the filter kept back.
-priv fn queue(r: aorta.route.Route, mut only: aorta.filter.Filter, mut log: aorta.spool.Log, topic: [u8], payload: [u8], wall_ms: u64, mut w: aorta.route.Reading) -> (u64, u64)
+/// What one message may turn into, in bytes. 32 times the largest message by default.
+priv const MAX_OUTPUT: u64 = 33_554_432
+/// Longest device name.
+priv const MAX_NAME: u64 = 1024
+
+/// Whether a server will take this topic, rather than end the connection over it.
+priv fn fits_topic(t: [u8]) -> bool { t.len() <= 65_535 && aorta.mqtt.valid_topic(t) && t.find_byte(0, t.len(), 0) == t.len() && std.bytes.is_valid_utf8(t) }
+
+/// Answers how many readings were queued, how many the filter kept back, and how many make no sense.
+priv fn queue(r: aorta.route.Route, mqtt: bool, mut only: aorta.filter.Filter, mut log: aorta.spool.Log, topic: [u8], payload: [u8], wall_ms: u64, mut w: aorta.route.Reading) -> (u64, u64, u64)
     fails { aorta.route.NotJson }
 {
     let sent: u64 = 0
     let kept: u64 = 0
+    let bad: u64 = 0
     let filtering = r.rules.are_on()
+    let bytes: u64 = 0
     r.apply(topic, payload, wall_ms, mut w) { x =>
-        if filtering && !only.pass(topic, x.device, x.values(r.format), x.ts) { kept += 1 } else {
+        bytes += x.topic.len() + x.device.len() + x.body.len()
+        // Names from a payload can be anything, and one array can hold many copies of a long one.
+        if bytes > MAX_OUTPUT || x.device.len() > MAX_NAME || (mqtt && !fits_topic(x.topic)) { bad += 1 } else if filtering && !only.pass(topic, x.device, x.values(r.format), x.ts) { kept += 1 } else {
             log.append(r.format.code(), x.topic, x.device, x.body)
             sent += 1
         }
     }?
-    (sent, kept)
+    (sent, kept, bad)
 }

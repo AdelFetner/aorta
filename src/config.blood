@@ -76,6 +76,11 @@ priv fn Section.has(s: Section, key: str) -> bool { s.table.get(key) is .Some(_)
 priv fn Section.text(s: Section, key: str, or: str) -> str needs { std.sys.Env } fails { BadConfig } {
     if !s.has(key) { return or.clone() }
     let .Some(raw) = s.table.get_str(key) else { return bad("${s.name}: $key must be a string")? }
+    s.filled(key, raw)?
+}
+
+/// Puts environment variables where the text asks for them.
+priv fn Section.filled(s: Section, key: str, raw: str) -> str needs { std.sys.Env } fails { BadConfig } {
     let out = ""
     let at: u64 = 0
     loop {
@@ -111,12 +116,12 @@ priv fn Section.flag(s: Section, key: str, or: bool) -> bool fails { BadConfig }
     b
 }
 
-priv fn Section.list(s: Section, key: str) -> Vec<str> fails { BadConfig } {
+priv fn Section.list(s: Section, key: str) -> Vec<str> needs { std.sys.Env } fails { BadConfig } {
     let out: Vec<str> = []
     let .Some(v) = s.table.get(key) else { return out }
     if v is .Array(items) {
         for x in items {
-            if x is .Str(t) { out.push(t.clone()) } else { bad<()>("${s.name}: $key must be a list of strings")? }
+            if x is .Str(t) { out.push(s.filled(key, t)?) } else { bad<()>("${s.name}: $key must be a list of strings")? }
         }
         return out
     }
@@ -526,7 +531,7 @@ priv fn modbus(s: Section) -> aorta.modbus.Config needs { std.sys.Env, aorta.ser
 }
 
 /// What someone may publish and subscribe to. Nothing written means everything.
-priv fn access(s: Section) -> aorta.broker.Access fails { BadConfig } {
+priv fn access(s: Section) -> aorta.broker.Access needs { std.sys.Env } fails { BadConfig } {
     let a = aorta.broker.Access {}
     let keys: [str; 2] = ["publish", "subscribe"]
     for key in keys {

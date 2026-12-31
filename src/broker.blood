@@ -327,6 +327,10 @@ pub fn Broker.set_users(mut b: Broker, move users: Vec<User>, anonymous: bool, m
         for x in b.sessions[b.conns[i].session.to_u64()].subs {
             if !may_subscribe(b.conns[i], plain_filter(x.filter)) { stays = false }
         }
+        // Nor does it leave behind a last message it may not send any more.
+        let k = b.conns[i].session.to_u64()
+        let barred = if b.sessions[k].will is .Some(m) { !may_publish(mut b.conns[i], m.topic) } else { false }
+        if barred { b.sessions[k].will = .None }
         if !stays { hang_up(mut b, i.to_u32(), RC_ADMIN) }
     }
 }
@@ -617,7 +621,7 @@ priv fn packet(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) f
             if code != 4 { b.sessions[k].will = .None }
             if props.has_session_expiry {
                 if b.sessions[k].expiry_s == 0 && props.session_expiry != 0 { fail aorta.mqtt.Bad { why: .Protocol } }
-                b.sessions[k].expiry_s = props.session_expiry.to_u64()
+                b.sessions[k].expiry_s = std.num.min<u64>(props.session_expiry.to_u64(), b.limits.session_expiry_s)
             }
             b.conns[i].closing = true
             touch(mut b, c)
@@ -858,7 +862,7 @@ priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) 
     b.sessions[k].expires = NEVER
     b.sessions[k].will_at = NEVER
     b.sessions[k].window = std.num.min<u64>(b.limits.window, q.props.receive_max.to_u64())
-    b.sessions[k].expiry_s = if v5 { q.props.session_expiry.to_u64() } else if q.clean { 0 } else { b.limits.session_expiry_s }
+    b.sessions[k].expiry_s = if v5 { std.num.min<u64>(q.props.session_expiry.to_u64(), b.limits.session_expiry_s) } else if q.clean { 0 } else { b.limits.session_expiry_s }
     b.sessions[k].will = .None
     b.sessions[k].will_expiry_ms = NEVER
     if q.will is .Some(w) {
@@ -884,6 +888,7 @@ priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) 
         assigned_id: move assigned, alias_max: b.limits.topic_aliases
         receive_max: b.limits.receive_max, max_packet: b.limits.max_packet.to_u32()
         keep_alive: if capped { cap } else { 0 }
+        session_expiry: if v5 && q.props.session_expiry.to_u64() > b.sessions[k].expiry_s { b.sessions[k].expiry_s.to_u32() } else { 0 }
     })
     touch(mut b, c)
     if present {

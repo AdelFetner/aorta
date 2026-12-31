@@ -63,6 +63,8 @@ priv struct Sent {
     /// The log position after this message, and how many readings it holds.
     to: u64
     count: u64
+    /// How many of those were left out, because the cloud cannot take them.
+    lost: u64 = 0
     done: bool
     at_ms: u64
 }
@@ -108,6 +110,16 @@ pub struct Uplink {
     priv since_ms: u64 = 0
     /// The current batch limit: it halves when the cloud refuses a batch, to find the bad reading.
     priv limit: u64 = 1
+    /// The largest message the server takes, names included.
+    priv max_message: u64 = std.u64.MAX
+    /// When something was last confirmed.
+    priv progress_ms: u64 = 0
+    /// Where the log stood when a connection ended with messages unconfirmed, and how many times in a
+    /// row it stood there. One bad reading can do that, and must not block the ones behind it.
+    priv stuck_at: u64 = std.u64.MAX
+    priv stuck: u64 = 0
+    /// Where the message being built starts in the log.
+    priv last_from: u64 = 0
     /// HTTP asked to wait until then.
     priv hold_until: u64 = 0
     /// The format of the message being built. Readings queued before the configuration changed keep
@@ -137,12 +149,12 @@ pub fn Uplink.into_log(move u: Uplink) -> aorta.spool.Log {
 
 pub fn Uplink.wants_dial(u: Uplink, now: u64) -> bool {
     // Servers close idle HTTP connections, so one is only opened to send something.
-    u.state is .Down && now >= u.retry_at && (u.cfg.proto is .Mqtt || u.log.has_next())
+    u.state is .Down && now >= u.retry_at && now >= u.hold_until && (u.cfg.proto is .Mqtt || u.log.has_next())
 }
 
 /// When this uplink next needs attention without anything arriving, or `u64.MAX`.
 pub fn Uplink.wake_at(u: Uplink, now: u64) -> u64 {
-    if u.state is .Down && (u.cfg.proto is .Mqtt || u.log.has_next()) { return u.retry_at }
+    if u.state is .Down && (u.cfg.proto is .Mqtt || u.log.has_next()) { return std.num.max<u64>(u.retry_at, u.hold_until) }
     if u.state is .Up && u.hold_until > now && u.log.has_next() { return u.hold_until }
     std.u64.MAX
 }
@@ -152,8 +164,8 @@ pub fn Uplink.dialing(mut u: Uplink, now: u64) {
     u.since_ms = now
 }
 
-/// The socket is open.
-pub fn Uplink.connected(mut u: Uplink, now: u64) {
+/// The socket is open. With TLS, an HTTP uplink also waits for [[Uplink.secured]].
+pub fn Uplink.connected(mut u: Uplink, now: u64, secure: bool) {
     u.rx.clear()
     u.tx.clear()
     u.sent = 0
@@ -162,9 +174,10 @@ pub fn Uplink.connected(mut u: Uplink, now: u64) {
     u.heard_ms = now
     u.spoke_ms = now
     u.since_ms = now
+    u.progress_ms = now
     u.connects += 1
     match u.cfg.proto {
-        .Http => up(mut u)
+        .Http => if secure { u.state = .Greeting } else { up(mut u) }
         .Mqtt => {
             u.state = .Greeting
             aorta.mqtt.push_connect(mut u.tx, aorta.mqtt.Hello {
@@ -175,6 +188,9 @@ pub fn Uplink.connected(mut u: Uplink, now: u64) {
     }
 }
 
+/// The TLS handshake is done, and the certificate was good.
+pub fn Uplink.secured(mut u: Uplink) { if u.state is .Greeting && u.cfg.proto is .Http { up(mut u) } }
+
 priv fn up(mut u: Uplink) {
     u.state = .Up
     u.error = ""
@@ -183,6 +199,14 @@ priv fn up(mut u: Uplink) {
 /// The connection failed or ended. Everything unconfirmed will be sent again.
 pub fn Uplink.lost(mut u: Uplink, why: str, now: u64) {
     let idle = u.cfg.proto is .Http && u.state is .Up && u.inflight.is_empty()
+    if u.state is .Up {
+        if !u.inflight.is_empty() {
+            u.stuck = if u.log.acked == u.stuck_at { u.stuck + 1 } else { 1 }
+            u.stuck_at = u.log.acked
+        }
+        // A connection that held for a while was a good one.
+        if now >= u.since_ms + 60_000 { u.backoff_ms = 0 }
+    }
     u.state = .Down
     u.inflight.clear()
     u.log.rewind()
@@ -229,7 +253,7 @@ priv fn mqtt_input(mut u: Uplink, now: u64) needs { std.sys.Fs } fails { Broken,
             let a = aorta.mqtt.read_connack(rx, f, v5)?
             if a.code != 0 { fail Broken { why: "the server refused the login with code ${a.code}" } }
             up(mut u)
-            u.backoff_ms = 0
+            u.max_message = if v5 && a.props.max_packet > 0 { a.props.max_packet.to_u64() } else { std.u64.MAX }
             u.window = if v5 { std.num.min<u64>(u.cfg.window, a.props.receive_max.to_u64()) } else { u.cfg.window }
             for i in 0..u.cfg.commands.len() {
                 let id = next_id(mut u)
@@ -242,12 +266,15 @@ priv fn mqtt_input(mut u: Uplink, now: u64) needs { std.sys.Fs } fails { Broken,
                 let a = aorta.mqtt.read_ack(rx, f, v5)?
                 for i in 0..u.inflight.len() {
                     let .Some(s) = u.inflight.get(i) else { break }
-                    if s.id == a.id {
-                        if a.code >= 0x80 { u.rejected += s.count; u.delivered -= std.num.min<u64>(s.count, u.delivered) }
-                        mark_done(mut u, i)
-                        break
-                    }
+                    if s.id != a.id { continue }
+                    // Only a bad topic or payload is the message's own fault. After anything else, the
+                    // same message may be welcome later.
+                    if a.code >= 0x80 && a.code != 0x90 && a.code != 0x99 { fail Broken { why: "the server refused a message: ${refusal(a.code)}" } }
+                    if a.code >= 0x80 { u.error = "the server refused a message for good: ${refusal(a.code)}" }
+                    mark_done(mut u, i, a.code >= 0x80)
+                    break
                 }
+                progressed(mut u, now)
                 settle(mut u)
             }
             aorta.mqtt.PUBLISH => {
@@ -283,16 +310,34 @@ priv fn next_id(mut u: Uplink) -> u16 {
     id
 }
 
-priv fn mark_done(mut u: Uplink, i: u64) {
+priv fn refusal(code: u8) -> str {
+    match code {
+        0x87 => "not authorized"
+        0x90 => "bad topic"
+        0x97 => "over the quota"
+        0x99 => "bad payload format"
+        _ => "code $code"
+    }
+}
+
+/// The cloud took something, so all is well.
+priv fn progressed(mut u: Uplink, now: u64) {
+    u.progress_ms = now
+    u.backoff_ms = 0
+    u.stuck = 0
+    u.limit = std.num.min<u64>(u.cfg.batch, u.limit * 2)
+}
+
+priv fn mark_done(mut u: Uplink, i: u64, refused: bool) {
     // The queue is short, and acks nearly always come in order.
-    let keep: std.VecDeque<Sent> = std.VecDeque.new()
     if i == 0 {
-        if u.inflight.pop_front() is .Some(s) { u.inflight.push_front(Sent { id: s.id, to: s.to, count: s.count, done: true, at_ms: s.at_ms }) }
+        if u.inflight.pop_front() is .Some(s) { u.inflight.push_front(Sent { done: true, lost: if refused { s.count } else { s.lost }, ..s }) }
         return
     }
+    let keep: std.VecDeque<Sent> = std.VecDeque.new()
     let k: u64 = 0
     while u.inflight.pop_front() is .Some(s) {
-        keep.push_back(Sent { id: s.id, to: s.to, count: s.count, done: s.done || k == i, at_ms: s.at_ms })
+        keep.push_back(if k == i { Sent { done: true, lost: if refused { s.count } else { s.lost }, ..s } } else { s })
         k += 1
     }
     u.inflight = move keep
@@ -303,10 +348,11 @@ priv fn settle(mut u: Uplink) needs { std.sys.Fs } {
     loop {
         let .Some(s) = u.inflight.front() else { break }
         if !s.done { break }
-        let (to, count) = (s.to, s.count)
+        let (to, count, lost) = (s.to, s.count, s.lost)
         let _ = u.inflight.pop_front()
         u.log.ack(to, count)
-        u.delivered += count
+        u.delivered += count - lost
+        u.rejected += lost
     }
 }
 
@@ -321,11 +367,30 @@ pub fn Uplink.fill(mut u: Uplink, now: u64) needs { std.sys.Fs } {
         }
     }
     // Without acknowledgements there is nothing to wait for, and only the socket sets the pace.
-    let window = if u.cfg.proto is .Http { 1 } else if u.cfg.qos == 0 { std.u64.MAX } else { u.window }
+    let suspect = u.stuck >= 3
+    if suspect { u.limit = 1 }
+    let window = if u.cfg.proto is .Http || suspect { 1 } else if u.cfg.qos == 0 { std.u64.MAX } else { u.window }
     while u.inflight.len() < window && u.tx.len() - u.sent < 262_144 {
+        let skipped: u64 = 0
+        if suspect && u.stuck % 2 == 0 {
+            // The same reading ended the connection again and again. If the server takes the next one
+            // instead, this one is to blame. If not, it is the server, and nothing is lost.
+            if u.log.read(u.log.next) is .Some(r) { if u.log.read(r.to) is .Some(_) { u.log.next = r.to; skipped = 1 } }
+        }
         let count = gather(mut u)
         if count == 0 { break }
         let to = u.log.next
+        if u.topic.len() + u.body.len() + 16 > u.max_message {
+            if count > 1 {
+                u.log.next = u.last_from
+                u.limit = count / 2
+                continue
+            }
+            u.error = "a reading is larger than the ${u.max_message} bytes the server takes, and was left out"
+            u.inflight.push_back(Sent { id: 0, to, count: 1 + skipped, lost: 1 + skipped, done: true, at_ms: now })
+            settle(mut u)
+            continue
+        }
         let id = next_id(mut u)
         match u.cfg.proto {
             .Mqtt => aorta.mqtt.push_publish(mut u.tx, u.topic, u.body, aorta.mqtt.Meta { qos: u.cfg.qos, id }, "", u.cfg.version == 5)
@@ -333,13 +398,14 @@ pub fn Uplink.fill(mut u: Uplink, now: u64) needs { std.sys.Fs } {
         }
         u.messages += 1
         u.spoke_ms = now
-        u.inflight.push_back(Sent { id, to, count, done: false, at_ms: now })
+        u.inflight.push_back(Sent { id, to, count: count + skipped, lost: skipped, done: false, at_ms: now })
     }
 }
 
 /// Builds the next message in `body` and `topic`, and answers how many readings are in it.
 priv fn gather(mut u: Uplink) -> u64 needs { std.sys.Fs } {
     let .Some(first) = u.log.read(u.log.next) else { return 0 }
+    u.last_from = u.log.next
     u.topic.clear()
     u.topic.push_bytes(u.log.topic(first))
     u.body.clear()
@@ -418,7 +484,8 @@ pub fn Uplink.tick(mut u: Uplink, now: u64) fails { Broken } {
         }
         .Up => {
             if u.inflight.front() is .Some(s) && !(u.cfg.proto is .Mqtt && u.cfg.qos == 0) {
-                if now > s.at_ms + u.cfg.timeout_ms && now > u.heard_ms + u.cfg.timeout_ms {
+                // Each confirmation gives the next one its time. Other traffic does not count.
+                if now > std.num.max<u64>(s.at_ms, u.progress_ms) + u.cfg.timeout_ms {
                     fail Broken { why: "no confirmation within ${u.cfg.timeout_ms / 1000} s" }
                 }
             }
@@ -481,12 +548,13 @@ priv fn http_input(mut u: Uplink, now: u64) needs { std.sys.Fs } fails { Broken 
         let .Some(s) = u.inflight.pop_front() else { fail Broken { why: "the server answered a question nobody asked" } }
         if code >= 200 && code < 300 {
             u.log.ack(s.to, s.count)
-            u.delivered += s.count
-            u.backoff_ms = 0
-            u.error = ""
-            u.limit = std.num.min<u64>(u.cfg.batch, u.limit * 2)
-        } else if code == 408 || code == 425 || code == 429 || code >= 500 || code == 401 || code == 403 {
-            // Not the readings' fault. Keep them and try again later.
+            u.delivered += s.count - s.lost
+            u.rejected += s.lost
+            progressed(mut u, now)
+            u.error = if s.lost > 0 { "a reading ended the connection every time, and was left out" } else { "" }
+        } else if code != 400 && code != 413 && code != 414 && code != 422 {
+            // Not the readings' fault: a login, a wrong address, a redirect, a server in trouble. Keep
+            // them and try again later.
             u.error = "the server answered $code"
             u.log.rewind()
             back_off(mut u)
@@ -496,9 +564,10 @@ priv fn http_input(mut u: Uplink, now: u64) needs { std.sys.Fs } fails { Broken 
             u.log.rewind()
             u.limit = s.count / 2
         } else {
-            u.error = "the server refused a reading with $code"
+            u.error = "the server refused a reading with $code, and it was left out"
             u.log.ack(s.to, s.count)
-            u.rejected += 1
+            u.rejected += s.count
+            progressed(mut u, now)
         }
         if r.close { fail Broken { why: "connection closed" } }
     }

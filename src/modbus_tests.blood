@@ -282,3 +282,22 @@ test "TCP: one silent unit does not take the others down" {
     d.step(5000)?
     assert (try d.step(7000)) is .Err(_)
 }
+
+test "a stream of commands does not hide the machine" {
+    let d = device([writable("a", 0, .U16)], 0)
+    let reads: u64 = 0
+    for ms in 0..3000 {
+        if ms % 3 == 0 { d.command("t/set", "{\"a\":1}") }
+        d.step(ms)?
+        if d.tx.is_empty() { continue }
+        // The device answers within the millisecond.
+        let write = d.tx.byte(7) == 6
+        let answer = d.tx.view_range(0, 4).to_vec()
+        if write { answer.push_bytes(b"\x00\x06\x01\x06\x00\x00\x00\x01") } else { answer.push_bytes(b"\x00\x05\x01\x03\x02\x00\x01") }
+        d.tx.clear()
+        d.rx.push_bytes(answer)
+        d.input(ms)?
+        if !write { reads += 1 }
+    }
+    assert reads == 3 && d.queue.len() < 3
+}

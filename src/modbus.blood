@@ -297,13 +297,6 @@ pub fn Device.step(mut d: Device, now: u64) fails { Broken } {
                 if d.asked is .Write { fail_write(mut d, "no answer") } else { skip_unit(mut d) }
                 done(mut d, now)
             }
-            if d.at == d.blocks.len() && now >= d.next_poll {
-                // On a steady beat, but without a burst of polls after falling behind.
-                d.next_poll += d.cfg.every_ms
-                if d.next_poll <= now { d.next_poll = now + d.cfg.every_ms }
-                d.bodies.clear()
-                d.at = 0
-            }
             ask(mut d, now)
         }
         _ => ()
@@ -333,6 +326,13 @@ priv fn done(mut d: Device, now: u64) {
 /// stream of commands would hide the machine.
 priv fn ask(mut d: Device, now: u64) {
     if !(d.asked is .Nothing) || now < d.quiet_ms + pause(d.cfg) || now < d.rest_until { return }
+    if d.at == d.blocks.len() && now >= d.next_poll {
+        // On a steady beat, but without a burst of polls after falling behind.
+        d.next_poll += d.cfg.every_ms
+        if d.next_poll <= now { d.next_poll = now + d.cfg.every_ms }
+        d.bodies.clear()
+        d.at = 0
+    }
     let pdu: Vec<u8> = []
     let reading = d.wrote && d.at < d.blocks.len()
     d.wrote = false
