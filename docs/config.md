@@ -169,7 +169,7 @@ aorta speaks OPC UA without signing or encryption (security policy `None`), so k
 | `user`, `password` | | MQTT login or HTTP basic auth |
 | `timeout` | `15` | Seconds without an answer before reconnecting |
 | `qos` | `1` | MQTT: 0 or 1 |
-| `window` | `64` | MQTT: messages in flight |
+| `window` | `64` | MQTT with `qos = 1`: messages sent and not confirmed yet |
 | `client_id` | `"aorta-<name>"` | MQTT |
 | `mqtt_version` | `"3.1.1"` | or `"5"` |
 | `keep_alive` | `30` | MQTT, in seconds |

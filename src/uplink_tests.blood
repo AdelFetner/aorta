@@ -53,6 +53,19 @@ test "QoS 1: the window holds, acks open it, order is kept" {
     }
 }
 
+test "QoS 0: the window does not hold anything back" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", qos: 0, window: 2 })?
+        for _ in 0..500 { add(mut u, "t", "", "x") }
+        u.fill(0)
+        assert u.log.pending() == 500 && u.log.next == u.log.end
+        // They count as delivered once the kernel has them.
+        u.tx.clear()
+        u.fill(0)
+        assert u.log.pending() == 0 && u.delivered == 500
+    }
+}
+
 test "what was not confirmed is sent again after a reconnect" {
     provide { std.sys.MemFs } {
         let u = up_with(Config { name: "c" })?

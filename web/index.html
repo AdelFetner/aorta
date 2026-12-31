@@ -18,7 +18,7 @@ h1{font-size:26px;line-height:1;margin:0;font-weight:700;letter-spacing:-.02em}
 .beat .heart{animation:beat .5s ease-out}
 @keyframes beat{30%{transform:scale(1.22)}}
 .state{margin-left:auto;font-weight:600;display:flex;gap:8px;align-items:center}
-.figures{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 28px;margin:26px 0 6px}
+.figures{display:grid;grid-template-columns:minmax(max-content,1.7fr) repeat(3,minmax(0,1fr));gap:8px 28px;margin:26px 0 6px}
 .figures div:first-child b{font-size:clamp(44px,8vw,84px)}
 .figures{align-items:end}
 .figures b{display:block;font-size:clamp(26px,3.6vw,40px);line-height:1.02;font-weight:700;letter-spacing:-.03em}
