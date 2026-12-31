@@ -32,7 +32,7 @@ aorta reads your machines and sensors, reshapes the data and sends it to your cl
 
 | | Lost: outage | Lost: outage + crash | Memory | CPU at 10,000/s | Keeps up with |
 |---|---:|---:|---:|---:|---:|
-| **aorta** | **0** | **0** | **9 MB** | **7% of a core** | **800,000+/s** |
+| **aorta** | **0** | **0** | **6 MB** | **8% of a core** | **800,000+/s** |
 | Telegraf | 0 | 0 | 201 MB | 50% of a core | 50,000/s |
 | Node-RED | 67% | 68% | 175 MB | 45% of a core | 40,000/s |
 | eKuiper | 0 | 37% | 69 MB | 61% of a core | 40,000/s |
