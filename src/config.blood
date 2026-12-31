@@ -397,7 +397,7 @@ priv fn machine(mut cfg: Settings, move m: aorta.machine.Config) fails { BadConf
 }
 
 priv fn opcua(s: Section) -> aorta.opcua.Config needs { std.sys.Env } fails { BadConfig } {
-    s.known(["name", "url", "user", "password", "every_ms", "timeout_ms", "topic", "read"])?
+    s.known(["name", "url", "user", "password", "every_ms", "timeout_ms", "topic", "security", "server_fingerprint", "cert", "key", "read"])?
     let name = label(s)?
     let url = s.required("url")?
     if !url.starts_with("opc.tcp://") { bad<()>("${s.name}: url must start with opc.tcp://")? }
@@ -413,6 +413,22 @@ priv fn opcua(s: Section) -> aorta.opcua.Config needs { std.sys.Env } fails { Ba
         user: s.text("user", "")?, password: s.text("password", "")?
         every_ms: s.number("every_ms", 1000, 10, 3_600_000)?, timeout_ms: s.number("timeout_ms", 10_000, 100, 600_000)?, nodes: []
     }
+    o.mode = match s.text("security", "none")? {
+        "none" => .Clear
+        "sign" => .Sign
+        "encrypt" => .Encrypt
+        _ => bad("${s.name}: security must be none, sign or encrypt")?
+    }
+    let print = s.text("server_fingerprint", "")?.replace(":", "")
+    if !print.is_empty() {
+        let raw: Option<Vec<u8>> = try aorta.opcua.hex_bytes(print)
+        o.fingerprint = raw ?? []
+        if o.fingerprint.len() != 32 { bad<()>("${s.name}: server_fingerprint must be the SHA-256 of the server's certificate, 64 hexadecimal digits")? }
+    }
+    o.cert_file = s.text("cert", "")?
+    o.key_file = s.text("key", "")?
+    if o.cert_file.is_empty() != o.key_file.is_empty() { bad<()>("${s.name}: cert and key go together")? }
+    if o.mode is .Clear && !o.cert_file.is_empty() { bad<()>("${s.name}: cert and key are only for security = \"sign\" or \"encrypt\"")? }
     for r in many(s.table, "read")? {
         r.known(["name", "node", "write"])?
         let label = r.required("name")?

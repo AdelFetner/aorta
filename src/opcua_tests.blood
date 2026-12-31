@@ -35,22 +35,24 @@ priv fn client() -> Client {
 }
 
 test "what a server sends cannot break the client" (seed: u64, mut t: std.Tape) {
-    let c = client()
-    c.phase = [Phase.Hello, .Channel, .Session, .Activate, .Subscribe, .Items, .Running][t.pick(7)]
-    let answers: [u16; 8] = [397, 449, 464, 470, 790, 754, 829, 676]
-    for _ in 0..t.pick(6) {
-        let body = std.bytes.Bytes.new()
-        body.push_bytes(b"\x01\x00")
-        body.push_u16_le(answers[t.pick(8)])
-        // Mostly a good header, so that what follows it gets its turn.
-        if t.pick(8) > 0 { body.push_bytes(b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0") }
-        for _ in 0..t.pick(80) { body.push_byte(if t.pick(3) > 0 { t.pick(4).to_u8() } else { t.pick(256).to_u8() }) }
-        c.rx.push_bytes(if t.pick(10) == 0 { "ACK" } else { "MSG" })
-        c.rx.push_byte(if t.pick(6) == 0 { 'C' } else { 'F' })
-        c.rx.push_u32_le((body.len() + 24).to_u32())
-        c.rx.push_bytes(b"\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0")
-        c.rx.push_bytes(body)
-        if (try c.input(1)) is .Err(e) { c.lost(e.why, 1); c.connected(2) }
+    provide { aorta.uacrypt.Native } {
+        let c = client()
+        c.phase = [Phase.Hello, .Channel, .Session, .Activate, .Subscribe, .Items, .Endpoints, .Running][t.pick(8)]
+        let answers: [u16; 8] = [431, 449, 464, 470, 790, 754, 829, 676]
+        for _ in 0..t.pick(6) {
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(b"\x01\x00")
+            body.push_u16_le(answers[t.pick(8)])
+            // Mostly a good header, so that what follows it gets its turn.
+            if t.pick(8) > 0 { body.push_bytes(b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0") }
+            for _ in 0..t.pick(80) { body.push_byte(if t.pick(3) > 0 { t.pick(4).to_u8() } else { t.pick(256).to_u8() }) }
+            c.rx.push_bytes(if t.pick(10) == 0 { "ACK" } else { "MSG" })
+            c.rx.push_byte(if t.pick(6) == 0 { 'C' } else { 'F' })
+            c.rx.push_u32_le((body.len() + 24).to_u32())
+            c.rx.push_bytes(b"\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0")
+            c.rx.push_bytes(body)
+            if (try c.input(1)) is .Err(e) { c.lost(e.why, 1); c.connected(2) }
+        }
+        for m in c.ready { assert std.bytes.is_valid_utf8(m.body) }
     }
-    for m in c.ready { assert std.bytes.is_valid_utf8(m.body) }
 }

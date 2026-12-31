@@ -49,7 +49,7 @@ priv fn start() -> u8 needs { aorta.server.Io, std.tasks.Tasks } fails { aorta.c
             }
         }
     }
-    let plan = aorta.setup.load(file)?
+    let plan = aorta.setup.load(file, check)?
     if check {
         std.sys.Stdio.write_out("${if file.is_empty() { "the default configuration" } else { file }} is fine: ${plan.cfg.routes.len()} routes, ${plan.cfg.uplinks.len()} uplinks\n")?
         return 0

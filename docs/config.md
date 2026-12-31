@@ -140,13 +140,25 @@ write = true
 | `name` | required | |
 | `url` | required | `opc.tcp://host:port/path`; the port is 4840 if left out |
 | `user`, `password` | | Log in with a user name |
+| `security` | `"none"` | `"sign"` or `"encrypt"`, with the policy Basic256Sha256 |
+| `server_fingerprint` | | SHA-256 of the server's certificate. Needed to sign or encrypt |
+| `cert`, `key` | made by aorta | PEM files with an RSA key, if you would rather bring your own |
 | `every_ms` | `1000` | How often the server looks at the values and reports changes |
 | `timeout_ms` | `10000` | How long to wait for an answer |
 | `topic` | `"opcua/<name>"` | Where readings are published |
 
 Each `[[opcua.read]]` has a `name`, a `node` id (`ns=2;s=...`, `i=...`, `g=...` or `b=...`) and maybe `write = true`. Writing works as it does [for Modbus](#writing), except that every value is answered by itself.
 
-aorta speaks OPC UA without signing or encryption (security policy `None`), so keep it on a trusted network, or in a VPN. Servers that insist on more are named in the log. Structures read as `null`.
+Structures read as `null`.
+
+### A secure connection
+
+Set `security = "encrypt"` and start aorta. Two parties have to recognize each other, once:
+
+1. **aorta, the server.** aorta does not connect to a certificate nobody has looked at. The log shows its fingerprint; compare it with the one on the server, and put it in `server_fingerprint`.
+2. **The server, aorta.** aorta makes a certificate on its first start and keeps it in `[spool] dir`. Many servers reject a client they do not know: give them `opcua-cert.der` from that folder, or approve it in their list of rejected certificates.
+
+If the server gets a new certificate later, aorta stops and says so, since that is also what an impostor would look like.
 
 ## `[spool]`: the disk queue
 

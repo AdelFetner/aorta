@@ -11,7 +11,8 @@ pub struct Plan {
 /// Without a file, aorta is a plain broker for this computer.
 priv const DEFAULT: str = "[mqtt]\nlisten = \"127.0.0.1:1883\"\n"
 
-pub fn load(file: str) -> Plan needs { std.sys.Fs, std.sys.Env, aorta.tls.Native, aorta.serial.Port } fails { aorta.config.BadConfig, std.sys.IoError, std.Malformed } {
+/// With `checking`, nothing is written: certificates still to be made are left out.
+pub fn load(file: str, checking: bool) -> Plan needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, aorta.tls.Native, aorta.serial.Port, aorta.uacrypt.Native } fails { aorta.config.BadConfig, std.sys.IoError, std.Malformed } {
     let cfg = aorta.config.parse(if file.is_empty() { DEFAULT } else { std.sys.Fs.read_text(file)? })?
     // Certificates are part of the configuration, so a bad one is found here and not at 3 in the morning.
     let own: Option<aorta.tls.Context> = match cfg.tls {
@@ -25,7 +26,48 @@ pub fn load(file: str) -> Plan needs { std.sys.Fs, std.sys.Env, aorta.tls.Native
             .None => .None
         })
     }
+    let machines: Vec<aorta.machine.Config> = []
+    let configured = std.mem.take(mut cfg.machines)
+    for m in move configured {
+        match move m {
+            .OpcUa(o) if !(o.mode is .Clear) => machines.push(.OpcUa(identity(move o, cfg.spool.dir, checking)?))
+            other => machines.push(move other)
+        }
+    }
+    cfg.machines = move machines
     Plan { cfg: move cfg, tls: own, uplink_tls: move theirs }
+}
+
+/// Loads the certificate aorta shows to an OPC UA server, or makes one that lasts.
+priv fn identity(move o: aorta.opcua.Config, dir: str, checking: bool) -> aorta.opcua.Config
+    needs { std.sys.Fs, std.sys.Stdio, aorta.uacrypt.Native } fails { aorta.config.BadConfig, std.sys.IoError }
+{
+    let who = "opcua ${o.name}"
+    if o.cert_file.is_empty() {
+        if dir.is_empty() { fail aorta.config.BadConfig { why: "$who: signing needs a certificate; set cert and key, or [spool] dir and aorta makes its own there" } }
+        o.cert_file = std.path.join(dir, "opcua.pem")
+        o.key_file = o.cert_file.clone()
+        if !std.sys.Fs.exists(o.cert_file)? {
+            if checking { return o }
+            let pem = aorta.uacrypt.make(aorta.opcua.URI) catch { aorta.uacrypt.Bad {} => fail aorta.config.BadConfig { why: "$who: cannot make a certificate" } }
+            let der = aorta.uacrypt.own(pem, pem) catch { aorta.uacrypt.Bad {} => fail aorta.config.BadConfig { why: "$who: cannot make a certificate" } }
+            std.sys.Fs.make_dir_all(dir)?
+            // For the people who run the server, who have to trust it there.
+            let public = std.path.join(dir, "opcua-cert.der")
+            std.sys.Fs.write_atomic(public, der)?
+            let f = std.sys.AtomicFile.create(o.cert_file, 0o600)?
+            f.write_all(pem) catch { e => { f.abort(); fail e } }
+            f.commit_durable(.Stable)?
+            std.sys.Stdio.eprintln("aorta: made a certificate for OPC UA; servers that ask who may connect need $public")
+        }
+    }
+    o.key = std.sys.Fs.read(o.key_file)?
+    let pem = std.sys.Fs.read(o.cert_file)?
+    o.cert = aorta.uacrypt.own(pem, o.key) catch {
+        aorta.uacrypt.Bad {} => fail aorta.config.BadConfig { why: "$who: ${o.cert_file} is not a PEM certificate with an RSA key that goes with ${o.key_file}" }
+    }
+    let _ = aorta.uacrypt.size(o.cert) catch { aorta.uacrypt.Bad {} => fail aorta.config.BadConfig { why: "$who: the key has to be RSA, of 2048 to 8192 bits" } }
+    o
 }
 
 /// The queue of one uplink, with whatever an earlier run left in it.

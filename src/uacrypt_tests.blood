@@ -1,0 +1,29 @@
+namespace aorta.uacrypt
+
+test "a made certificate signs, seals and opens" {
+    provide { Native } {
+        let pem = make("urn:aorta:gateway")?
+        let cert = own(pem, pem)?
+        assert size(cert)? == 256 && fingerprint(cert)?.len() == 32 && thumbprint(cert)?.len() == 20
+        let long = std.bytes.Bytes.zeroed(1000)
+        let sig = sign(pem, long)?
+        verify(cert, long, sig)?
+        assert (try verify(cert, "other", sig)) is .Err(_)
+        assert unseal(pem, seal(cert, long)?)?.view_of().eq(long)
+        assert (try unseal(pem, long)) is .Err(_)
+        let other = make("urn:aorta:gateway")?
+        assert (try own(pem, other)) is .Err(_)
+    }
+}
+
+test "derived keys encrypt and detect changes" {
+    provide { Native } {
+        let k = Keys.derive("secret", "seed")?
+        let text = std.bytes.Bytes.zeroed(64)
+        let closed = k.encrypt(text)?
+        assert !closed.view_of().eq(text) && k.decrypt(closed)?.view_of().eq(text)
+        k.check("abc", k.mac("abc")?)?
+        assert (try k.check("abd", k.mac("abc")?)) is .Err(_)
+        assert (try k.encrypt("odd")) is .Err(_)
+    }
+}

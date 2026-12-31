@@ -568,8 +568,9 @@ topic = "meter/{{unit}}"
 class OpcServer:
     """The reference Python OPC UA server, on a loop of its own."""
 
-    def __init__(self, port, users=None):
-        self.port, self.users, self.loop = port, users, asyncio.new_event_loop()
+    def __init__(self, port, users=None, secure=None):
+        """`secure` is a folder for its certificate, and leaves encrypted connections as the only kind."""
+        self.port, self.users, self.secure, self.loop = port, users, secure, asyncio.new_event_loop()
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
         self.do(self.up())
 
@@ -590,6 +591,15 @@ class OpcServer:
         await s.init()
         s.set_endpoint(f"opc.tcp://127.0.0.1:{self.port}/plant")
         s.set_security_policy([asyncua.ua.SecurityPolicyType.NoSecurity])
+        if self.secure:
+            pem, key = f"{self.secure}/ua.pem", f"{self.secure}/ua.key.pem"
+            if not os.path.exists(pem):
+                subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-keyout", key, "-out", pem, "-days", "9", "-subj", "/CN=plant",
+                                "-addext", "subjectAltName=URI:urn:freeopcua:python:server"], check=True, capture_output=True)
+            await s.load_certificate(pem)
+            await s.load_private_key(key)
+            self.fingerprint = subprocess.run(["openssl", "x509", "-in", pem, "-noout", "-fingerprint", "-sha256"], check=True, capture_output=True).stdout.decode().split("=")[1].strip()
+            s.set_security_policy([asyncua.ua.SecurityPolicyType.Basic256Sha256_SignAndEncrypt, asyncua.ua.SecurityPolicyType.Basic256Sha256_Sign])
         ns = await s.register_namespace("urn:plant")
         oven = await s.nodes.objects.add_object(ns, "Oven")
         T = asyncua.ua.VariantType
@@ -666,6 +676,42 @@ def test_opcua_login(tmp):
     a.file.write_text(a.file.read_text().replace("wrong", "secret"))
     a.p.send_signal(signal.SIGHUP)
     assert until(lambda: "is up" in log())
+    a.stop()
+    s.stop()
+
+
+def test_opcua_encrypted(tmp):
+    if not importlib.util.find_spec("asyncua"):
+        return "skipped, for want of pip install asyncua"
+    port = free_port()
+    s = OpcServer(port, {"aorta": "secret"}, secure=tmp)
+    log = lambda: (Path(tmp) / "log").read_text()
+    login = f'user = "aorta"\npassword = "secret"\n'
+    a = Aorta(tmp, f'[spool]\ndir = "{tmp}/q"\n' + opc_conf(port, login))
+    assert until(lambda: "only accepts signed or encrypted" in log()), log()
+
+    def retry(text):
+        a.file.write_text(re.sub(r"(?s)password.*?\n\n", login.split("\n")[1] + "\n" + text + "\n\n", a.file.read_text(), count=1))
+        a.p.send_signal(signal.SIGHUP)
+
+    # It does not trust a certificate that nobody has looked at, and says which one it is.
+    retry('security = "encrypt"')
+    assert until(lambda: "is this the right server?" in log()), log()
+    said = re.search(r'server_fingerprint = "(\w+)"', log())[1]
+    assert said.upper() == s.fingerprint.replace(":", "")
+    retry(f'security = "encrypt"\nserver_fingerprint = "{"0" * 64}"')
+    assert until(lambda: "another server" in log()), log()
+    assert "is up" not in log()
+    for mode in ("encrypt", "sign"):
+        retry(f'security = "{mode}"\nserver_fingerprint = "{s.fingerprint}"')
+        c = Client(a.port, "panel")
+        c.subscribe("opcua/oven/#")
+        value = 40.5 if mode == "sign" else 99.25
+        s.set("Temp", value)
+        assert until(lambda: any(json.loads(b).get("temp") == value for t, b in c.heard if t == "opcua/oven")), (mode, c.heard, log())
+        c.publish("opcua/oven/set", json.dumps({"label": mode}), 1)
+        assert until(lambda: s.get("Label") == mode), c.heard
+    assert os.stat(f"{tmp}/q/opcua.pem").st_mode & 0o777 == 0o600 and os.path.exists(f"{tmp}/q/opcua-cert.der")
     a.stop()
     s.stop()
 
