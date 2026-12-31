@@ -1,0 +1,81 @@
+/// The machines aorta reads from, whatever they speak: one front for the Modbus and OPC UA state
+/// machines, so that the event loop treats them alike.
+namespace aorta.machine
+
+@derive(Eq)
+pub enum Config {
+    Modbus(aorta.modbus.Config)
+    OpcUa(aorta.opcua.Config)
+}
+
+pub fn Config.name(c: Config) -> str { match c { .Modbus(m) => m.name.clone(), .OpcUa(o) => o.name.clone() } }
+
+/// Exactly one of the two lists has exactly one element.
+pub struct Machine {
+    pub cfg: Config
+    pub modbus: Vec<aorta.modbus.Device> = []
+    pub opcua: Vec<aorta.opcua.Client> = []
+}
+
+pub fn Machine.new(move cfg: Config) -> Machine {
+    match cfg {
+        .Modbus(m) => { let d = aorta.modbus.Device.new(m.clone()); Machine { cfg: move cfg, modbus: [move d] } }
+        .OpcUa(o) => { let c = aorta.opcua.Client.new(o.clone()); Machine { cfg: move cfg, opcua: [move c] } }
+    }
+}
+
+pub fn Machine.is_modbus(m: Machine) -> bool { m.modbus.len() == 1 }
+
+/// What to call its kind in messages and metrics.
+pub fn Machine.kind(m: Machine) -> str { if m.is_modbus() { "modbus" } else { "opcua" } }
+pub fn Machine.name(m: Machine) -> str { m.cfg.name() }
+pub fn Machine.host(m: Machine) -> str { if m.is_modbus() { m.modbus[0].cfg.host.clone() } else { m.opcua[0].cfg.host.clone() } }
+pub fn Machine.port(m: Machine) -> u16 { if m.is_modbus() { m.modbus[0].cfg.port } else { m.opcua[0].cfg.port } }
+pub fn Machine.topic(m: Machine) -> str { if m.is_modbus() { m.modbus[0].cfg.topic.clone() } else { m.opcua[0].cfg.topic.clone() } }
+
+/// The serial line it is on, or an empty path.
+pub fn Machine.line(m: Machine) -> aorta.modbus.Serial { if m.is_modbus() { m.modbus[0].cfg.serial.clone() } else { aorta.modbus.Serial {} } }
+
+/// Where it is, for people.
+pub fn Machine.place(m: Machine) -> str {
+    let line = m.line()
+    if line.path.is_empty() { "${m.host()}:${m.port()}" } else { line.path.clone() }
+}
+
+pub fn Machine.state(m: Machine) -> aorta.uplink.State { if m.is_modbus() { m.modbus[0].state } else { m.opcua[0].state } }
+pub fn Machine.retry_at(m: Machine) -> u64 { if m.is_modbus() { m.modbus[0].retry_at } else { m.opcua[0].retry_at } }
+pub fn Machine.error(m: Machine) -> str { if m.is_modbus() { m.modbus[0].error.clone() } else { m.opcua[0].error.clone() } }
+
+/// Readings made, registers or nodes written, and things that went wrong.
+pub fn Machine.counts(m: Machine) -> (u64, u64, u64) {
+    if m.is_modbus() { (m.modbus[0].polls, m.modbus[0].writes, m.modbus[0].errors) } else { (m.opcua[0].polls, m.opcua[0].writes, m.opcua[0].errors) }
+}
+
+pub fn Machine.command_topics(m: Machine) -> Vec<str> { if m.is_modbus() { m.modbus[0].command_topics() } else { m.opcua[0].command_topics() } }
+pub fn Machine.wants_dial(m: Machine, now: u64) -> bool { if m.is_modbus() { m.modbus[0].wants_dial(now) } else { m.opcua[0].wants_dial(now) } }
+pub fn Machine.wake_at(m: Machine) -> u64 { if m.is_modbus() { m.modbus[0].wake_at() } else { m.opcua[0].wake_at() } }
+pub fn Machine.dialing(mut m: Machine, now: u64) { if m.is_modbus() { m.modbus[0].dialing(now) } else { m.opcua[0].dialing(now) } }
+pub fn Machine.connected(mut m: Machine, now: u64) { if m.is_modbus() { m.modbus[0].connected(now) } else { m.opcua[0].connected(now) } }
+pub fn Machine.lost(mut m: Machine, why: str, now: u64) { if m.is_modbus() { m.modbus[0].lost(why, now) } else { m.opcua[0].lost(why, now) } }
+
+pub fn Machine.step(mut m: Machine, now: u64, wall_ms: u64) fails { aorta.modbus.Broken } {
+    if m.is_modbus() { m.modbus[0].step(now)? } else { m.opcua[0].step(now, wall_ms)? }
+}
+
+pub fn Machine.input(mut m: Machine, now: u64) fails { aorta.modbus.Broken } {
+    if m.is_modbus() { m.modbus[0].input(now)? } else { m.opcua[0].input(now)? }
+}
+
+pub fn Machine.command(mut m: Machine, topic: [u8], payload: [u8]) {
+    if m.is_modbus() { m.modbus[0].command(topic, payload) } else { m.opcua[0].command(payload) }
+}
+
+/// Readings and results to publish. Taking them empties the list.
+pub fn Machine.take_ready(mut m: Machine) -> Vec<aorta.modbus.Message> {
+    if m.is_modbus() { std.mem.take(mut m.modbus[0].ready) } else { std.mem.take(mut m.opcua[0].ready) }
+}
+
+/// Queues whatever its protocol says at the end.
+pub fn Machine.goodbye(mut m: Machine) { if !m.is_modbus() { m.opcua[0].goodbye() } }
+
+pub fn Machine.has_output(m: Machine) -> bool { if m.is_modbus() { !m.modbus[0].tx.is_empty() } else { !m.opcua[0].tx.is_empty() } }

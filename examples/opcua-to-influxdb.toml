@@ -1,0 +1,24 @@
+# A press with an OPC UA server to InfluxDB 2.
+[[opcua]]
+name = "press"
+url = "opc.tcp://192.168.1.20:4840"
+every_ms = 500
+
+[[opcua.read]]
+name = "force"
+node = "ns=2;s=Press.Force"
+
+[[opcua.read]]
+name = "speed"
+node = "ns=2;i=1002"
+
+[[uplink]]
+name = "influx"
+url = "https://influx.example.com/api/v2/write?org=plant&bucket=machines&precision=ms"
+format = "influx"
+headers = ["Authorization: Token ${INFLUX_TOKEN}"]
+
+[[route]]
+from = "opcua/+"
+to = "influx"
+device = "{2}"

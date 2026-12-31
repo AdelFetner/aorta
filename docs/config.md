@@ -116,6 +116,38 @@ Only values with `write = true` can be changed, and one that does not fit its re
 
 **Anyone who may publish to that topic can move the machine.** Set up `[[user]]` with `publish` rules before you turn `write` on.
 
+## `[[opcua]]`
+
+One OPC UA server. aorta subscribes, so values arrive when they change instead of being polled, and only what changed is in each reading.
+
+```toml
+[[opcua]]
+name = "press"
+url = "opc.tcp://192.168.1.20:4840"
+
+[[opcua.read]]
+name = "force"
+node = "ns=2;s=Press.Force"
+
+[[opcua.read]]
+name = "speed"
+node = "ns=2;i=1002"
+write = true
+```
+
+| Key | Default | |
+| --- | --- | --- |
+| `name` | required | |
+| `url` | required | `opc.tcp://host:port/path`; the port is 4840 if left out |
+| `user`, `password` | | Log in with a user name |
+| `every_ms` | `1000` | How often the server looks at the values and reports changes |
+| `timeout_ms` | `10000` | How long to wait for an answer |
+| `topic` | `"opcua/<name>"` | Where readings are published |
+
+Each `[[opcua.read]]` has a `name`, a `node` id (`ns=2;s=...`, `i=...`, `g=...` or `b=...`) and maybe `write = true`. Writing works as it does [for Modbus](#writing), except that every value is answered by itself.
+
+aorta speaks OPC UA without signing or encryption (security policy `None`), so keep it on a trusted network, or in a VPN. Servers that insist on more are named in the log. Structures read as `null`.
+
 ## `[spool]`: the disk queue
 
 | Setting | Default | |

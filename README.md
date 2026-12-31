@@ -2,11 +2,11 @@
 
 **Your IoT gateway has clogged arteries.**
 
-aorta takes readings from your devices over MQTT, Modbus, CoAP or HTTP, reshapes them, and gets them to your cloud. It is one 5 MB program, one config file, and a few megabytes of RAM. Written in [Blood](https://github.com/anomalyco/blood).
+aorta takes readings from your devices over MQTT, Modbus, OPC UA, CoAP or HTTP, reshapes them, and gets them to your cloud. It is one 5 MB program, one config file, and a few megabytes of RAM. Written in [Blood](https://github.com/anomalyco/blood).
 
 ```
   MQTT devices ──┐                               ┌──▶ any MQTT broker, ThingsBoard
-  Modbus PLCs ───┤    ┌────────┐   ┌─────────┐   │
+  Modbus, OPC UA ┤    ┌────────┐   ┌─────────┐   │
   CoAP sensors ──┼──▶ │ topics │──▶│ reshape │───┼──▶ any HTTP API
   HTTP scripts ──┘    └────────┘   │ + queue │   │
                        ▲      │    └─────────┘   └──▶ InfluxDB
@@ -95,6 +95,7 @@ A device that publishes `{"temperature": 21.5, "gps": {"lat": -32.9}, "debug": 7
 |---|---|
 | MQTT 3.1, 3.1.1 and 5 | A full broker: QoS 0, 1 and 2, retained messages, wills, persistent sessions, shared subscriptions. Over TCP, TLS or WebSockets |
 | Modbus | TCP, RTU over TCP, and RTU on serial lines with many units. 16 to 64-bit integers and floats, either word order. Writes registers and coils on command |
+| OPC UA | Subscribes to nodes, so changes arrive as they happen. Every scalar type and arrays. Writes nodes on command. Without encryption for now |
 | CoAP | POST or PUT to a path |
 | HTTP and HTTPS | POST or PUT to a path |
 
@@ -110,7 +111,7 @@ The Eclipse Paho interoperability suite is the usual judge. aorta passes 10 of 1
 
 ## Not yet
 
-- OPC UA. They have [issues](https://github.com/AdelFetner/aorta/issues).
+- Signed and encrypted OPC UA ([issues](https://github.com/AdelFetner/aorta/issues)).
 - Blood is a pre-alpha language, so this is young software on young tools. The tests are thorough, but nobody has run it for a year.
 
 ## How it is built

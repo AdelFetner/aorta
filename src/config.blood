@@ -27,7 +27,7 @@ pub struct Settings {
     pub coap: Option<std.sys.SocketAddr> = .None
     pub http_prefix: str = ""
     pub coap_prefix: str = ""
-    pub modbus: Vec<aorta.modbus.Config> = []
+    pub machines: Vec<aorta.machine.Config> = []
 }
 
 /// Where certificates are. Empty paths mean none.
@@ -161,7 +161,7 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env, aorta.serial.Port } fai
         .Err(e) => return bad("line ${e.line}, column ${e.col}: ${e.msg}")?
     }
     let whole = Section { name: "the file", table: doc.clone() }
-    whole.known(["mqtt", "http", "coap", "tls", "user", "modbus", "spool", "uplink", "route"])?
+    whole.known(["mqtt", "http", "coap", "tls", "user", "modbus", "opcua", "spool", "uplink", "route"])?
 
     let cfg = Settings { limits: aorta.broker.Limits {} }
     let m = one(doc, "mqtt")?
@@ -209,8 +209,11 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env, aorta.serial.Port } fai
     }
     for s in many(doc, "modbus")? {
         let m = modbus(s)?
-        for other in cfg.modbus { if other.name == m.name { bad<()>("two Modbus devices are called \"${m.name}\"")? } }
-        cfg.modbus.push(move m)
+        machine(mut cfg, .Modbus(move m))?
+    }
+    for s in many(doc, "opcua")? {
+        let o = opcua(s)?
+        machine(mut cfg, .OpcUa(move o))?
     }
 
     let sp = one(doc, "spool")?
@@ -381,6 +384,40 @@ priv fn Section.real(s: Section, key: str, or: f64) -> f64 fails { BadConfig } {
     if s.table.get_float(key) is .Some(v) && v.is_finite() { return v }
     if s.table.get_int(key) is .Some(n) { return n.to_f64() }
     bad("${s.name}: $key must be a number")?
+}
+
+priv fn machine(mut cfg: Settings, move m: aorta.machine.Config) fails { BadConfig } {
+    for other in cfg.machines { if other.name() == m.name() { bad<()>("two machines are called \"${m.name()}\"")? } }
+    cfg.machines.push(move m)
+}
+
+priv fn opcua(s: Section) -> aorta.opcua.Config needs { std.sys.Env } fails { BadConfig } {
+    s.known(["name", "url", "user", "password", "every_ms", "timeout_ms", "topic", "read"])?
+    let name = label(s)?
+    let url = s.required("url")?
+    if !url.starts_with("opc.tcp://") { bad<()>("${s.name}: url must start with opc.tcp://")? }
+    let rest = url[10..].clone()
+    let host = rest[..rest.find("/") ?? rest.len()].clone()
+    let colon = host.find(":") ?? host.len()
+    let port = if colon < host.len() { std.num.parse_u64(host[colon + 1..]) ?? 0 } else { 4840 }
+    if port == 0 || port > 65535 || colon == 0 { bad<()>("${s.name}: the url has a bad host or port")? }
+    let topic = s.text("topic", "opcua/$name")?
+    if !aorta.mqtt.valid_topic(topic) { bad<()>("${s.name}: topic is not a valid topic")? }
+    let o = aorta.opcua.Config {
+        name: move name, host: host[..colon].clone(), port: port.to_u16(), url: move url, topic: move topic
+        user: s.text("user", "")?, password: s.text("password", "")?
+        every_ms: s.number("every_ms", 1000, 10, 3_600_000)?, timeout_ms: s.number("timeout_ms", 10_000, 100, 600_000)?, nodes: []
+    }
+    for r in many(s.table, "read")? {
+        r.known(["name", "node", "write"])?
+        let label = r.required("name")?
+        plain(r, "name", label)?
+        let text = r.required("node")?
+        let .Some(id) = aorta.opcua.NodeId.parse(text) else { return bad("${r.name} of ${o.name}: \"$text\" is not a node id; it should look like ns=2;s=Oven.Temperature or ns=2;i=1001")? }
+        o.nodes.push(aorta.opcua.Node { name: move label, id: move id, write: r.flag("write", false)? })
+    }
+    if o.nodes.is_empty() { bad<()>("${s.name}: there is nothing to read; add [[opcua.read]]")? }
+    o
 }
 
 priv fn modbus(s: Section) -> aorta.modbus.Config needs { std.sys.Env, aorta.serial.Port } fails { BadConfig } {

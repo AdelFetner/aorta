@@ -1,0 +1,56 @@
+namespace aorta.opcua
+
+priv fn id(space: u16, move key: Key) -> NodeId { NodeId { space, key } }
+
+test "node ids as people write them" {
+    assert NodeId.parse("i=2258") == .Some(id(0, .Number(2258)))
+    assert NodeId.parse("ns=2;s=Oven.Temp;x=1") == .Some(id(2, .Text("Oven.Temp;x=1")))
+    assert NodeId.parse("ns=1;b=AQI=") == .Some(id(1, .Opaque([1, 2])))
+    assert NodeId.parse("ns=1;g=72962B91-FA75-4AE6-8D28-B404DC7DAF63") == .Some(id(1, .Guid(b"\x91\x2b\x96\x72\x75\xfa\xe6\x4a\x8d\x28\xb4\x04\xdc\x7d\xaf\x63")))
+    for bad in ["", "ns=2", "ns=70000;i=1", "ns=2;i=x", "i=4294967296", "ns=1;g=12", "ns=1;b=*", "x=1", "Oven"] { assert NodeId.parse(bad) is .None }
+}
+
+priv fn json(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let r = Reader { at: 0, end: b.len() }
+    let done = try variant_json(b, mut r, 0, mut out)
+    if done is .Ok(_) && r.at == b.len() { out.to_str() ?? "?" } else { "bad" }
+}
+
+test "values as JSON" {
+    assert json(b"\x01\x01") == "true"
+    assert json(b"\x04\xfe\xff") == "-2"
+    assert json(b"\x0b\x00\x00\x00\x00\x00\x00\xf8\x3f") == "1.5"
+    assert json(b"\x0b\x00\x00\x00\x00\x00\x00\xf8\x7f") == "null"
+    assert json(b"\x0c\x03\x00\x00\x00a\"b") == "\"a\\\"b\""
+    assert json(b"\x83\x03\x00\x00\x00\x01\x02\x03") == "[1,2,3]"
+    // Cut short, and an array that claims more than there is.
+    assert json(b"\x0b\x00") == "bad" && json(b"\x83\xff\xff\xff\x7f\x01") == "bad"
+}
+
+priv fn client() -> Client {
+    let c = Client.new(Config { name: "x", host: "h", url: "opc.tcp://h", topic: "t", nodes: [Node { name: "a", id: id(0, .Number(1)), write: true }] })
+    c.connected(0)
+    c
+}
+
+test "what a server sends cannot break the client" (seed: u64, mut t: std.Tape) {
+    let c = client()
+    c.phase = [Phase.Hello, .Channel, .Session, .Activate, .Subscribe, .Items, .Running][t.pick(7)]
+    let answers: [u16; 8] = [397, 449, 464, 470, 790, 754, 829, 676]
+    for _ in 0..t.pick(6) {
+        let body = std.bytes.Bytes.new()
+        body.push_bytes(b"\x01\x00")
+        body.push_u16_le(answers[t.pick(8)])
+        // Mostly a good header, so that what follows it gets its turn.
+        if t.pick(8) > 0 { body.push_bytes(b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0") }
+        for _ in 0..t.pick(80) { body.push_byte(if t.pick(3) > 0 { t.pick(4).to_u8() } else { t.pick(256).to_u8() }) }
+        c.rx.push_bytes(if t.pick(10) == 0 { "ACK" } else { "MSG" })
+        c.rx.push_byte(if t.pick(6) == 0 { 'C' } else { 'F' })
+        c.rx.push_u32_le((body.len() + 24).to_u32())
+        c.rx.push_bytes(b"\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0")
+        c.rx.push_bytes(body)
+        if (try c.input(1)) is .Err(e) { c.lost(e.why, 1); c.connected(2) }
+    }
+    for m in c.ready { assert std.bytes.is_valid_utf8(m.body) }
+}
