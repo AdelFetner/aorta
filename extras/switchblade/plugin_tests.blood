@@ -1,0 +1,21 @@
+namespace aorta
+
+priv const LIVE: str = "{\"version\":\"1\",\"uplinks\":[{\"name\":\"cloud\",\"up\":false,\"idle\":false,\"to\":\"MQTT to x:1883\",\"error\":\"gone\",\"delivered\":5,\"pending\":2,\"rejected\":0,\"dropped\":0}],\"machines\":[{\"up\":true,\"name\":\"oven\",\"kind\":\"Modbus\",\"address\":\"h:502\",\"topic\":\"modbus/oven\",\"error\":\"\",\"readings\":9,\"writes\":1,\"errors\":0}],\"topics\":[{\"topic\":\"b\",\"payload\":\"{\\\"t\\\":1}\",\"count\":1,\"age_ms\":70000},{\"topic\":\"a\",\"payload\":\"2\",\"count\":1,\"age_ms\":10}]}"
+
+test "what the gateway says becomes a list" {
+    let s = State {}
+    assert s.learn(std.bytes.of_str(LIVE))
+    assert s.links.len() == 2 && !s.links[0].up && s.links[1].topic == "modbus/oven" && s.topics[0].name == "a"
+    let .List(v) = draw(s) else { assert false; return }
+    assert v.sections.len() == 2 && v.sections[0].items[0].accessory == "down" && v.sections[1].items[1].accessory == "1 min"
+    assert v.sections[0].items[0].actions.len() == 1 && v.sections[0].items[1].actions[0].id == "command"
+    s.widget = true
+    let .Widget(w) = draw(s) else { assert false; return }
+    assert w.value == "cloud needs a look"
+}
+
+test "anything else is not a gateway" {
+    let s = State {}
+    for text in ["", "null", "[]", "{\"status\":\"ok\"}", "<html>"] { assert !s.learn(std.bytes.of_str(text)) }
+    assert is_command("{\"a\": 1}") && !is_command("{\"a\": 1") && !is_command("5")
+}
