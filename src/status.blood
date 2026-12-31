@@ -116,3 +116,87 @@ pub fn metrics(w: aorta.server.World, now: u64) -> str {
     }
     out.to_str() ?? ""
 }
+
+priv fn key(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte(',')
+    out.push_byte('"')
+    out.push_str(name)
+    out.push_bytes("\":")
+}
+
+priv fn number(mut out: std.bytes.Bytes, name: str, v: u64) {
+    key(mut out, name)
+    out.push_u64(v)
+}
+
+priv fn text(mut out: std.bytes.Bytes, name: str, v: str) {
+    key(mut out, name)
+    aorta.route.push_json_text(v, mut out)
+}
+
+/// Everything the dashboard shows, once a second.
+pub fn live(w: aorta.server.World, now: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let s = w.b.stats
+    out.push_bytes("{\"uptime_s\":")
+    out.push_u64((now - w.started_ms) / 1000)
+    text(mut out, "version", w.version)
+    out.push_bytes(",\"past\":[")
+    for i in 0..w.past.len() {
+        if i > 0 { out.push_byte(',') }
+        if w.past.get(i) is .Some(v) { out.push_u64(v) }
+    }
+    out.push_byte(']')
+    out.push_bytes(",\"counters\":{\"received\":")
+    out.push_u64(s.received)
+    let counters: [(str, u64); 10] = [
+        ("received_bytes", s.received_bytes), ("delivered", s.delivered), ("dropped", s.dropped), ("denied", s.denied)
+        ("unreadable", w.b.flows.unreadable), ("readings", w.b.flows.readings), ("connections", w.b.open_conns())
+        ("sessions", w.b.session_count()), ("subscriptions", w.b.subscriptions()), ("retained", w.b.retained_count())
+    ]
+    for (name, v) in counters { number(mut out, name, v) }
+    out.push_bytes("},\"uplinks\":[")
+    for i in 0..w.b.flows.uplinks.len() {
+        let u = w.b.flows.uplinks[i]
+        let up = is_up(u.state)
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes(if up { "{\"up\":true" } else { "{\"up\":false" })
+        out.push_bytes(if !up && u.cfg.proto is .Http && u.error.is_empty() { ",\"idle\":true" } else { ",\"idle\":false" })
+        text(mut out, "name", u.cfg.name)
+        text(mut out, "to", "${if u.cfg.proto is .Mqtt { "MQTT" } else { "HTTP" }} ${if w.uplink_tls[i] is .Some(_) { "with TLS " } else { "" }}to ${u.cfg.host}:${u.cfg.port}")
+        text(mut out, "format", match u.cfg.format { .Json => "JSON", .Raw => "raw payloads", .ThingsBoard => "ThingsBoard", .Influx => "InfluxDB lines" })
+        text(mut out, "error", u.error)
+        let facts: [(str, u64); 6] = [
+            ("pending", u.log.pending()), ("pending_bytes", u.log.pending_bytes()), ("delivered", u.delivered)
+            ("rejected", u.rejected), ("dropped", u.log.dropped), ("messages", u.messages)
+        ]
+        for (name, v) in facts { number(mut out, name, v) }
+        out.push_byte('}')
+    }
+    out.push_bytes("],\"modbus\":[")
+    for i in 0..w.devices.len() {
+        let d = w.devices[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes(if is_up(d.state) { "{\"up\":true" } else { "{\"up\":false" })
+        text(mut out, "name", d.cfg.name)
+        text(mut out, "address", "${d.cfg.host}:${d.cfg.port}")
+        text(mut out, "topic", d.cfg.topic)
+        text(mut out, "error", d.error)
+        number(mut out, "polls", d.polls)
+        number(mut out, "errors", d.errors)
+        out.push_byte('}')
+    }
+    out.push_bytes("],\"topics\":[")
+    for i in 0..w.b.latest.len() {
+        let t = w.b.latest.values_view()[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes("{\"topic\":")
+        aorta.route.push_json_text(w.b.latest.keys_view()[i], mut out)
+        text(mut out, "payload", std.text.from_utf8_lossy(t.payload))
+        number(mut out, "count", t.count)
+        number(mut out, "age_ms", now - t.at_ms)
+        out.push_byte('}')
+    }
+    out.push_bytes("]}\n")
+    out.to_str() ?? "{}"
+}

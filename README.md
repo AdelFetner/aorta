@@ -13,6 +13,10 @@ aorta takes readings from your devices over MQTT, Modbus, CoAP or HTTP, reshapes
      cloud commands ───┘      └──▶ local subscribers
 ```
 
+![The dashboard: messages a second, the state of each cloud, and the latest reading of every topic](docs/dashboard.png)
+
+That page is inside the program. See it with a simulated factory, on your own computer: `python3 examples/demo.py`.
+
 ## How fast
 
 One job for everyone: 50 devices publish JSON over MQTT, the gateway parses it, picks four fields, wraps them in a new object and publishes that to a cloud.
@@ -48,7 +52,7 @@ With no config file, that is an MQTT broker on `127.0.0.1:1883`. To make it a ga
 listen = "0.0.0.0:1883"
 
 [http]
-listen = "127.0.0.1:8080"      # POST readings here; /health and /metrics too
+listen = "127.0.0.1:8080"      # the dashboard; POST readings here too
 
 [spool]
 dir = "/var/lib/aorta"         # keep readings here while the cloud is away

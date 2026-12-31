@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>aorta</title>
+<meta name="viewport" content="width=device-width">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23c8102e'/><path d='M3 17h7l3-8 5 15 4-11 2 4h5' fill='none' stroke='white' stroke-width='2.6' stroke-linejoin='round' stroke-linecap='round'/></svg>">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#140a0b);--ink:light-dark(#1d1112,#f6ecec);--soft:light-dark(#6b5a5b,#b39fa0);--line:light-dark(#e9dfdf,#382325);--red:#c8102e;--deep:#a00c24;--mark:light-dark(#c8102e,#ff6b7d);--fill:light-dark(#f8f1f1,#1f1214)}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;font-variant-numeric:tabular-nums}
+header,main{padding-inline:max(4vw,16px)}
+header{background:var(--red);color:#fff;padding-top:20px;position:relative}
+.top{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:26px;line-height:1;margin:0;font-weight:700;letter-spacing:-.02em}
+.heart{width:26px;height:26px;fill:#fff;transform-origin:center}
+.beat .heart{animation:beat .5s ease-out}
+@keyframes beat{30%{transform:scale(1.22)}}
+.state{margin-left:auto;font-weight:600;display:flex;gap:8px;align-items:center}
+.figures{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 28px;margin:26px 0 6px}
+.figures div:first-child b{font-size:clamp(44px,8vw,84px)}
+.figures{align-items:end}
+.figures b{display:block;font-size:clamp(26px,3.6vw,40px);line-height:1.02;font-weight:700;letter-spacing:-.03em}
+.figures span{font-size:15px}
+#pulse{display:block;width:100%;height:clamp(150px,24vh,240px);cursor:crosshair;touch-action:pan-y}
+#tip{position:absolute;background:#fff;color:#1d1112;border-radius:6px;padding:5px 9px;font-size:14px;pointer-events:none;white-space:nowrap;transform:translate(-50%,-130%)}
+main{padding-block:34px 60px;max-width:1500px;margin:auto}
+h2{font-size:21px;margin:0 0 12px;letter-spacing:-.01em}
+section{margin-bottom:40px}
+.far{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:14px}
+.far article{background:var(--fill);border-radius:10px;padding:16px 18px}
+.far h3{margin:0;font-size:18px;display:flex;justify-content:space-between;gap:10px}
+.far p{margin:2px 0 12px;color:var(--soft);font-size:14px;overflow-wrap:anywhere}
+.far dl{display:grid;grid-template-columns:1fr 1fr;gap:6px 16px;margin:0}
+.far dt{color:var(--soft);font-size:14px}
+.far dd{margin:0;font-weight:600;font-size:19px;line-height:1.2}
+.tag{font-size:13px;font-weight:600;border-radius:99px;padding:3px 11px;align-self:start;white-space:nowrap;background:var(--bg);border:1.5px solid var(--line)}
+.tag.bad{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.far .why{background:var(--ink);color:var(--bg);border-radius:6px;padding:7px 10px;font-size:14px;margin:0 0 12px;overflow-wrap:anywhere}
+.head{display:flex;gap:14px;align-items:end;justify-content:space-between;flex-wrap:wrap;margin-bottom:12px}
+.head h2{margin:0}
+input{font:inherit;color:inherit;background:var(--bg);border:1.5px solid var(--line);border-radius:8px;height:44px;padding:0 14px;width:min(100%,320px)}
+:focus-visible{outline:3px solid var(--mark);outline-offset:2px}
+table{border-collapse:collapse;width:100%;table-layout:fixed}
+th{text-align:left;font-size:14px;font-weight:600;color:var(--soft);padding:6px 10px 6px 0;border-bottom:1.5px solid var(--line)}
+td{padding:9px 10px 9px 0;border-bottom:1px solid var(--line);vertical-align:middle}
+th:nth-child(1){width:30%}th:nth-child(3){width:150px}th:nth-child(4),th:nth-child(5){width:92px;text-align:right;padding-right:0}
+td:nth-child(4),td:nth-child(5){text-align:right;padding-right:0;color:var(--soft)}
+td:first-child{font-weight:600;overflow-wrap:anywhere}
+td .kv{display:flex;flex-wrap:wrap;gap:2px 16px}
+td .kv i{font-style:normal;color:var(--soft);margin-right:5px}
+td .raw{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}
+td svg{display:block;width:130px;height:30px}
+.none{background:var(--fill);border-radius:10px;padding:22px;color:var(--soft)}
+.none code{color:var(--ink);overflow-wrap:anywhere}
+.small{display:flex;flex-wrap:wrap;gap:6px 26px;color:var(--soft);font-size:14px;margin:0}
+.small b{color:var(--ink);font-weight:600}
+@media(max-width:760px){.figures{grid-template-columns:repeat(3,minmax(0,1fr));align-items:start;gap:14px 16px}.figures div:first-child{grid-column:1/-1}.figures span{font-size:14px;line-height:1.3;display:block;margin-top:4px}
+th:nth-child(3),td:nth-child(3),th:nth-child(4),td:nth-child(4){display:none}th:nth-child(1){width:42%}th:nth-child(5){width:56px}}
+@media(prefers-reduced-motion:reduce){.beat .heart{animation:none}}
+</style>
+</head>
+<body>
+<header id="hero">
+  <div class="top">
+    <svg class="heart" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21C5 15.5 2 12 2 7.900 2 5 4.200 3 6.900 3 9 3 11 4.200 12 6.200 13 4.200 15 3 17.100 3 19.800 3 22 5 22 7.900 22 12 19 15.500 12 21z"/></svg>
+    <h1>aorta</h1>
+    <div class="state" id="state" role="status">Connecting</div>
+  </div>
+  <div class="figures">
+    <div><b id="f-in">0</b><span>messages a second from devices</span></div>
+    <div><b id="f-out">0</b><span>readings a second to the cloud</span></div>
+    <div><b id="f-wait">0</b><span>waiting to be delivered</span></div>
+    <div><b id="f-dev">0</b><span>MQTT clients connected</span></div>
+  </div>
+  <svg id="pulse" role="img" aria-label="Messages a second over the last two minutes"></svg>
+  <div id="tip" hidden></div>
+</header>
+<main>
+  <section><h2>Connections</h2><div class="far" id="far"></div></section>
+  <section>
+    <div class="head"><h2>Live readings</h2><input id="find" type="search" placeholder="Filter topics" aria-label="Filter topics"></div>
+    <div id="topics"></div>
+  </section>
+  <p class="small" id="small"></p>
+</main>
+<script>
+{
+const $ = id => document.getElementById(id)
+const SPAN = 120, points = [], history = new Map()
+let last = null, hover = null, live = null
+const num = n => n >= 1e9 ? (n / 1e9).toFixed(1) + 'B' : n >= 1e6 ? (n / 1e6).toFixed(n < 1e7 ? 2 : 1) + 'M' : Math.round(n).toLocaleString('en')
+const rate = n => n > 0 && n < 9.95 ? n.toFixed(1).replace('.0', '') : num(n)
+const size = n => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(1) + ' GB'
+const span = s => s < 1 ? 'now' : s < 60 ? Math.round(s) + ' s' : s < 3600 ? Math.round(s / 60) + ' min' : s < 86400 ? (s / 3600).toFixed(1) + ' h' : Math.floor(s / 86400) + ' d'
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e }
+const svg = (tag, at) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in at) e.setAttribute(k, at[k]); return e }
+
+function drawPulse() {
+  const s = $('pulse'), w = s.clientWidth, h = s.clientHeight, end = Date.now()
+  s.replaceChildren()
+  if (points.length < 2) return
+  const top = Math.max(1, ...points.map(p => p.v)) * 1.15
+  const x = t => w - 9 - (end - t) / 1000 / SPAN * (w - 9), y = v => h - 14 - v / top * (h - 34)
+  const line = points.map((p, i) => (i ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.v).toFixed(1)).join('')
+  s.append(svg('path', { d: `${line}L${x(points.at(-1).t)} ${h}L${x(points[0].t)} ${h}Z`, fill: '#a00c24' }))
+  s.append(svg('line', { x1: 0, x2: w, y1: y(top / 1.15), y2: y(top / 1.15), stroke: '#fff', 'stroke-opacity': .35, 'stroke-dasharray': '3 5' }))
+  const label = svg('text', { x: 0, y: y(top / 1.15) - 7, fill: '#fff', 'font-size': 14 })
+  label.textContent = 'peak ' + rate(top / 1.15) + '/s'
+  s.append(label, svg('path', { d: line, fill: 'none', stroke: '#fff', 'stroke-width': 2.5, 'stroke-linejoin': 'round' }))
+  const dot = p => s.append(svg('circle', { cx: x(p.t), cy: y(p.v), r: 5, fill: '#fff', stroke: '#c8102e', 'stroke-width': 2 }))
+  if (hover === null) { dot(points.at(-1)); $('tip').hidden = true; return }
+  const p = points.reduce((a, b) => Math.abs(x(b.t) - hover) < Math.abs(x(a.t) - hover) ? b : a)
+  s.append(svg('line', { x1: x(p.t), x2: x(p.t), y1: 0, y2: h, stroke: '#fff', 'stroke-opacity': .6 }))
+  dot(p)
+  const tip = $('tip')
+  tip.hidden = false
+  tip.textContent = `${rate(p.v)}/s, ${Math.round((end - p.t) / 1000)} s ago`
+  tip.style.left = Math.min(Math.max(s.offsetLeft + x(p.t), 90), innerWidth - 90) + 'px'
+  tip.style.top = s.offsetTop + y(p.v) + 'px'
+}
+
+function facts(list) {
+  const dl = el('dl')
+  for (const [name, value] of list) { const d = el('div'); d.append(el('dt', name), el('dd', value)); dl.append(d) }
+  return dl
+}
+
+function card(name, up, idle, where, error, list) {
+  const a = el('article'), h = el('h3')
+  h.append(el('span', name), el('span', up ? '✓ Connected' : idle ? 'Idle' : '✕ Down', up || idle ? 'tag' : 'tag bad'))
+  a.append(h, el('p', where))
+  if (!up && !idle && error) a.append(el('p', error, 'why'))
+  a.append(facts(list))
+  return a
+}
+
+function sparkline(values) {
+  const s = svg('svg', { viewBox: '0 0 130 30', 'aria-hidden': 'true' })
+  if (values.length < 2) return s
+  const lo = Math.min(...values), hi = Math.max(...values), y = v => hi === lo ? 15 : 27 - (v - lo) / (hi - lo) * 24
+  const step = 126 / (values.length - 1)
+  s.append(svg('path', { d: values.map((v, i) => (i ? 'L' : 'M') + (i * step).toFixed(1) + ' ' + y(v).toFixed(1)).join(''), fill: 'none', style: 'stroke:var(--mark)', 'stroke-width': 2, 'stroke-linejoin': 'round' }))
+  s.append(svg('circle', { cx: 126, cy: y(values.at(-1)), r: 3, style: 'fill:var(--mark)' }))
+  return s
+}
+
+const read = text => { try { return JSON.parse(text) } catch { return text } }
+const timely = (k, v) => /^(ts|time|timestamp|seq|sent_ns|id)$/i.test(k) || v > 1e11
+
+function value(v) {
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const box = el('div', undefined, 'kv')
+    for (const [k, x] of Object.entries(v).slice(0, 8)) {
+      const s = el('span'); s.append(el('i', k), String(typeof x === 'object' ? JSON.stringify(x) : x).slice(0, 60)); box.append(s)
+    }
+    return box
+  }
+  return el('span', typeof v === 'object' ? JSON.stringify(v) : String(v), 'raw')
+}
+
+function drawTopics() {
+  const box = $('topics'), want = $('find').value.trim().toLowerCase()
+  const list = live.topics.filter(t => t.topic.toLowerCase().includes(want)).sort((a, b) => a.topic < b.topic ? -1 : 1)
+  if (!list.length) {
+    const none = el('div', undefined, 'none')
+    if (live.topics.length) none.textContent = 'No topic matches that filter.'
+    else none.append('Nothing has arrived since you opened this page. Try ', el('code', `mosquitto_pub -h ${location.hostname} -t devices/test/telemetry -m '{"temperature": 21.5}'`))
+    return box.replaceChildren(none)
+  }
+  const table = el('table'), head = el('tr'), body = el('tbody'), thead = el('thead')
+  for (const h of ['Topic', 'Latest', 'Trend', 'Per second', 'Age']) head.append(el('th', h))
+  thead.append(head)
+  for (const t of list.slice(0, 200)) {
+    const tr = el('tr'), h = history.get(t.topic), cells = [el('td', t.topic), el('td'), el('td'), el('td', rate(h.rate)), el('td', span(t.age_ms / 1000))]
+    cells[1].append(value(read(t.payload)))
+    cells[2].append(sparkline(h.values))
+    tr.append(...cells); body.append(tr)
+  }
+  table.append(thead, body)
+  box.replaceChildren(table)
+  if (list.length > 200) box.append(el('p', `${num(list.length - 200)} more topics. Use the filter to find them.`, 'small'))
+}
+
+function update(now) {
+  const c = live.counters, dt = last ? Math.max(.2, (now - last.at) / 1000) : 0
+  const per = (a, b) => dt && a >= b ? (a - b) / dt : 0
+  const total = k => live.uplinks.reduce((n, u) => n + u[k], 0)
+  const received = dt ? per(c.received, last.c.received) : live.past.at(-1) ?? 0, out = per(total('delivered'), last?.out ?? 0)
+  if (!points.length) live.past.forEach((v, i) => points.push({ t: now - (live.past.length - i) * 1000, v }))
+  if (dt) points.push({ t: now, v: received })
+  while (points.length && points[0].t < now - SPAN * 1000) points.shift()
+  $('f-in').textContent = rate(received)
+  $('f-out').textContent = rate(out)
+  $('f-wait').textContent = num(total('pending'))
+  $('f-dev').textContent = num(c.connections)
+  if (received > 0) { const h = $('hero'); h.classList.remove('beat'); void h.offsetWidth; h.classList.add('beat') }
+
+  const down = [...live.uplinks.filter(u => !u.up && !u.idle), ...live.modbus.filter(m => !m.up)]
+  $('state').textContent = down.length ? `✕ ${down.map(d => d.name).join(', ')} down` : '✓ All good'
+  const cards = live.uplinks.map(u => card(u.name, u.up, u.idle, `${u.to}, ${u.format}`, u.error, [
+    ['Readings a second', rate(per(u.delivered, last?.ups[u.name]?.delivered ?? u.delivered))], ['Waiting', num(u.pending)],
+    ['Delivered', num(u.delivered)], ['On disk or in memory', size(u.pending_bytes)],
+    ...(u.rejected ? [['Refused by the cloud', num(u.rejected)]] : []), ...(u.dropped ? [['Dropped', num(u.dropped)]] : [])]))
+  if (!cards.length) cards.push(el('div', 'No clouds yet. Add an [[uplink]] and a [[route]] to the configuration to send readings somewhere.', 'none'))
+  cards.push(...live.modbus.map(m => card(m.name, m.up, false, `Modbus at ${m.address}, to ${m.topic}`, m.error, [['Polls', num(m.polls)], ['Errors', num(m.errors)]])))
+  $('far').replaceChildren(...cards)
+
+  const seen = new Set()
+  for (const t of live.topics) {
+    seen.add(t.topic)
+    const h = history.get(t.topic) ?? { values: [], count: t.count, rate: 0 }, v = read(t.payload)
+    h.rate = per(t.count, h.count)
+    if (t.count !== h.count || !h.values.length) {
+      const n = typeof v === 'number' ? v : v && typeof v === 'object' ? Object.entries(v).find(([k, x]) => typeof x === 'number' && !timely(k, x))?.[1] : undefined
+      if (n !== undefined) { h.values.push(n); if (h.values.length > 60) h.values.shift() }
+    }
+    h.count = t.count
+    history.set(t.topic, h)
+  }
+  for (const k of history.keys()) if (!seen.has(k)) history.delete(k)
+  drawTopics()
+
+  const small = [['Version', live.version], ['Up for', span(live.uptime_s)], ['Sessions', num(c.sessions)], ['Subscriptions', num(c.subscriptions)], ['Retained', num(c.retained)], ['Received', num(c.received)],
+    ['Dropped for slow clients', num(c.dropped)], ['Unreadable payloads', num(c.unreadable)], ['Refused by rules', num(c.denied)]]
+  $('small').replaceChildren(...small.map(([k, v]) => { const s = el('span', k + ' '); s.append(el('b', v)); return s }))
+  last = { at: now, c, out: total('delivered'), ups: Object.fromEntries(live.uplinks.map(u => [u.name, u])) }
+}
+
+async function tick() {
+  if (!document.hidden) {
+    try {
+      const r = await fetch('live')
+      if (!r.ok) throw new Error(r.status === 401 || r.status === 403 ? 'This login may not watch' : 'aorta answered ' + r.status)
+      live = await r.json()
+      update(Date.now())
+    } catch (e) {
+      $('state').textContent = '✕ ' + (e instanceof TypeError ? 'aorta does not answer' : e.message)
+      last = null
+    }
+    drawPulse()
+  } else { last = null; points.length = 0 }
+  setTimeout(tick, 1000)
+}
+$('find').addEventListener('input', () => live && drawTopics())
+$('pulse').addEventListener('pointermove', e => { hover = e.offsetX; drawPulse() })
+$('pulse').addEventListener('pointerleave', () => { hover = null; drawPulse() })
+const resized = new ResizeObserver(drawPulse)
+resized.observe($('pulse'))
+tick()
+}
+</script>
+</body>
+</html>
