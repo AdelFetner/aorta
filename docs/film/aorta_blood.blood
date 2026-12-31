@@ -1,0 +1,302 @@
+/// The blood in the aorta film: a real liquid, solved once and written to a folder that the film reads.
+///
+///     aorta_blood wound DIR    what the heart loses
+///     aorta_blood tubes DIR N    N of 0, 1 and 2: five tubes, filled as far as the numbers say
+///     aorta_blood flow DIR     the readings arrive, wait, and leave
+///     aorta_blood rest DIR     the last shot, with the word full
+///     aorta_blood skin DIR FROM TO     its surface, from frame FROM up to TO
+namespace bloodshot.aorta_blood
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+/// How far the inside of the letters is from their walls, on a grid of 0.04 from (-3.6, 0).
+priv const INSIDE: str = "(((((((((((((((((((-37<?BCEEEDC@=94.6???????????6+(((((((+059=@BDFGGGFEDB?<83/)(((((((/:???????????5+((((((((((((((((-269;=>????????7,()/49=@BDEEEDB?<72/:??????????=2(((((((((((((((((((((((((((((((((/6<AFILNOPPOMKGC=66AJJJJJJJJJA6+((((((.4:>CGJMOPQRRQPNLIFA=82,((((((/:DJJJJJJJJJ@5+(((((((((((((()06<@CFHIJJJJJJJB7,*18>CGJMNOPONLIE@:4:EJJJJJJJJG=2((((((((((((((((((((((((((((((((.6>DJOSVXZZZYXUQLE>7AKUUUUUUUKA6+(((()07=CHMQTWY[]]]]ZYVSPKGA;5.(((((/:DOUUUUUUUJ@5+((((((((((((()18?EJMPRSTUUUUULB7,19@GLQTWYZZZYWSOIC<:EOUUUUUURG=2(((((((((((((((((((((((((((((((,5=EMSY^bdeffec`ZTMF=AKV`````VKA6+((()18?FLQV[_befghhgfda^YUPJD=6.((((/:DOY`````UJ@5+(((((((((((((/8@GNSX[^_`````WLB7/8@HOUZ_bdfffdb^XRKC:EOZ````^RG=2(((((((((((((((((((((((((((((((1:CLT]chlke`]YXXY[ULCAKVbkkkbVKA6+(((08@GNUZaeilmjhgghknkhd_XSLE=5-(((/:DOYekkkaUJ@5+((((((((((((*4=FOV^cfhjjkkkbWLB74=GOW_eimic_[YXYZZRI@EOZfkkh^RG=2((((((((((((((((((((((((((((((+5?HR[dlqkc[VRONNOQTRIELWbmulbVKA6+((.7?GOV^djomgc`][]^`dinnhb[TLD<4+((/:DOYepukaUJ@5+((((((((((((.8BLU_flpsniecbbWLB78BLU_gnph`YTQNNNORUOFGPZfpsh^RG=2((((((((((((((((((((((((((((((-8BLVajsmd[SMHECCDGJOQOS[eowlbVKA6+(+4=FNV_fmrkd^XTRQQSVZ`fmqkd[SKC:1((/:DOYepvkaUJ@5+((((((((((((1;EPZdnuume_ZWVVVLB7<FPZdnsjaXPKFDCCEHLQPPV_issh^RG=2((((((((((((((((((((((((((((((0:DOYeorh_TLD>:99:<AFMT]cktwlbVKA6+(09BKT^fnskc[TOJHFFHLPV^emskcZQH@6-(/:DOYepvkaUJ@5+((((((((((((3=HR^hryof^UPMKKKKB7>HS^hroeZQIA<989;>BHOW_fnwsh^RG=2((((((((((((((((((((((((((((((1;FP[gqpeZPF=50../27>EMVajtwlbVKA6++4>HQZdmumd[SLE@=<<>BGNU^gprjaWND;1(/:DOYepvkaUJ@5+((((((((((()4>IT_jtukaWNGBAAAAA7?JT`kulaVLB:3/..049@HPZdnxsh^RG=2((((((((((((((((((((((((((((((1<FQ]grndXMC8.(((()/6?HR]gqwlbVKA6+/9BLV`jsqg^TLD=731149?FNWajtpg]SI?5+/:DOYepvkaUJ@5+(((((((((((*4?JT`jush^RH?8666665@JUakuj`TI?5+((((+19BKU`jtsh^RG=2((((((((((((((((((((((((((((((1;FP[gqndXMC9.((((((0:DNYdnwlbVKA6+2<FPZenvlcXOF=5.)((*07?HQ[foukbWMC9./:DOYepvkaUJ@5+(((((((((((*4?JT`juqg[QF;1,++++5?JT`kuj`TJ?5+(((((*4=GR]hrsh^RG=2((((((((((((((((((((((((((((((0:DOYeopeZPF=5/+)(((-7BMWcmwlbVKA6+5?IS^issi_TJ@7.((((((1:CMWblvoeZPF<2/:DOYepvkaUJ@5+(((((((((((*4?JT`juqf[PF;0(((()4>HS^hrlaVLB:3.*((((0;FP[fqsh^RG=2((((((((((((((((((((((((((((((-8BLVajri_TLD>96310.,7BLWbmwlbVKA6,7ALVblvpf[PF<2)((((((+5?IS_issh^SH>3/:DOYepvkaUJ@5+(((((((((((*4?JT`juqf[PF;0(((((1<FPZenoeZQIB<8531/-0;EPZfqsh^RG=2((((((((((((((((((((((((((((((+5>HR[dkmd[SLGC@><:867BLWbmwlbVKA6.9CNXdnyndXNC9/((((((((2<FQ[gquk`UJ@5/:DOYepvkaUJ@5+(((((((((((*4?JT`juqf[PF;0(((((.8BLU_gnjaXPJEB?=;975;EPZfqsh^RG=2(((((((((((((((((((((((((((((((1:CLT[chkc[UQMJHFDB@=BLWbmwlbVKA60:EOZepwmbWLA7,((((((((0:EOZepwlbVLA7/:DOYepvkaUJ@5+(((((((((((*4?JT`juqf[PF;0(((((*4=FOW_ejh`YTOLIHFDB?<EPZfqsh^RG=2(((((((((((((((((((((((((((((((+4=ELSY^bee`[WUSQOMJGEMWcmwlbVKA60;EP[fqvlaVK@6+((((((((.9CNYdoxmcWLB7/:DOYepvkaUJ@5+(((((((((((*4?JT`juqf[PF;0((((((/8@HOU[`cfc^YVTRPNLIFGP[fqsh^RG=2((((((((((((((((((((((((((((((((.6=DJOTWZ]_`b`^[YWTQOS[fpwlbVKA61;FQ[gqvkaUJ@5+((((((((.8CNXdnxncXMB8/:DOYepvkaUJ@5+(((((((((((*4?JT`juqf[PF;0(((((()19@GLQUX[^`aa_^[YVSPPV`issh^RG=2(((((((((((((((((((((((((((((((((/5;AFJMPRTUVWXY[]`[Z]cktwlbVKA60;EP[fqvlaUK@6+((((((((.9CNYdoxmcWMB7/:DOYepvlaUK@5+(((((((((((*4?JT`juqf[PF;0(((((((*18=CGKNPSTUVWXZ[^^ZZ_fnwsh^RG=2((((((((((((((((((((((((((((((((((-28<@CEGIJKLMOPRTX]cjrzwlbVKA60:EOZfpwlbVLA7,((((((((/:DOYeowmbWLA7/:DOYepwlbVLA7,(((((((((((*4?JT`juqf[PF;0(((((((()/49=ADFHJKLMNOQSUY_emu}sh^RG=2((((((((((((((((((((((((((((((((((().259;=?@ABCDFHJNSZcluwlbVKA6/9DNYdnxncXMC9.((((((((1<FP[fqukaUK@6/:DOYepxncXMC9.(((((((((((*4?JT`juqf[PF;0((((((((((+/379<>?@ABCEFHKPU^foysh^RG=2((((((((((((((((((((((((((((((((,,,,,,,.1245678:;=@DKS]gqwlbVKA6-7BLWblwpeZPE;1(((((((*4>HS^hssi_SI>4/:DOYepzpfZPF<3)((((((((((*4?JT`juqf[PF;0((((((),,,,,,,/1356789:<>AFNWakush^RG=2(((((((((((((((((((((((((((((((-577777777774,-./136<EOYdowlbVKA6+5@JT_isrh^SI?6-((((((/9BLVakupf[QG<2/:DOYepzsi_TJA80*(((((((((*4?JT`juqf[PF;0((((((0777777777771,-.0148?HR^hssh^RG=2(((((((((((((((((((((((((((((((/:BBBBBBBBBB8.(((()-8BMXcnwlaVKA6+2=GQ[fovlbWND;3,((((.6>GPZeovlcXNC9//:DOYepzvmcYPG?83/.--..-))*4?JT`juqf[PF;0)))))(3=BBBBBBBBB?4*((((*1<FQ]grsh]RG=2(((((((((((((((((((((((((((((((.8CLLLLLLLLE<3+(((*0:DNXdovkaUJ@5+/9CMWaktpf]SJB;51//27=EMV`isqh^SJ@6,/:DOYepzwph`VNGA<:8888873334?JT`juqf[PF;33333311<GLLLLLLLLB80*(((,3=HR]hrrg]QF<1(((((((((((((((((((((((((((((((,7AKUWWWWWSJB:521148?HQ[fpsi_SI>4*,5?HR[enulcYQJC>;9:<@ELT]entkbXOE<2(/:DOYepypha[ZVPKGDCBCCC>>>>>?JT`juqf[PF>>>>>>>70:DOWWWWWWPG?841125:BKU`jtoeZOE:0(((((((((((((((((((((((((((((((*4>HR]bbbbYQIC?<;<>AGNV`jtoeZPF<2((1:DLU_goqiaYRMHEDDFJNT[dltme[SJA7.(/:DOYepukaXQPTYTQNMMMMEDIIIIIMVakvrh]SKIIIIIIB7-7BKU`bbb_VNGA><;<?CIQZdntkbWMC8.((((((((((((((((((((((((((((((((0:DMWaimiaXRMIGFFHKPV^foqi`VMC9/((,5>GOW`hnpib[VRPOOPSX^dksle^UMD;2)(/:DOYepsh^RIFMW_[YXXXPEDOSSSSV]foyukbYTSSSSSLB7,4=GQZckmf^VPKHFFGIMRXairnf]RI?5+((((((((((((((((((((((((((((((((,6?HQYahnha[VSQQQRUY_fmnibYPG>5+(((/8@HPX`flqkea]ZYY[^bgmojd]UNF>5,((/:DOYeprh]RG@JT_fddcZPEDOY___aelt}zqic`____WLB7,09BKS[djmf_YUSQQQSV[bhplf_VMD;1((((((((((((((((((((((((((((((((((09BJQX_eijeb_][]^`dhmje`YQJA90(((()19AIPV]cgkokhfeefilnjfaZTMF?7/(((/:DOYemmh]RG<FOYbimfZPEDOYejjkot{~~xrmjjjjbWLB7,*3<DMTZafjhd`^][]_aejlhc^VOG>5,((((((((((((((((((((((((((((((((((+3;BIPUZ_beghhgghigec`[VPJB;3*(((((*2:AGMSX^adgijjjihfc`[WQLE>70((((/:DOYbbbb]RG<AJRY_bdZPEDOYbbbdhow~|slfcbbbbWLB7,(-5>ELRW]`cfhhgggihgeb^YTNG@8/((((((((((((((((((((((((((((((((((((,3:AGLPTWZ]^____^]ZXTQLGA;3,(((((((+28?DJNSVY[^_`__^[XUQMHC=6/(((((/:DOWWWWWWRG<;CJPTWXXPEDOWWWWY`hqzvmd]XWWWWWLB7,((/6=CIMRUXZ]^____^[YWSOKE?81)(((((((((((((((((((((((((((((((((((((+28>BGJMOQRSSTSRQPMJGC>83,(((((((((*06;@EILOQSSTTSRPNKHC?:4.((((((/:DLLLLLLLLG<4;BGJLMNNEDLLLLLPXblwsi_UNLLLLLLB7,(((.4:?DHKNPQSSTSSRQOLIFA<60)((((((((((((((((((((((((((((((((((((((()/49<@CEFHHIIIHGEC@=950*((((((((((((-27;?BEFHIIIIHFDA>:51+(((((((/:BBBBBBBBBB<239=@BCCCCBBBBBBJT`juqg[PFBBBBBBB7,((((+16:>ACFGHIIIHGFDB?<83-(((((((((((((((((((((((((((((((((((((((((((*/268:<=>>>>=<;963/+((((((((((((((()-158:<>>??>=;9740,(((((((((-577777777776/*/357888877777?JT`juqf[PF;7777773+((((((,0479;<>>>>>=<:852.)(((((((((((((((((((((((((((((((((((((((((((((((,.0133443320.,)((((((((((((((((((((*.013444331/-)((((((((((((+,,,,,,,,,,,((()+--..--,,,4?JT`juqf[PF;0,,,,,+(((((((((),/0233443210-+((((((((((((((((((((((((((((((((((((((((((((((((((((((())))((((((((((((((((((((((((((((((()*))((((((((((((((((((((((((((((((((((((((((((*4?JT`juqf[PF;0((((((((((((((((((((())))(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((*4?JT`juqf[PF;0((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((*4?JT`jkkf[PF;0((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((*4?JT`````[PF;0((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((*4?JTUUUUUUPF;0((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((*4?JJJJJJJJJF;0((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((*4???????????;0(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((0555555555554-((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((************((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((("
+priv const WIDE: u64 = 181
+priv const TALL: u64 = 52
+/// Half of the depth of the liquid, and where the pipes are.
+priv const HALF: f32 = 0.235
+priv const PIPE: f32 = 0.29
+priv const BORE: f32 = 0.20
+
+priv fn cell(i: u64, j: u64) -> f32 {
+    let c = INSIDE.byte(j * WIDE + i).to_f32() - 40.0
+    let k = if c > 52.0 { c - 1.0 } else { c }
+    (k / 85.0 - 0.5) * 0.32
+}
+
+/// A pipe from `a` to `b`: how far a point inside is from its wall.
+priv fn bore(p: bloodshot.V3, a: f32, b: f32) -> f32 {
+    let r = std.f32.sqrt((p.y - PIPE) * (p.y - PIPE) + p.z * p.z)
+    std.f32.min(BORE - r, std.f32.min(p.x - a, b - p.x))
+}
+
+/// Above zero where the blood can be, below zero in the glass.
+priv fn room(p: bloodshot.V3) -> f32 {
+    let x = std.num.clamp<f32>((p.x + 3.6) / 0.04, 0.0, 179.99)
+    let y = std.num.clamp<f32>(p.y / 0.04, 0.0, 50.99)
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let u = x - i.to_f32()
+    let w = y - j.to_f32()
+    let flat = (cell(i, j) * (1.0 - u) + cell(i + 1, j) * u) * (1.0 - w) + (cell(i, j + 1) * (1.0 - u) + cell(i + 1, j + 1) * u) * w
+    let d = std.f32.min(flat, HALF - p.z.abs())
+    for (a, b) in [(-4.0f32, -2.75f32), (-1.90, -1.30), (-0.51, 0.09), (0.13, 1.16), (1.25, 1.91), (2.76, 4.0)] { d = std.f32.max(d, bore(p, a, b)) }
+    d
+}
+
+priv const FROM_X: f32 = -3.52
+priv const TO_X: f32 = 3.52
+priv const DX: f32 = 0.04
+
+priv fn world(shut: bool, still: bool) -> bloodshot.LiquidWorld {
+    let w = bloodshot.LiquidWorld.new(bloodshot.LiquidConfig {
+        origin: v(FROM_X, 0.0, -0.28), nx: 176u32, ny: 46u32, nz: 14u32, dx: DX
+        gravity: v(0.0, -9.81, 0.0), density: 1060.0, surface_tension: 0.0
+        narrow_band_cells: 0.0, flip_blend: 0.90, max_substeps: 5u32, cfl: 2.0, pressure_tol: 0.002, max_pressure_iters: 90u32
+        preserve_sheets: false, reseed_density: false, walls: bloodshot.LiquidWalls { neg_x: still, pos_x: false, pos_y: true }
+    })
+    let _ = w.push_collider(bloodshot.LiquidCollider { id: 1u32, shape: .Sdf { sample: room } })
+    // The valve on the way to the cloud.
+    if shut { let _ = w.push_collider(bloodshot.LiquidCollider { id: 2u32, shape: .Box { half: v(0.4, 0.5, 0.5) }, position: v(3.55, PIPE, 0.0) }) }
+    w
+}
+
+/// What moves the blood in one step.
+@derive(Copy)
+priv struct Push {
+    /// The speed in the pipe from the machines, zero when nothing comes, and in the one to the cloud, zero when it is shut.
+    priv feed: f32
+    priv drain: f32
+    /// A knock that everything feels.
+    priv knock: bloodshot.V3
+}
+
+priv fn slot(p: bloodshot.V3) -> u64 {
+    let i = ((p.x - FROM_X) / DX).to_u64()
+    let j = (p.y / DX).to_u64()
+    let k = ((p.z + 0.28) / DX).to_u64()
+    (k * 46 + j) * 176 + i
+}
+
+/// The same blood in a new world, with what came in, without what went out.
+priv fn pump(old: bloodshot.LiquidWorld, f: Push, salt: u64) -> bloodshot.LiquidWorld {
+    let w = world(f.drain <= 0.0, f.feed <= 0.0)
+    let mouth = FROM_X + 3.0 * DX
+    let count: Vec<u8> = Vec.filled<u8>(176 * 46 * 14, 0)
+    for p in old.particles() {
+        let q = p
+        if f.drain > 0.0 && q.position.x > TO_X - 3.0 * DX { continue }
+        if f.drain > 0.0 && q.position.x > 3.0 { q.velocity = v(f.drain, 0.0, 0.0) }
+        if f.drain <= 0.0 && q.position.x > 3.0 { q.velocity = v(std.f32.min(q.velocity.x, 0.0), q.velocity.y, q.velocity.z) }
+        if f.feed > 0.0 && q.position.x < mouth + 0.12 { q.velocity = v(f.feed, 0.0, 0.0) }
+        q.velocity = q.velocity.add(f.knock)
+        if q.position.x < mouth { let s = slot(q.position); count[s] = std.num.min<u8>(count[s] + 1, 200) }
+        w.push_particle(q)
+    }
+    if f.feed > 0.0 {
+        let r = salt
+        for i in 0..3u64 { for j in 0..14u64 { for k in 0..14u64 {
+            let at = v(FROM_X + i.to_f32() * DX, j.to_f32() * DX, -0.28 + k.to_f32() * DX)
+            let s = slot(at.add(v(0.02, 0.02, 0.02)))
+            for n in count[s].to_u64()..8u64 {
+                let half = (n % 2).to_f32() * 0.5
+                let up = ((n / 2) % 2).to_f32() * 0.5
+                let deep = (n / 4).to_f32() * 0.5
+                r = (r * 1103515245 + 12345) % 2147483648
+                let j1 = (r % 1000).to_f32() / 1000.0 * 0.3
+                r = (r * 1103515245 + 12345) % 2147483648
+                let j2 = (r % 1000).to_f32() / 1000.0 * 0.3
+                let p = at.add(v((half + 0.1 + j1) * DX, (up + 0.1 + j2) * DX, (deep + 0.25) * DX))
+                if room(p) > 0.006 { w.push_particle(bloodshot.ApicParticle { position: p, velocity: v(f.feed, 0.0, 0.0) }) }
+            }
+        } } }
+    }
+    w
+}
+
+priv fn put(mut b: std.bytes.Bytes, x: f32) { b.push_u32_le(x.to_bits()) }
+
+priv fn number(raw: [u8], at: u64) -> f32 { f32.from_bits(std.bytes.load_u32_le(raw, at)) }
+
+priv fn save(w: bloodshot.LiquidWorld, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = w.particles().len
+    let b = std.bytes.Bytes.with_capacity(n * 24)
+    for p in w.particles() {
+        put(mut b, p.position.x)
+        put(mut b, p.position.y)
+        put(mut b, p.position.z)
+        put(mut b, p.velocity.x)
+        put(mut b, p.velocity.y)
+        put(mut b, p.velocity.z)
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+/// How much of a heartbeat there is at `u` seconds after it.
+priv fn thump(u: f32) -> f32 { if u <= 0.0 || u > 1.4 { 0.0 } else { std.f32.sin(std.num.clamp<f32>(u / 0.12, 0.0, 1.0) * 1.5707963) * std.f32.exp(-4.2 * u) } }
+
+priv fn advance(mut w: bloodshot.LiquidWorld, f: Push, frame: u64) -> bloodshot.LiquidStats {
+    let s = bloodshot.LiquidStats {}
+    for half in 0..2u64 {
+        let g = Push { knock: if half == 0 { f.knock } else { v(0.0, 0.0, 0.0) }, ..f }
+        w = pump(w, g, frame * 2 + half + 7)
+        s = w.step(1.0 / 60.0)
+    }
+    s
+}
+
+priv fn flow(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let w = world(true, false)
+    // Frames of the film: 198 it starts, 294 the gateway is killed, 327 it is back, 387 the cloud is back, 450 cut.
+    for n in 192..451u64 {
+        if n >= 294 && n < 327 { continue }
+        let t = n.to_f32() / 30.0
+        let b = 0.0
+        for at in [6.6f32, 7.5, 8.4, 9.3, 11.1, 11.9, 12.9] { b += thump(t - at) + 0.55 * thump(t - at - 0.24) }
+        let f = Push { feed: 3.4 + 3.2 * b, drain: 0.0, knock: v(0.0, 0.0, 0.0) }
+        // It comes back with a jolt; nothing is missing.
+        if n == 327 { f.knock = v(0.9, 0.5, 0.0) }
+        if n >= 387 { f.drain = 7.5 }
+        let s = advance(mut w, f, n)
+        save(w, "$dir/p$n.bin")?
+        if n % 6 == 0 { std.sys.Stdio.eprintln("$n parts ${s.particle_count} sub ${s.substeps} it ${s.pressure_iters} speed ${s.max_speed}") }
+    }
+}
+
+priv fn rest(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = world(true, true)
+    w.push_box(v(FROM_X, 0.0, -0.28), v(TO_X, 1.45, 0.28), v(0.0, 0.0, 0.0))
+    for n in 440..558u64 {
+        let t = n.to_f32() / 30.0
+        let knock = v(0.0, 0.0, 0.0)
+        for at in [15.0f32, 15.9, 16.8, 17.7] {
+            let k = (at * 30.0 + 0.5).to_u64()
+            if n == k { knock = v(0.55, 0.0, 0.0) }
+            if n == k + 7 { knock = v(-0.35, 0.0, 0.0) }
+        }
+        let _ = advance(mut w, Push { feed: 0.0, drain: 0.0, knock }, n)
+        if n >= 450 { save(w, "$dir/p$n.bin")? }
+    }
+}
+
+/// The heart loses some with each beat, from its tip onto the floor.
+priv fn wound(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = bloodshot.LiquidWorld.new(bloodshot.LiquidConfig {
+        origin: v(-1.0, 0.0, -1.5), nx: 80u32, ny: 24u32, nz: 80u32, dx: DX
+        gravity: v(0.0, -9.81, 0.0), density: 1060.0, surface_tension: 0.0
+        narrow_band_cells: 0.0, flip_blend: 0.92, max_substeps: 5u32, cfl: 2.0, pressure_tol: 0.002, max_pressure_iters: 90u32
+        preserve_sheets: false, reseed_density: false, walls: bloodshot.LiquidWalls { neg_x: false, pos_x: false, neg_z: false, pos_z: false }
+    })
+    for n in 0..106u64 {
+        let t = (n.to_f32() - 40.0) / 30.0
+        let b = 0.0
+        for at in [-1.3f32, -0.6, 0.0, 0.9, 1.6] { b += thump(t - at) + 0.55 * thump(t - at - 0.24) }
+        for half in 0..2u64 {
+            w.emit_jet(bloodshot.LiquidJet { origin: v(0.60, 0.62, 0.10), direction: v(0.10, -1.0, 0.12), radius: 0.035 + 0.035 * b, speed: 1.2 + 1.6 * b }, 1.0 / 60.0)
+            let _ = w.step(1.0 / 60.0)
+        }
+        if n >= 40 { save(w, "$dir/p${2960 + n}.bin")? }
+    }
+}
+
+/// Five tubes in a row, 1.15 apart.
+priv fn tubes(p: bloodshot.V3) -> f32 {
+    let i = std.num.clamp<f32>((p.x / 1.15 + 2.5).floor(), 0.0, 4.0)
+    let x = p.x - (i - 2.0) * 1.15
+    std.f32.min(0.30 - std.f32.sqrt(x * x + p.z * p.z), p.y - 0.07)
+}
+
+/// How high the blood stands in each, of 1.9: Node-RED, eKuiper, ThingsBoard Gateway, Telegraf and aorta.
+/// Readings lost in percent, the most memory in MB, and CPU in percent of a core, all from `bench/results`.
+priv const SHARES: [[f32; 5]; 3] = [[68.2, 37.0, 0.47, 0.0, 0.0], [175.0, 69.0, 114.0, 201.0, 6.0], [12.0, 7.25, 29.25, 6.25, 1.0]]
+priv const WHOLE: [f32; 3] = [100.0, 210.0, 31.0]
+priv const POUR: u64 = 30
+
+priv fn row(dir: str, of: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = bloodshot.LiquidWorld.new(bloodshot.LiquidConfig {
+        origin: v(-2.8, 0.0, -0.36), nx: 140u32, ny: 56u32, nz: 18u32, dx: DX
+        gravity: v(0.0, -9.81, 0.0), density: 1060.0, surface_tension: 0.0
+        narrow_band_cells: 0.0, flip_blend: 0.90, max_substeps: 5u32, cfl: 2.0, pressure_tol: 0.002, max_pressure_iters: 90u32
+        preserve_sheets: false, reseed_density: false, walls: bloodshot.LiquidWalls { pos_y: true }
+    })
+    let _ = w.push_collider(bloodshot.LiquidCollider { id: 1u32, shape: .Sdf { sample: tubes } })
+    for n in 0..114u64 {
+        for half in 0..2u64 {
+            if n < POUR + 6 {
+                let there: [u64; 5] = [0, 0, 0, 0, 0]
+                for p in w.particles() { there[std.num.clamp<f32>((p.position.x / 1.15 + 2.5).floor(), 0.0, 4.0).to_u64()] += 1 }
+                for i in 0..5u64 {
+                    // Eight to a cell: no more than what belongs there.
+                    if there[i].to_f32() >= 0.2827 * 1.9 * SHARES[of][i] / WHOLE[of] / (DX * DX * DX) * 8.0 { continue }
+                    // As much in each step as it takes to be there in one second.
+                    let much = 0.2827 * 1.9 * SHARES[of][i] / WHOLE[of] / (POUR.to_f32() / 30.0)
+                    if much <= 0.0 { continue }
+                    let speed: f32 = if much > 0.02 { 5.0 } else { 2.0 }
+                    let r = std.f32.sqrt(much / speed / 3.14159)
+                    w.emit_jet(bloodshot.LiquidJet { origin: v((i.to_f32() - 2.0) * 1.15 + 0.06, 2.06, 0.03), direction: v(-0.02, -1.0, 0.0), radius: std.f32.max(r, 0.022), speed }, if r < 0.022 { r * r / 0.000484 / 60.0 } else { 1.0 / 60.0 })
+                }
+            }
+            let _ = w.step(1.0 / 60.0)
+        }
+        save(w, "$dir/p${2000 + 200 * of + n}.bin")?
+    }
+}
+
+priv fn skin(dir: str, from: u64, to: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bloodshot.Error } {
+    for n in from..to {
+        let path = "$dir/p$n.bin"
+        if !std.sys.Fs.exists(path)? { continue }
+        let raw = std.sys.Fs.read(path)?
+        let at = raw.view_of()
+        let parts: Vec<bloodshot.LiquidParticle> = []
+        for i in 0..raw.len() / 24 {
+            let o = i * 24
+            parts.push(bloodshot.LiquidParticle { position: v(number(at, o), number(at, o + 4), number(at, o + 8)), velocity: v(number(at, o + 12), number(at, o + 16), number(at, o + 20)), radius: 0.0255 })
+        }
+        let s = bloodshot.surface_liquid(parts.view_of(), bloodshot.LiquidSurfaceOptions { voxel_size: 0.024, smooth_radius: 0.09, isolated_neighbors: 6u32, smooth_iters: 10u32 })?
+        let b = std.bytes.Bytes.with_capacity(s.mesh.positions.len() * 36 + s.mesh.indices.len() * 4 + 16)
+        b.push_u32_le(s.mesh.positions.len().to_u32())
+        b.push_u32_le(s.mesh.indices.len().to_u32())
+        b.push_u32_le(s.droplets.len().to_u32())
+        for i in 0..s.mesh.positions.len() {
+            for q in [s.mesh.positions[i], s.mesh.normals[i], s.velocities[i]] {
+                put(mut b, q.x)
+                put(mut b, q.y)
+                put(mut b, q.z)
+            }
+        }
+        for i in 0..s.mesh.indices.len() { b.push_u32_le(s.mesh.indices[i]) }
+        for d in s.droplets {
+            put(mut b, d.position.x)
+            put(mut b, d.position.y)
+            put(mut b, d.position.z)
+            put(mut b, d.radius)
+        }
+        std.sys.Fs.write("$dir/s$n.bin", std.bytes.Bytes.into_vec(move b))?
+        if n % 10 == 0 { std.sys.Stdio.eprintln("$n verts ${s.mesh.positions.len()} drops ${s.droplets.len()}") }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let a = std.os.args()
+        try {
+            if a.len() < 2 { return 2 }
+            if a[0] == "tubes" { row(a[1], std.num.parse_u64(if a.len() > 2 { a[2] } else { "0" }) ?? 0)? }
+            if a[0] == "wound" { wound(a[1])? }
+            if a[0] == "flow" { flow(a[1])? }
+            if a[0] == "rest" { rest(a[1])? }
+            if a[0] == "skin" { skin(a[1], std.num.parse_u64(a[2]) ?? 0, std.num.parse_u64(a[3]) ?? 0)? }
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("a file failed: $kind")
+                1
+            }
+            bloodshot.Error { detail, .. } => {
+                std.sys.Stdio.eprintln("failed: $detail")
+                1
+            }
+        }
+    }
+}

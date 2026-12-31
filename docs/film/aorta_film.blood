@@ -1,322 +1,541 @@
-/// aorta, the film. One take inside an artery: the flow is stuck behind a clog, the heart pushes, and
-/// everything runs. Path-traced plate and type are rendered apart: --set layer=0 or --set layer=1.
+/// aorta, the film. A heart bleeds. Five tubes show what five gateways lose and use,
+/// and the word aorta fills up and does not leak.
+///
+/// The liquid is real: `aorta_blood.blood` solves it first. See README.md.
 namespace bloodshot.aorta_film
 
 priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
 
-/// Where the clog sits along the vessel, and when it gives way.
-priv const CLOG: f32 = 6.4
-priv const BURST: f32 = 4.6
-priv const CUT: f32 = 10.4
-priv const END: f32 = 14.4
-priv const LENGTH: f32 = 74.0
-priv const SPAN: f32 = 26.0
-priv const CELLS: u64 = 420
-priv const BLOBS: u64 = 64
+// The shots, in seconds.
+priv const LOST: f32 = 2.2
+priv const MEMORY: f32 = 6.0
+priv const CPU: f32 = 9.0
+priv const HOLDS: f32 = 12.0
+priv const TITLE: f32 = 14.0
+priv const END: f32 = 17.6
+priv const FPS: f32 = 30.0
+priv const FRAMES: u64 = 528
 
-/// Repeatable noise in 0..1.
-priv fn h(i: u64, salt: u64) -> f32 {
-    let x = (i.wrapping_mul(0x9E3779B97F4A7C15) ^ salt.wrapping_mul(0xC2B2AE3D27D4EB4F)).wrapping_mul(0xD6E8FEB86659FD93)
-    let y = (x ^ (x >> 32)).wrapping_mul(0xD6E8FEB86659FD93)
-    ((y ^ (y >> 32)) & 0xffffff).to_f32() / 16777215.0
-}
+/// How thick the letters are, and how high the pipes run.
+priv const DEPTH: f32 = 0.62
+priv const PIPE: f32 = 0.29
+/// The outside of the pipes.
+priv const BORE: f32 = 0.245
+/// Where `aorta_blood` left the liquid.
+priv const DIR: str = "target/aorta_blood.sim"
+priv const LEFT: f32 = -2.93
+priv const RIGHT: f32 = 2.86
+
+/// The word, from `docs/brand/aorta.svg`.
+priv const WORD: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 542 140\"><path fill=\"#fff\" d=\"M202.7 119.3C213.6 119.3 220.6 115.5 225.2 107.2H225.5V118H250.1V65.9C250.1 48.9 237.7 39 215.2 39C192.8 39 180.1 48.9 179 65.7H202.5C203 60.4 207.3 57.1 214.3 57.1C221 57.1 225.1 60.2 225.1 64.8V65.2C225.1 69.8 220 70.9 206.2 72.1C189.7 73.4 176.2 79 176.2 96.4C176.2 111.8 187.2 119.3 202.7 119.3ZM210.4 102.8C204.2 102.8 200.1 100 200.1 95.2C200.1 90.2 204.9 87.4 211.6 86.4C217.8 85.3 222.6 84.4 225.3 83.1V90.2C225.3 97.8 218.8 102.8 210.4 102.8ZM298.6 119.8C322.9 119.8 339.3 103.9 339.3 79.3C339.3 54.9 322.9 38.9 298.6 38.9C274.4 38.9 257.9 54.9 257.9 79.3C257.9 103.9 274.4 119.8 298.6 119.8ZM298.6 99.7C289.8 99.7 283.5 92.4 283.5 79.3C283.5 66.3 289.8 59 298.6 59C307.4 59 313.8 66.3 313.8 79.3C313.8 92.4 307.4 99.7 298.6 99.7ZM347.1 118H372.3V78.4C372.3 67.4 378.5 61.1 387.6 61.1C391.2 61.1 395.7 61.2 397.5 61.3V40.5C395.5 40.4 393.3 40.4 390.6 40.4C380.3 40.4 374.5 44.5 371.7 54.3H371.5V40.7H347.1ZM451.9 40.7H436V19.6H410.7V40.7H397.5V60.1H410.7V96.2C410.7 111.3 419.1 118 437.6 118H451.9V98.5H443.2C437.5 98.5 436 97 436 92V60.1H451.9ZM482.6 119.3C493.5 119.3 500.5 115.5 505.1 107.2H505.4V118H530V65.9C530 48.9 517.6 39 495.2 39C472.7 39 460.1 48.9 459 65.7H482.4C482.9 60.4 487.2 57.1 494.3 57.1C500.9 57.1 505 60.2 505 64.8V65.2C505 69.8 500 70.9 486.1 72.1C469.7 73.4 456.1 79 456.1 96.4C456.1 111.8 467.2 119.3 482.6 119.3ZM490.3 102.8C484.2 102.8 480 100 480 95.2C480 90.2 484.8 87.4 491.6 86.4C497.8 85.3 502.6 84.4 505.3 83.1V90.2C505.3 97.8 498.7 102.8 490.3 102.8Z\"/></svg>"
 
 priv fn sin(x: f32) -> f32 { std.f32.sin(x) }
-priv fn cos(x: f32) -> f32 { std.f32.cos(x) }
 priv fn clamp01(x: f32) -> f32 { ui.clamp01(x) }
 priv fn smooth(x: f32) -> f32 { let u = clamp01(x); u * u * (3.0 - 2.0 * u) }
+priv fn mix(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+priv fn lerp(a: bloodshot.V3, b: bloodshot.V3, u: f32) -> bloodshot.V3 { a.add(b.sub(a).mul(u)) }
 
-/// The middle of the vessel at `s` along it.
-priv fn center(s: f32) -> bloodshot.V3 { v(1.05 * sin(0.17 * s), 0.55 * sin(0.13 * s + 0.8), 0.0 - s) }
-priv fn ahead(s: f32) -> bloodshot.V3 { center(s + 0.05).sub(center(s - 0.05)).unit() }
+// ---- The word ----
 
-priv fn radius(s: f32, a: f32) -> f32 {
-    1.16 + 0.055 * sin(3.0 * a + 0.9 * s) + 0.05 * sin(2.0 * a - 1.7 * s) + 0.03 * sin(5.0 * a + 2.6 * s) + 0.022 * sin(9.0 * a - 3.9 * s) + 0.03 * sin(4.4 * s)
+/// The outline of one letter, and of its hole.
+priv struct Letter { glass: Vec<Vec<bloodshot.Point2>> }
+
+priv fn area(r: [bloodshot.Point2]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..r.len {
+        let a = r[i]
+        let b = r[(i + 1) % r.len]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum * 0.5
 }
 
-/// A point at angle `a` and distance `r` from the middle.
-priv fn place(s: f32, a: f32, r: f32) -> bloodshot.V3 {
-    let f = ahead(s)
-    let right = f.cross(v(0.0, 1.0, 0.0)).unit()
-    let up = right.cross(f)
-    center(s).add(right.mul(cos(a) * r)).add(up.mul(sin(a) * r))
+/// The outline without repeated points, turning so that the filled side is on its left.
+priv fn ring(src: [bloodshot.Point2], hole: bool) -> Vec<bloodshot.Point2> {
+    let out: Vec<bloodshot.Point2> = []
+    for q in src {
+        let p = bloodshot.pt2((q.x - 353.0) / 60.0, (118.0 - q.y) / 60.0)
+        if out.len() > 0 {
+            let l = out[out.len() - 1]
+            if (l.x - p.x) * (l.x - p.x) + (l.y - p.y) * (l.y - p.y) < 0.000004 { continue }
+        }
+        out.push(p)
+    }
+    let first = out[0]
+    let last = out[out.len() - 1]
+    if (first.x - last.x) * (first.x - last.x) + (first.y - last.y) * (first.y - last.y) < 0.000004 { let _ = out.pop() ?? first }
+    if (area(out.view_of()) > 0.0) != hole { return out }
+    let back: Vec<bloodshot.Point2> = []
+    for i in 0..out.len() { back.push(out[out.len() - 1 - i]) }
+    back
 }
 
-priv fn vessel() -> bloodshot.Mesh3D {
+priv fn letters() -> Vec<Letter> fails { bloodshot.Error } {
+    let doc = bloodshot.parse_svg(WORD)?
+    let c = doc.paths[0].flatten(0.12)?
+    let groups: [[u64; 2]; 5] = [[0, 1], [2, 3], [4, 99], [5, 99], [6, 7]]
+    let out: Vec<Letter> = []
+    for g in groups {
+        let glass: Vec<Vec<bloodshot.Point2>> = []
+        for k in 0..2u64 {
+            if g[k] == 99 { continue }
+            let r = ring(c[g[k]].points.view_of(), k == 1)
+            glass.push(move r)
+        }
+        out.push(Letter { glass: move glass })
+    }
+    out
+}
+
+priv fn shell(l: Letter) -> bloodshot.Mesh3D {
+    let holes: Vec<Vec<bloodshot.Point2>> = []
+    if l.glass.len() > 1 { holes.push(l.glass[1].clone()) }
+    bloodshot.Mesh3D.extrude_polygon(l.glass[0].view_of(), holes.view_of(), bloodshot.ExtrudeOptions { depth: DEPTH, bevel: 0.075, bevel_segments: 5u32 })
+}
+
+// ---- The blood ----
+
+priv fn number(raw: [u8], at: u64) -> f32 { f32.from_bits(std.bytes.load_u32_le(raw, at)) }
+
+/// The surface of the liquid in one frame, with its motion while the shutter is open, and the loose drops.
+priv fn liquid(mut g: bloodshot.Geometry3D, path: str) -> (Option<bloodshot.MeshId>, bloodshot.SphereCloud3D) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let cloud = bloodshot.SphereCloud3D {}
+    let file: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+    if file.len() < 12 { return (.None, move cloud) }
+    let raw = file.view_of()
+    let points = std.bytes.load_u32_le(raw, 0).to_u64()
+    let corners = std.bytes.load_u32_le(raw, 4).to_u64()
+    let loose = std.bytes.load_u32_le(raw, 8).to_u64()
     let m = bloodshot.Mesh3D {}
-    let around: u64 = 112
-    let along: u64 = 760
-    for i in 0..along + 1 {
-        let s = -4.0 + (LENGTH + 4.0) * i.to_f32() / along.to_f32()
-        for j in 0..around + 1 {
-            let a = 6.2831853 * j.to_f32() / around.to_f32()
-            let p = place(s, a, radius(s, a))
-            let da = place(s, a + 0.02, radius(s, a + 0.02)).sub(place(s, a - 0.02, radius(s, a - 0.02)))
-            let ds = place(s + 0.03, a, radius(s + 0.03, a)).sub(place(s - 0.03, a, radius(s - 0.03, a)))
-            let n = da.cross(ds).unit()
-            let inward = center(s).sub(p)
-            m.vertex(p, if n.dot(inward) < 0.0 { n.mul(-1.0) } else { n }, j.to_f32() / around.to_f32(), s * 0.2)
+    let speed: Vec<bloodshot.V3> = []
+    for i in 0..points {
+        let o = 12 + i * 36
+        m.vertex(v(number(raw, o), number(raw, o + 4), number(raw, o + 8)), v(number(raw, o + 12), number(raw, o + 16), number(raw, o + 20)), 0.0, 0.0)
+        speed.push(v(number(raw, o + 24), number(raw, o + 28), number(raw, o + 32)))
+    }
+    let base = 12 + points * 36
+    for i in 0..corners / 3 {
+        let o = base + i * 12
+        m.triangle(std.bytes.load_u32_le(raw, o).to_u64(), std.bytes.load_u32_le(raw, o + 4).to_u64(), std.bytes.load_u32_le(raw, o + 8).to_u64())
+    }
+    for i in 0..loose {
+        let o = base + corners * 4 + i * 16
+        // Drops this low are in the pool.
+        if number(raw, o + 4) < 0.05 { continue }
+        cloud.push(v(number(raw, o), number(raw, o + 4), number(raw, o + 8)), number(raw, o + 12) * 0.8)
+    }
+    (g.liquid_shutter(bloodshot.LiquidMotion { mesh: move m, velocity: move speed }, 0.0, 0.5 / FPS, -9.0)?, move cloud)
+}
+
+// ---- The heart ----
+
+/// A cone with round ends.
+priv fn cone(p: bloodshot.V3, a: bloodshot.V3, ra: f32, b: bloodshot.V3, rb: f32) -> f32 {
+    let d = b.sub(a)
+    let u = clamp01(p.sub(a).dot(d) / d.dot(d))
+    p.distance(a.add(d.mul(u))) - mix(ra, rb, u)
+}
+
+/// The nearest of a row of points joined by a round pipe.
+priv fn vessel(p: bloodshot.V3, path: [bloodshot.V3], r: f32) -> f32 {
+    let d: f32 = 99.0
+    for i in 1..path.len() { d = bloodshot.sdf_smin_quad(d, bloodshot.sdf_capsule(p, path[i - 1], path[i], r), 0.05) }
+    d
+}
+
+/// The heart seen from the front: the two ventricles, the atria, and the great vessels, with the aorta over them all.
+priv fn heart(p: bloodshot.V3) -> f32 {
+    let d = cone(p, v(0.02, 0.0, -0.08), 0.64, v(0.54, -0.98, 0.08), 0.22)
+    d = bloodshot.sdf_smin_quad(d, cone(p, v(-0.40, -0.08, 0.20), 0.50, v(0.34, -0.82, 0.26), 0.22), 0.10)
+    d = bloodshot.sdf_smin_quad(d, bloodshot.sdf_capsule(p, v(-0.74, 0.16, -0.02), v(-0.66, 0.42, -0.04), 0.36), 0.10)
+    d = bloodshot.sdf_smin_quad(d, bloodshot.sdf_capsule(p, v(0.36, 0.44, -0.34), v(0.62, 0.36, -0.20), 0.36), 0.12)
+    d = bloodshot.sdf_smin_quad(d, bloodshot.sdf_capsule(p, v(0.50, 0.36, 0.26), v(0.70, 0.22, 0.22), 0.15), 0.08)
+    // The aorta: up, over, and down behind, with its three branches.
+    d = bloodshot.sdf_smin_quad(d, vessel(p, [v(-0.14, 0.30, 0.06), v(-0.22, 0.72, 0.06), v(-0.20, 1.04, 0.02), v(-0.04, 1.30, -0.05), v(0.22, 1.42, -0.14), v(0.48, 1.32, -0.25), v(0.62, 1.06, -0.36), v(0.66, 0.60, -0.46)], 0.215), 0.07)
+    d = bloodshot.sdf_smin_quad(d, vessel(p, [v(0.0, 1.42, -0.06), v(-0.08, 1.75, -0.04), v(-0.16, 2.10, -0.02)], 0.095), 0.07)
+    d = bloodshot.sdf_smin_quad(d, vessel(p, [v(0.24, 1.52, -0.14), v(0.25, 1.80, -0.14), v(0.24, 2.12, -0.12)], 0.080), 0.07)
+    d = bloodshot.sdf_smin_quad(d, vessel(p, [v(0.44, 1.42, -0.22), v(0.55, 1.74, -0.24), v(0.62, 2.06, -0.24)], 0.085), 0.07)
+    // The pulmonary artery crosses in front of it; the veins come in at the sides.
+    d = bloodshot.sdf_smin_quad(d, vessel(p, [v(-0.18, 0.22, 0.46), v(0.06, 0.58, 0.40), v(0.32, 0.82, 0.18), v(0.70, 0.90, -0.04), v(1.30, 1.02, -0.16)], 0.170), 0.06)
+    d = bloodshot.sdf_smin_quad(d, vessel(p, [v(-0.68, 0.30, -0.04), v(-0.66, 0.90, -0.06), v(-0.62, 1.90, -0.08)], 0.160), 0.08)
+    d = bloodshot.sdf_smin_quad(d, vessel(p, [v(-0.70, 0.0, -0.20), v(-0.72, -0.62, -0.24)], 0.150), 0.08)
+    d = bloodshot.sdf_smin_quad(d, vessel(p, [v(0.70, 0.46, -0.34), v(1.14, 0.52, -0.40)], 0.095), 0.07)
+    d = bloodshot.sdf_smin_quad(d, vessel(p, [v(0.70, 0.26, -0.32), v(1.12, 0.18, -0.38)], 0.090), 0.07)
+    // Cut clean, as in a book of anatomy.
+    let cuts = std.f32.max(p.dot(v(0.94, 0.34, 0.0)) - 1.13, std.f32.max(p.y - 1.50 - 0.36 * smooth((p.x + 0.44) / 0.20), -0.52 - p.y - 9.0 * std.f32.max(p.x + 0.50, 0.0)))
+    bloodshot.sdf_smax_quad(d, cuts, 0.03)
+}
+
+/// The arteries that lie on it, from above and in front: x, y, x, y, and how thick.
+priv const CORONARIES: [[f32; 9]; 9] = [
+    [0.36, 0.34, 0.26, 0.02, 0.34, -0.36, 0.44, -0.72, 0.040], [0.44, -0.72, 0.50, -0.92, 0.54, -1.04, 0.56, -1.12, 0.028]
+    [0.28, 0.02, 0.46, -0.10, 0.60, -0.28, 0.66, -0.46, 0.026], [0.34, -0.36, 0.50, -0.46, 0.60, -0.60, 0.64, -0.74, 0.022]
+    [0.30, -0.18, 0.12, -0.34, 0.02, -0.48, -0.06, -0.52, 0.020], [-0.30, 0.34, -0.42, 0.14, -0.56, -0.08, -0.60, -0.30, 0.036]
+    [-0.60, -0.30, -0.44, -0.50, -0.20, -0.66, 0.06, -0.80, 0.028], [-0.54, -0.06, -0.38, -0.18, -0.24, -0.22, -0.12, -0.20, 0.020]
+    [-0.44, -0.50, -0.30, -0.44, -0.18, -0.42, -0.10, -0.40, 0.017]
+]
+
+/// Where the front of the heart is behind a point.
+priv fn front(x: f32, y: f32) -> bloodshot.V3 {
+    let z: f32 = 1.2
+    for _ in 0..60u64 {
+        let d = heart(v(x, y, z))
+        if d < 0.004 || z < -0.6 { break }
+        z -= d * 0.7
+    }
+    v(x, y, z)
+}
+
+priv struct Organ { grow: f32 }
+impl bloodshot.SdfField for Organ {
+    fn dist(f: Organ, p: bloodshot.V3) -> f32 { heart(p) - f.grow }
+}
+
+priv fn organ(grow: f32) -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let r = bloodshot.sdf_mesh_field(Organ { grow }, bloodshot.SdfGrid { min: v(-1.28, -1.36, -0.96), max: v(1.40, 2.36, 0.96), nx: 134u32, ny: 186u32, nz: 96u32 })?
+    move r.mesh
+}
+
+/// A round pipe through points, thinner towards its end.
+priv fn string(mut m: bloodshot.Mesh3D, path: [bloodshot.V3], r: f32) {
+    let start = m.positions.len()
+    let n = path.len()
+    for i in 0..n {
+        let a = path[if i == 0 { 0 } else { i - 1 }]
+        let b = path[std.num.min(i + 1, n - 1)]
+        let along = b.sub(a).unit()
+        let side = along.cross(v(0.0, 0.0, 1.0)).unit()
+        let up = side.cross(along)
+        let thick = r * (1.0 - 0.45 * i.to_f32() / (n - 1).to_f32())
+        for j in 0..12u64 {
+            let q = j.to_f32() * 0.5235988
+            let out = side.mul(std.f32.cos(q)).add(up.mul(sin(q)))
+            m.vertex(path[i].add(out.mul(thick)), out, 0.0, 0.0)
         }
     }
-    let row = around + 1
-    for i in 0..along {
-        for j in 0..around {
-            let q = i * row + j
-            m.triangle(q, q + 1, q + row)
-            m.triangle(q + 1, q + row + 1, q + row)
+    for i in 0..n - 1 { for j in 0..12u64 {
+        let a = start + i * 12 + j
+        let b = start + i * 12 + (j + 1) % 12
+        m.triangle(a, b, b + 12)
+        m.triangle(a, b + 12, a + 12)
+    } }
+}
+
+priv fn coronaries() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for c in CORONARIES {
+        let path: Vec<bloodshot.V3> = []
+        for i in 0..=24u64 {
+            let u = i.to_f32() / 24.0
+            let w = 1.0 - u
+            let k = [w * w * w, 3.0 * w * w * u, 3.0 * w * u * u, u * u * u]
+            let x = k[0] * c[0] + k[1] * c[2] + k[2] * c[4] + k[3] * c[6]
+            let y = k[0] * c[1] + k[1] * c[3] + k[2] * c[5] + k[3] * c[7]
+            path.push(front(x + 0.012 * sin(19.0 * u + c[0] * 40.0), y).add(v(0.0, 0.0, 0.075)))
+        }
+        string(mut m, path.view_of(), c[8])
+    }
+    m
+}
+
+/// What is on the floor already: flat, with a round edge and no regular outline.
+priv fn pool() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    m.vertex(v(0.0, 0.045, 0.0), v(0.0, 1.0, 0.0), 0.0, 0.0)
+    for i in 0..96u64 {
+        let a = i.to_f32() * 0.0654498
+        let r = 1.05 + 0.10 * sin(3.0 * a + 0.7) + 0.07 * sin(5.0 * a + 2.0) + 0.035 * sin(11.0 * a)
+        let out = v(std.f32.cos(a), 0.0, sin(a))
+        for j in 0..7u64 {
+            let q = j.to_f32() / 6.0 * 1.5707963
+            let n = out.mul(sin(q)).add(v(0.0, std.f32.cos(q), 0.0)).unit()
+            m.vertex(out.mul(r - 0.09 + 0.09 * sin(q)).add(v(0.0, 0.045 * std.f32.cos(q), 0.0)), n, 0.0, 0.0)
+        }
+    }
+    for i in 0..96u64 {
+        let a = 1 + i * 7
+        let b = 1 + (i + 1) % 96 * 7
+        m.triangle(0, b, a)
+        for j in 0..6u64 {
+            m.triangle(a + j, b + j, b + j + 1)
+            m.triangle(a + j, b + j + 1, a + j + 1)
         }
     }
     m
 }
 
-priv fn p(r: f32, y: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, y) }
+// ---- What happens ----
 
-/// A red blood cell: a disc, thick at the rim and dented in the middle.
-priv fn cell() -> bloodshot.Mesh3D {
-    bloodshot.Mesh3D.lathe([
-        p(0.0, -0.028), p(0.045, -0.031), p(0.085, -0.043), p(0.12, -0.056), p(0.148, -0.058), p(0.172, -0.047), p(0.187, -0.026), p(0.192, 0.0)
-        p(0.187, 0.026), p(0.172, 0.047), p(0.148, 0.058), p(0.12, 0.056), p(0.085, 0.043), p(0.045, 0.031), p(0.0, 0.028)
-    ], 40)
+/// The push of a heartbeat at `at`: up fast, down slowly.
+priv fn thump(t: f32, at: f32) -> f32 {
+    let u = t - at
+    if u <= 0.0 || u > 1.4 { 0.0 } else { sin(clamp01(u / 0.12) * 1.5707963) * std.f32.exp(-4.2 * u) }
 }
 
-/// A lump of plaque.
-priv fn lump(seed: u64) -> bloodshot.Mesh3D {
-    let src = bloodshot.Mesh3D.icosphere(1.0, 4)
-    let k = h(seed, 3) * 6.0
-    let out = bloodshot.Mesh3D {}
-    let shape: Vec<bloodshot.V3> = []
-    for i in 0..src.positions.len() {
-        let q = src.positions[i]
-        let d = 1.0 + 0.16 * sin(3.1 * q.x + k) * cos(2.7 * q.y - k) + 0.10 * sin(6.3 * q.z + 2.0 * k) * sin(5.1 * q.x) + 0.05 * sin(13.0 * q.y + k) * sin(11.0 * q.z)
-        shape.push(q.mul(d))
-    }
-    for i in 0..shape.len() { out.vertex(shape[i], src.normals[i], 0.0, 0.0) }
-    for t in 0..src.indices.len() / 3 { out.triangle(src.indices[t * 3].to_u64(), src.indices[t * 3 + 1].to_u64(), src.indices[t * 3 + 2].to_u64()) }
-    out.creased_normals(180.0)
-}
-
-/// The push of each heartbeat: a bump that rises fast and lets go slowly.
 priv fn beat(t: f32) -> f32 {
-    let amount: f32 = 0.0
-    for at in [0.55f32, 1.55, 2.55, 3.55] {
-        let u = t - at
-        if u > 0.0 && u < 0.9 { amount += sin(clamp01(u / 0.14) * 1.5707963) * std.f32.exp(-4.5 * u) }
-    }
-    amount
+    let sum: f32 = 0.0
+    for at in [0.0f32, 0.9, 1.6, LOST, MEMORY, CPU, HOLDS, 12.9, TITLE, 14.9, 15.8, 16.7] { sum += thump(t, at) + 0.55 * thump(t, at + 0.24) }
+    sum
 }
 
-/// Seconds since the clog gave way.
-priv fn free(t: f32) -> f32 { if t > BURST { t - BURST } else { 0.0 } }
+priv fn tubes(t: f32) -> bool { t >= LOST && t < HOLDS }
 
-/// How far the blood has moved. Stuck at first, shoved a little by each beat; then it runs, and at the
-/// end it calms down behind the title.
-priv fn flow(t: f32) -> f32 {
-    let q = free(t)
-    let run = 9.0 * (q - 0.32 * (1.0 - std.f32.exp(-q / 0.32)))
-    if t > CUT { return 9.0 * (CUT - BURST - 0.32) + 3.2 * (t - CUT) }
-    0.05 * t + 0.16 * beat(t) + run
-}
+/// Where the shot that shows a number began.
+priv fn began(t: f32) -> f32 { if t < MEMORY { LOST } else if t < CPU { MEMORY } else { CPU } }
 
-priv fn eye_at(t: f32) -> f32 {
-    let q = free(t)
-    if t > CUT { return 34.0 + 0.9 * (t - CUT) }
-    0.2 + 0.56 * std.f32.min(t, BURST) + 5.4 * (q - 0.55 * (1.0 - std.f32.exp(-q / 0.55)))
+/// The frame of the liquid to show in frame `f` of the film.
+priv fn source(f: u64) -> u64 {
+    if f < 66 { 3000 + f } else if f < 180 { 2000 + f - 66 } else if f < 270 { 2200 + f - 180 } else if f < 360 { 2400 + f - 270 } else if f < 420 { 200 + f - 360 } else { 450 + f - 420 }
 }
 
 priv fn camera(t: f32) -> bloodshot.Camera3D {
-    let s = eye_at(t)
-    let kick = std.f32.exp(-5.0 * free(t)) * (if t > BURST { 1.0 } else { 0.0 })
-    let shake = 0.035 * kick
-    let eye = center(s).add(v(0.10 * sin(0.9 * t) + shake * sin(71.0 * t), 0.07 * sin(0.7 * t + 1.0) + shake * sin(57.0 * t + 1.0), 0.0))
-    let aim = center(s + 3.4)
-    let wide = 62.0 + 9.0 * smooth(free(t) / 1.2) - 3.0 * beat(t)
-    bloodshot.Camera3D { eye, target: aim, fov_y_deg: wide, focus_distance: 3.1, lens_radius: 0.022, roll_deg: 4.0 * sin(0.45 * t) }
+    if t < LOST {
+        // Close, and back with the first beat.
+        let u = 1.0 - std.f32.exp(-2.1 * t)
+        let kick = 0.04 * std.f32.exp(-5.0 * t) * sin(46.0 * t)
+        let eye = v(mix(-1.30, -1.60, u), mix(2.10, 1.65, u) + kick, mix(4.7, 6.6, u))
+        let aim = v(mix(-1.25, -1.55, u), mix(2.20, 1.72, u) + kick, 0.0)
+        return bloodshot.Camera3D { eye, target: aim, fov_y_deg: 38.0, focus_distance: eye.distance(v(0.0, 1.7, 0.4)), lens_radius: 0.03, roll_deg: mix(-2.5, 0.0, u) }
+    }
+    if tubes(t) {
+        // Slowly towards aorta, on the right.
+        let u = 1.0 - std.f32.exp(-0.9 * (t - began(t)))
+        let eye = v(mix(-0.35, 0.25, u), 1.45, mix(6.7, 6.2, u))
+        return bloodshot.Camera3D { eye, target: v(mix(-0.05, 0.10, u), 0.94, 0.0), fov_y_deg: 38.0, focus_distance: eye.distance(v(0.0, 0.8, 0.3)), lens_radius: 0.02 }
+    }
+    if t < TITLE {
+        // With the blood, from letter to letter.
+        let u = smooth((t - HOLDS) / (TITLE - HOLDS))
+        let eye = v(mix(-3.1, -1.5, u), mix(0.78, 0.90, u), mix(2.7, 4.6, u))
+        let aim = v(mix(-2.15, -0.65, u), mix(0.52, 0.42, u), 0.0)
+        return bloodshot.Camera3D { eye, target: aim, fov_y_deg: 38.0, focus_distance: eye.distance(v(aim.x, 0.6, 0.2)), lens_radius: 0.03 }
+    }
+    let u = 1.0 - std.f32.exp(-0.9 * (t - TITLE))
+    let eye = v(mix(-0.5, 0.0, u), 0.95, mix(6.0, 6.6, u))
+    bloodshot.Camera3D { eye, target: v(0.0, 0.36, 0.0), fov_y_deg: 38.0, focus_distance: eye.distance(v(0.0, 0.7, 0.3)), lens_radius: 0.02 }
 }
 
-@derive(Copy)
-pub struct Vein {
-    priv vessel: bloodshot.MeshId
-    priv cell: bloodshot.MeshId
-    priv lumps: [bloodshot.MeshId; 3]
+/// Where a point of the scene is on a picture of 960 by 540.
+priv fn seen(c: bloodshot.Camera3D, p: bloodshot.V3) -> (f32, f32) {
+    let ahead = c.target.sub(c.eye).unit()
+    let right = ahead.cross(v(0.0, 1.0, 0.0)).unit()
+    let up = right.cross(ahead)
+    let d = p.sub(c.eye)
+    let k = 270.0 / std.f32.tan(c.fov_y_deg * 0.5 * 0.01745329) / d.dot(ahead)
+    (480.0 + d.dot(right) * k, 270.0 - d.dot(up) * k)
+}
+
+pub struct Rig {
+    priv glass: Vec<bloodshot.MeshId>
+    /// The blood in each frame, from `first`, and the drops that are on their own.
+    priv first: u64
+    priv blood: Vec<Option<bloodshot.MeshId>>
+    priv spray: Vec<bloodshot.SphereCloud3D>
+    priv links: Vec<bloodshot.MeshId>
+    priv pipe: bloodshot.MeshId
+    priv pool: bloodshot.MeshId
+    priv tube: bloodshot.MeshId
+    /// The heart: its glass, its blood, and the arteries on it.
+    priv organ: Vec<bloodshot.MeshId>
+    priv column: bloodshot.MeshId
+    priv floor: bloodshot.MeshId
     priv panel: bloodshot.MeshId
-    priv layer: u32
     priv spp: u32
+    priv bounces: u32
 }
 
-priv fn cell_pose(i: u64, t: f32) -> Option<bloodshot.Transform3D> {
-    // They wait in a crowd that thickens towards the clog.
-    let start = CLOG - 0.75 - SPAN * std.f32.pow(h(i, 1), 1.55)
-    let speed = 0.72 + 0.56 * h(i, 2)
-    let s = start + flow(t) * (if free(t) > 0.0 { speed } else { 1.0 })
-    let cam = eye_at(t)
-    if free(t) > 0.0 || t > CUT {
-        while s > cam + SPAN - 3.0 { s -= SPAN }
-        while s < cam - 3.0 && t > CUT { s += SPAN }
+/// A cylinder along X, from the middle.
+priv fn along(m: bloodshot.Mesh3D) -> bloodshot.Mesh3D {
+    let out = bloodshot.Mesh3D {}
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        let n = m.normals[i]
+        out.vertex(v(p.y, -p.x, p.z), v(n.y, -n.x, n.z), 0.0, 0.0)
     }
-    if s < cam + 0.5 || s > LENGTH - 2.0 { return .None }
-    let a = 6.2831853 * h(i, 4) + 0.10 * sin(t + i.to_f32())
-    let r = 0.95 * std.f32.sqrt(h(i, 5))
-    // Leave the lens a little room, and a view of what is in the way.
-    let clear = if t > CUT { 0.30 } else { 0.56 - 0.26 * smooth(free(t) * 1.4) }
-    let close = 1.0 - smooth((s - cam - 0.9) / 3.2)
-    r = r + (clear + (1.0 - clear) * r - r) * std.f32.max(close, 0.35)
-    let axis = v(h(i, 6) - 0.5, h(i, 7) - 0.5, h(i, 8) - 0.5).unit()
-    let spin = 6.28 * h(i, 9) + (0.25 * t + 0.55 * flow(t)) * (h(i, 10) - 0.35)
-    let size = 0.86 + 0.34 * h(i, 11)
-    .Some(bloodshot.Transform3D.at(place(s, a, r)).rotated_about(axis, spin).scaled(size, size, size))
+    for t in 0..m.indices.len() / 3 { out.triangle(m.indices[t * 3].to_u64(), m.indices[t * 3 + 1].to_u64(), m.indices[t * 3 + 2].to_u64()) }
+    out
 }
 
-priv fn blob_pose(i: u64, t: f32) -> Option<bloodshot.Transform3D> {
-    let q = free(t)
-    let a = 6.2831853 * h(i, 21)
-    let r = 1.04 * std.f32.pow(h(i, 22), 0.42)
-    let size = 0.19 + 0.17 * h(i, 23)
-    let s = CLOG + 0.55 * (h(i, 24) - 0.5) + 0.05 * beat(t) * (1.0 - r * 0.6)
-    if q > 0.0 {
-        if q > 1.7 { return .None }
-        s += (9.0 + 9.0 * h(i, 25)) * q * (1.0 - 0.12 * q)
-        r = r * (1.0 - 0.35 * smooth(q * 1.5))
-        size = size * (1.0 - smooth((q - 0.35) / 1.3))
-    }
-    if size < 0.01 { return .None }
-    let axis = v(h(i, 26) - 0.5, h(i, 27) - 0.5, h(i, 28) - 0.5).unit()
-    .Some(bloodshot.Transform3D.at(place(s, a, r)).rotated_about(axis, 6.28 * h(i, 29) + 9.0 * q * (h(i, 30) - 0.5)).scaled(size, size * 0.86, size))
+priv fn glass() -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: v(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.46, transmission: 1.0, transparent_shadows: true, sigma_a: v(0.05, 0.10, 0.09) }
 }
 
-priv fn plate(k: Vein, mut s: bloodshot.Scene3D, t: f32, shutter: f32) {
-    let q = free(t)
-    let glow = 0.55 + 0.9 * beat(t) + 2.2 * smooth(q / 0.5)
-    let calm = if t > CUT { 0.6 } else { 1.0 }
-    let t2 = t + shutter
-    s.begin_shutter(camera(t), camera(t2), bloodshot.Trace3D {
-        spp: k.spp, bounces: 4, denoise_passes: 5, coverage_filter: 0.6, sample_key: .Some((t * 1000.0).to_u64())
-        environment: v(0.02, 0.003, 0.004), exposure: 1.0 * calm
-        fog: bloodshot.Fog { density: 0.085, start_m: 2.0, color: v(0.075 * glow, 0.004 * glow, 0.006 * glow), max_opacity: 0.97 }
+priv fn blood() -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: v(0.64, 0.006, 0.014), roughness: 0.30, clearcoat: 1.0, coat_roughness: 0.05 }
+}
+
+/// Blood that fills the pipe from `a` to `b`.
+priv fn full(k: Rig, mut s: bloodshot.Scene3D, a: f32, b: f32) {
+    s.instance(k.column, bloodshot.Transform3D { x: v(b - a, 0.0, 0.0), origin: v((a + b) * 0.5, PIPE, 0.0), ..bloodshot.Transform3D {} }, blood())
+}
+
+priv fn plate(k: Rig, mut s: bloodshot.Scene3D, t: f32, shutter: f32) {
+    let b = beat(t)
+    s.begin_shutter(camera(t), camera(t + shutter), bloodshot.Trace3D {
+        spp: k.spp, bounces: k.bounces, denoise_passes: 0, exposure: 1.45, coverage_filter: 0.5, sample_key: .Some((t * 1000.0).to_u64())
+        environment: v(0.0016, 0.0008, 0.0010)
     })
-    s.instance(k.vessel, bloodshot.Transform3D {}, bloodshot.Material3D {
-        albedo: v(0.42, 0.034, 0.034), roughness: 0.44, clearcoat: 0.8, coat_roughness: 0.17, coat_ior: 1.38, subsurface: 0.35, subsurface_radius: v(0.20, 0.03, 0.02)
-    })
-    let blood = bloodshot.Material3D { albedo: v(0.60, 0.022, 0.026), roughness: 0.36, clearcoat: 0.7, coat_roughness: 0.2, subsurface: 0.3, subsurface_radius: v(0.10, 0.01, 0.01) }
-    // One in eleven is pale, like a white cell.
-    let bright = bloodshot.Material3D { albedo: v(0.93, 0.86, 0.80), roughness: 0.3, clearcoat: 0.8, coat_roughness: 0.15 }
-    for i in 0..CELLS {
-        let .Some(open) = cell_pose(i, t) else { continue }
-        // A cell that wraps around during the exposure stays put instead of streaking.
-        let close = cell_pose(i, t2) ?? open
-        if close.origin.distance(open.origin) > 1.5 { close = open }
-        s.moving_instance_trs(k.cell, open, close, if i % 11 == 4 { bright } else { blood })
+    s.instance(k.floor, bloodshot.Transform3D.at(v(0.0, -0.03, 0.0)), bloodshot.Material3D { albedo: v(0.012, 0.009, 0.010), roughness: 0.19, clearcoat: 0.6, coat_roughness: 0.10 })
+    let f = (t * FPS + 0.5).to_u64()
+    if t < LOST {
+        // It draws together with each beat.
+        let pull = 1.0 - 0.055 * b
+        let place = bloodshot.Transform3D { x: v(pull, 0.0, 0.0), y: v(0.0, 1.0 - 0.03 * b, 0.0), z: v(0.0, 0.0, pull), origin: v(0.0, 1.78, 0.0) }
+        s.instance(k.organ[0], place, glass())
+        s.instance(k.organ[1], place, blood())
+        s.instance(k.organ[2], place, bloodshot.Material3D { albedo: v(0.30, 0.004, 0.010), roughness: 0.25, clearcoat: 1.0, coat_roughness: 0.05 })
+    } else if tubes(t) {
+        for i in 0..5u64 { s.instance(k.tube, bloodshot.Transform3D.at(v((i.to_f32() - 2.0) * 1.15, 1.02, 0.0)), glass()) }
+    } else {
+        for m in k.glass { s.instance(m, bloodshot.Transform3D {}, glass()) }
+        for m in k.links { s.instance(m, bloodshot.Transform3D {}, glass()) }
+        // The pipes: one from the machines, one to the cloud.
+        s.instance(k.pipe, bloodshot.Transform3D.at(v(LEFT - 5.99, PIPE, 0.0)), glass())
+        s.instance(k.pipe, bloodshot.Transform3D.at(v(RIGHT + 5.99, PIPE, 0.0)), glass())
+        full(k, mut s, LEFT - 11.0, -3.51)
+        if t >= TITLE { full(k, mut s, 3.16, RIGHT + 11.0) }
     }
-    let fat = bloodshot.Material3D { albedo: v(0.80, 0.60, 0.24), roughness: 0.46, clearcoat: 0.45, coat_roughness: 0.3, subsurface: 0.4, subsurface_radius: v(0.12, 0.08, 0.03) }
-    if t < CUT {
-        for i in 0..BLOBS {
-            let .Some(open) = blob_pose(i, t) else { continue }
-            s.moving_instance_trs(k.lumps[i % 3], open, blob_pose(i, t2) ?? open, fat)
-        }
+    if f >= k.first && f - k.first < k.blood.len() {
+        if k.blood[f - k.first] is .Some(m) { s.instance(m, bloodshot.Transform3D {}, blood()) }
+        s.sphere_cloud(k.spray[f - k.first], bloodshot.Transform3D {}, blood())
+        if t < LOST { s.instance(k.pool, bloodshot.Transform3D { x: v(0.8 + 0.12 * t, 0.0, 0.0), z: v(0.0, 0.0, 0.8 + 0.12 * t), origin: v(0.60, -0.03, 0.10), ..bloodshot.Transform3D {} }, blood()) }
     }
-    let cam = eye_at(t)
-    let near = 1.25 + 1.5 * smooth(q)
-    s.point_light(k.panel, bloodshot.PointLight3D { position: place(cam + 0.3, 2.1, 0.62), intensity: v(near, near * 0.80, near * 0.68), softening2: 0.02, radius: 0.12 })
-    // A cold lamp on the plaque, so that it reads as the thing in the way.
-    if q < 1.2 && t < CUT {
-        let on = (4.6 + 3.0 * beat(t)) * (1.0 - smooth((q - 0.4) / 0.8))
-        s.point_light(k.panel, bloodshot.PointLight3D { position: place(CLOG - 1.75 + 9.0 * q, 1.2, 0.55), intensity: v(on, on * 0.92, on * 0.74), softening2: 0.02, radius: 0.15 })
-    }
-    // The way out is bright, and shows once the clog is gone.
-    let far = 2.0 + 5.0 * beat(t) + 48.0 * smooth(q / 0.6)
-    s.point_light(k.panel, bloodshot.PointLight3D { position: center(cam + 8.0), intensity: v(far, far * 0.42, far * 0.30), softening2: 0.05, radius: 0.25 })
+
+    // Light. A large one in front for the blood, thin strips for the edges of the glass,
+    let key = 1.0 + 0.45 * b
+    s.diffuser(k.panel, v(-3.5, 5.2, 6.5), v(6.5, 0.0, 2.0), v(0.0, 2.6, -2.4), v(8.8 * key, 7.5 * key, 7.0 * key))
+    s.silk(k.panel, v(0.0, 4.4, -1.6), v(13.0, 0.0, 0.0), v(0.0, 0.0, 0.7), v(10.0, 8.6, 8.4))
+    if t >= LOST { s.silk(k.panel, v(-6.2, 1.8, -1.4), v(0.4, 0.0, 0.5), v(0.0, 4.0, 0.0), v(12.0, 2.0, 1.8)) }
+    s.silk(k.panel, v(6.4, 1.7, -1.2), v(0.7, 0.0, 0.7), v(0.0, 4.4, 0.0), v(4.0, 4.4, 5.2))
+    let glow = 1.0 + 0.5 * b
+    s.diffuser(k.panel, v(0.0, 0.5, -9.0), v(24.0, 0.0, 0.0), v(0.0, 5.4, 0.0), v(0.115 * glow, 0.006 * glow, 0.010 * glow))
 }
 
-priv fn white(a: f32) -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, a) }
+// ---- Words ----
 
-/// A centred line that rises into place, and leaves when it is told.
-priv fn line(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, text: str, size: f32, face: u8, y: f32, t: f32, from: f32, to: f32) {
-    let a = smooth((t - from) / 0.28) * (1.0 - smooth((t - to) / 0.25))
+priv fn white(a: f32) -> ui.Color { ui.Color.srgb(255u8, 246u8, 244u8, a) }
+
+/// How wide a text is with the font of this film, Noto Sans; the metrics are those of another.
+priv fn wide(style: bloodshot.TypeStyle, text: str) -> f32 { style.width(text) * if text.byte(text.len() - 1) == 66 { 1.0 } else if text.byte(0) < 58 && text.byte(0) > 47 { 0.92 } else { 1.055 } }
+
+/// A line around `x` that is there from `from` to `to`. `strong` is how white it is.
+priv fn line(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, text: str, size: f32, face: u8, x: f32, y: f32, strong: f32, t: f32, from: f32, to: f32) {
+    let a = strong * smooth((t - from) / 0.14) * (1.0 - smooth((t - to) / 0.10))
     if a <= 0.003 { return }
-    let style = bloodshot.TypeStyle.new(size, face, white(a)).tracking(-0.03)
-    stage.type_line(mut view, key, text, bloodshot.StyledTextSpec { x: 480.0 - style.width(text) * 0.5, y: y + 12.0 * (1.0 - smooth((t - from) / 0.42)), style })
+    let style = bloodshot.TypeStyle.new(size, face, white(a)).tracking(0.0)
+    stage.type_line(mut view, key, text, bloodshot.StyledTextSpec { x: x - wide(style, text) * 0.5, y: y + 8.0 * (1.0 - smooth((t - from) / 0.25)), style })
 }
 
-priv fn thousands(n: u64) -> str {
-    let k = n / 1000
-    if k == 0 { return "$n" }
-    let rest = n % 1000
-    let pad = if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }
-    "$k,$pad$rest"
-}
+priv const NAMES: [str; 5] = ["Node-RED", "eKuiper", "ThingsBoard", "Telegraf", "aorta"]
+/// The numbers, from `bench/results` as `bench/report.py` reads them.
+priv const SHOWN: [[str; 5]; 3] = [["68%", "37%", "0.47%", "0", "0"], ["175 MB", "69 MB", "114 MB", "201 MB", "6 MB"], ["12%", "7%", "29%", "6%", "1%"]]
 
-/// What it says over the dashboard, which is cut in between the flow and the title.
-priv fn caption(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: f32) {
-    line(mut view, mut stage, "c", "Dashboard included.", 40.0, ui.FACE_BOLD, 462.0, t, 0.3, 3.3)
+/// A title, what was done, and under each tube its number.
+priv fn numbers(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: f32, of: u64, title: str, note: str, from: f32, to: f32) {
+    if t < from || t >= to { return }
+    let b = ui.FACE_BOLD
+    line(mut view, mut stage, "h$of", title, 50.0, b, 480.0, 26.0, 1.0, t, from - 0.2, 99.0)
+    line(mut view, mut stage, "s$of", note, 20.0, ui.FACE_SEMIBOLD, 480.0, 88.0, 0.72, t, from + 0.1, 99.0)
+    let c = camera(t)
+    for i in 0..5u64 {
+        let (x, _) = seen(c, v((i.to_f32() - 2.0) * 1.15, 0.0, 0.36))
+        let me = i == 4
+        let grow = if me { 1.0 + 0.16 * thump(t, from + 1.15) } else { 1.0 }
+        line(mut view, mut stage, "v$of$i", SHOWN[of][i], (if me { 44.0 } else { 32.0 }) * grow, b, x, if me { 420.0 } else { 429.0 }, if me { 1.0 } else { 0.80 }, t, from + (if me { 1.0 } else { 0.55 }), 99.0)
+        line(mut view, mut stage, "w$of$i", NAMES[i], if me { 24.0 } else { 19.0 }, if me { b } else { ui.FACE_SEMIBOLD }, x, 476.0, if me { 1.0 } else { 0.62 }, t, from - 0.2, 99.0)
+    }
 }
 
 priv fn words(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: f32) {
     let b = ui.FACE_BOLD
     let m = ui.FACE_SEMIBOLD
-    line(mut view, mut stage, "a1", "Your IoT gateway", 60.0, b, 352.0, t, 0.35, 4.35)
-    line(mut view, mut stage, "a2", "has clogged arteries.", 60.0, b, 420.0, t, 1.45, 4.35)
-    if t > BURST + 0.35 && t < CUT {
-        // 800,000 a second is what the benchmark in the repository measured.
-        // By whole frames, or motion blur would smear the digits into each other.
-        let frame = (t * 30.0 + 0.5).floor() / 30.0
-        let u = clamp01((frame - BURST - 0.35) / 1.5)
-        let n = 800_000.0 * (1.0 - std.f32.pow(1.0 - u, 3.0))
-        let shown: u64 = if u >= 1.0 { 800_000 } else { n.to_u64() }
-        line(mut view, mut stage, "n", thousands(shown), 118.0, b, 176.0, t, BURST + 0.35, 7.55)
-        line(mut view, mut stage, "n2", "readings a second, on one CPU core", 27.0, m, 319.0, t, BURST + 0.7, 7.55)
-        line(mut view, mut stage, "in", "MQTT, Modbus and OPC UA in.", 46.0, b, 206.0, t, 7.85, CUT - 0.25)
-        line(mut view, mut stage, "out", "Any cloud out.", 46.0, b, 262.0, t, 8.75, CUT - 0.25)
-    }
-    if t >= CUT {
-        line(mut view, mut stage, "t", "aorta", 150.0, b, 142.0, t, CUT + 0.25, 99.0)
-        line(mut view, mut stage, "t2", "An IoT gateway written in Blood", 31.0, m, 312.0, t, CUT + 0.7, 99.0)
-        line(mut view, mut stage, "t3", "github.com/AdelFetner/aorta", 21.0, ui.FACE_MEDIUM, 372.0, t, CUT + 1.15, 99.0)
-    }
+    line(mut view, mut stage, "a", "Your IoT gateway", 50.0, b, 262.0, 208.0, 1.0, t, -1.0, LOST - 0.1)
+    line(mut view, mut stage, "b", "is bleeding.", 50.0, b, 262.0, 268.0, 1.0, t, 0.35, LOST - 0.1)
+    numbers(mut view, mut stage, t, 0, "Blood test: data lost", "when the internet goes down and the gateway crashes", LOST, MEMORY)
+    numbers(mut view, mut stage, t, 1, "Blood test: memory", "the most they used, at 1,000 readings a second", MEMORY, CPU)
+    numbers(mut view, mut stage, t, 2, "Blood test: CPU", "of one core, at 1,000 readings a second", CPU, HOLDS)
+    line(mut view, mut stage, "c", "This one doesn't bleed.", 66.0, b, 480.0, 400.0, 1.0, t, HOLDS, TITLE - 0.1)
+    line(mut view, mut stage, "t", "The main artery between your machines and your cloud.", 30.0, b, 480.0, 404.0, 1.0, t, TITLE + 0.25, 99.0)
+    line(mut view, mut stage, "u", "An IoT gateway written in Blood.  github.com/AdelFetner/aorta", 20.0, m, 480.0, 454.0, 0.85, t, TITLE + 0.6, 99.0)
 }
 
-impl bloodshot.Painter for Vein {
-    fn draw(k: Vein, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+impl bloodshot.Painter for Rig {
+    fn draw(k: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
         v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
             let t = bloodshot.secs(sample.t_ns)
-            if k.layer == 1 { words(mut v, mut stage, t) } else if k.layer == 2 { caption(mut v, mut stage, t) } else {
-                plate(k, mut stage.scene3d, t, stage.shutter_s)
-                stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.06, bloom_threshold: 1.0, bloom_intensity: 0.10, bloom_radius_px: 22.0, vignette: 0.30 })
-            }
+            plate(k, mut stage.scene3d, t, stage.shutter_s)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.05, bloom_threshold: 1.0, bloom_intensity: 0.12, star_intensity: 0.0, bloom_radius_px: 26.0, vignette: 0.22, grain: 0.0 })
+            words(mut v, mut stage, t)
         }
     }
 }
 
 @derive(Copy)
-priv struct Settings { layer: u32, spp: u32 }
+priv struct Settings { spp: u32, bounces: u32, from: u64, to: u64 }
 
 priv fn controls(mut p: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
-    let layer = p.float(bloodshot.FloatParam { name: "layer", domain: .Look, initial: 0.0, min: 0.0, max: 2.0, help: "0 for the plate, 1 for the type, 2 for the words over the dashboard" })?
-    let spp = p.float(bloodshot.FloatParam { name: "spp", domain: .Look, initial: 16.0, min: 1.0, max: 256.0, help: "Paths per pixel" })?
-    Settings { layer: layer.round().to_u32(), spp: spp.to_u32() }
+    let spp = p.float(bloodshot.FloatParam { name: "spp", domain: .Look, initial: 32.0, min: 1.0, max: 512.0, help: "Paths per pixel" })?
+    let bounces = p.float(bloodshot.FloatParam { name: "bounces", domain: .Look, initial: 8.0, min: 1.0, max: 16.0, help: "Turns a path may take" })?
+    let from = p.float(bloodshot.FloatParam { name: "from", domain: .Look, initial: 0.0, min: 0.0, max: 528.0, help: "The first frame to read the blood of" })?
+    let to = p.float(bloodshot.FloatParam { name: "to", domain: .Look, initial: 528.0, min: 0.0, max: 528.0, help: "The frame to stop reading at" })?
+    Settings { spp: spp.to_u32(), bounces: bounces.to_u32(), from: from.to_u64(), to: to.to_u64() }
 }
 
-priv fn film(s: Settings) -> bloodshot.Scene<Vein> fails { bloodshot.Error } {
+priv fn film(s: Settings) -> bloodshot.Scene<Rig> needs { std.sys.Fs } fails { bloodshot.Error } {
     let g = bloodshot.Geometry3D {}
-    let rig = Vein {
-        vessel: g.add(vessel()), cell: g.add(cell()), lumps: [g.add(lump(1)), g.add(lump(2)), g.add(lump(3))]
-        panel: g.add(bloodshot.Mesh3D.panel()), layer: s.layer, spp: s.spp
+    let word = letters()?
+    let shells: Vec<bloodshot.MeshId> = []
+    for l in word { shells.push(g.add(shell(l))) }
+    // A pipe between each two letters.
+    let links: Vec<bloodshot.MeshId> = []
+    for (a, b) in [(-1.76f32, -1.55f32), (-0.27, -0.07), (0.28, 1.01), (1.39, 1.76)] {
+        let m = along(bloodshot.Mesh3D.cylinder(BORE, b - a, 48, true))
+        for i in 0..m.positions.len() { m.positions[i] = m.positions[i].add(v((a + b) * 0.5, PIPE, 0.0)) }
+        links.push(g.add(move m))
+    }
+    let levels: Vec<Option<bloodshot.MeshId>> = []
+    let spray: Vec<bloodshot.SphereCloud3D> = []
+    for f in s.from..s.to {
+        let n = source(f)
+        let (m, d) = liquid(mut g, "$DIR/s$n.bin")?
+        levels.push(m)
+        spray.push(move d)
+    }
+    let ground = bloodshot.Mesh3D {}
+    ground.push_quad([v(-40.0, 0.0, 20.0), v(40.0, 0.0, 20.0), v(40.0, 0.0, -30.0), v(-40.0, 0.0, -30.0)], bloodshot.UV3D { u: 0.0, v: 0.0 }, bloodshot.UV3D { u: 1.0, v: 1.0 })
+    let rig = Rig {
+        glass: move shells, first: s.from, blood: move levels, spray: move spray, links: move links
+        organ: if s.from < 66 { [g.add(organ(0.07)?), g.add(organ(0.0)?), g.add(coronaries())] } else { [] }
+        pool: g.add(pool()), tube: g.add(bloodshot.Mesh3D.cylinder(0.37, 2.04, 96, true))
+        pipe: g.add(along(bloodshot.Mesh3D.cylinder(BORE, 12.0, 48, true)))
+        column: g.add(along(bloodshot.Mesh3D.cylinder(BORE - 0.057, 1.0, 64, true))), floor: g.add(ground), panel: g.add(bloodshot.Mesh3D.panel()), spp: s.spp, bounces: s.bounces
     }
     let seq = bloodshot.Seq.new()
-    let _ = seq.beat("Clogged")
-    seq.seek(bloodshot.ms((BURST * 1000.0).to_u64()))
-    let _ = seq.beat("Burst")
-    seq.seek(bloodshot.ms((CUT * 1000.0).to_u64()))
-    let _ = seq.beat("Title")
-    seq.seek(bloodshot.ms((END * 1000.0).to_u64()))
-    bloodshot.Scene<Vein> {
+    for (name, at) in [("Hook", LOST), ("Data", MEMORY), ("Memory", CPU), ("CPU", HOLDS), ("Holds", TITLE), ("Title", END)] {
+        let _ = seq.beat(name)
+        seq.seek(bloodshot.ms((at * 1000.0).to_u64()))
+    }
+    bloodshot.Scene<Rig> {
         title: "aorta", duration_ns: bloodshot.ms((END * 1000.0).to_u64()), rig: move rig, geometry: move g
         spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(30), ..bloodshot.CanvasSpec.hd1080p60() }
-        tl: seq.compile_timeline()?, audio: [], cuts: [bloodshot.ms((CUT * 1000.0).to_u64())]
+        tl: seq.compile_timeline()?, audio: []
+        cuts: [bloodshot.ms((LOST * 1000.0).to_u64()), bloodshot.ms((MEMORY * 1000.0).to_u64()), bloodshot.ms((CPU * 1000.0).to_u64()), bloodshot.ms((HOLDS * 1000.0).to_u64()), bloodshot.ms((TITLE * 1000.0).to_u64())]
     }
 }
 
-priv fn bind(mut p: bloodshot.FilmParams) -> Result<Settings, bloodshot.Error> { try { .Ok(controls(mut p)?) } catch { e => .Err(e) } }
-priv fn build(s: Settings) -> Result<bloodshot.Scene<Vein>, bloodshot.Error> { try { .Ok(film(s)?) } catch { e => .Err(e) } }
-
 pub fn main() -> u8 {
-    provide { bloodshot.FilmHost } { bloodshot.run_parametric_cli(std.os.args(), bind, build) }
+    provide { bloodshot.FilmHost } {
+        let p = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            p.apply_cli_overrides()?
+            let s = controls(mut p)?
+            let .Some(o) = p.finish()? else { return 0 }
+            bloodshot.run_scene_cli(film(s)?, o)
+        } catch {
+            bloodshot.Error { detail, .. } => {
+                std.sys.Stdio.eprintln("aorta: $detail")
+                1
+            }
+        }
+    }
 }
