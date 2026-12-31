@@ -1159,7 +1159,7 @@ pub fn Client.command(mut c: Client, payload: [u8]) needs { aorta.uacrypt.Native
         let cur = std.json.Cursor.new(payload.trim_ascii())
         while cur.next_field()? is .Some(f) {
             let at = c.cfg.nodes.len()
-            for i in 0..c.cfg.nodes.len() { if c.cfg.nodes[i].write && f.key_raw.eq(c.cfg.nodes[i].name) { at = i } }
+            for i in 0..c.cfg.nodes.len() { if c.cfg.nodes[i].write && f.key_eq(c.cfg.nodes[i].name) { at = i } }
             let name = std.text.from_utf8_lossy(f.key_raw)
             if at == c.cfg.nodes.len() { report(mut c, name, .Some("there is nothing to write by that name")); continue }
             if !(c.state is .Up) || c.pending.len() >= 256 { report(mut c, name, .Some("the server is away or busy")); continue }

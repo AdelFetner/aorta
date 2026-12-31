@@ -267,14 +267,11 @@ priv fn uplink(s: Section) -> aorta.uplink.Config needs { std.sys.Env } fails { 
     for c in std.bytes.of_str(u.path) { if c <= 32 || c >= 127 { bad<()>("${s.name}: the url has a character that must be written as %XX")? } }
     let host = rest[..slash].clone()
     if host.contains("@") { bad<()>("${s.name}: put the login in user and password, not in the url")? }
-    let colon = host.find(":") ?? host.len()
-    if colon < host.len() {
-        let port = std.num.parse_u64(host[colon + 1..]) ?? 0
-        if port == 0 || port > 65535 { bad<()>("${s.name}: the url has a bad port")? }
-        u.port = port.to_u16()
-    }
-    u.host = host[..colon].clone()
-    if u.host.is_empty() { bad<()>("${s.name}: the url has no host")? }
+    let (name, port) = place(host, u.port)
+    if name.is_empty() { bad<()>("${s.name}: the url has no host")? }
+    if port == 0 { bad<()>("${s.name}: the url has a bad port")? }
+    u.port = port
+    u.host = move name
 
     let format = s.text("format", "json")?
     u.format = match format {
@@ -318,10 +315,32 @@ priv fn uplink(s: Section) -> aorta.uplink.Config needs { std.sys.Env } fails { 
         let arrow = c.find("->") ?? c.len()
         let filter = c[..arrow].trim()
         let topic = if arrow < c.len() { c[arrow + 2..].trim() } else { "" }
+        no_wildcards(s, "commands", topic)?
         if !aorta.mqtt.valid_filter(filter) { bad<()>("${s.name}: \"$filter\" is not a valid topic filter")? }
         u.commands.push(aorta.uplink.Command { filter: move filter, topic: template(s, "commands", topic)? })
     }
     u
+}
+
+/// A host and maybe a port: `h`, `h:1883`, `[::1]` or `[::1]:1883`. A port of 0 means a bad one.
+priv fn place(text: str, usual: u16) -> (str, u16) {
+    let from: u64 = 0
+    let end = text.find(":") ?? text.len()
+    let rest = end
+    if text.starts_with("[") {
+        from = 1
+        end = text.find("]") ?? return ("", 0)
+        rest = end + 1
+    }
+    let name = text[from..end].clone()
+    if rest == text.len() { return (name, usual) }
+    let port = if text[rest..rest + 1] == ":" { std.num.parse_u64(text[rest + 1..]) ?? 0 } else { 0 }
+    (name, if port > 65_535 { 0 } else { port.to_u16() })
+}
+
+/// A topic for a cloud has no wildcards. With one, the server would refuse every reading.
+priv fn no_wildcards(s: Section, key: str, text: str) fails { BadConfig } {
+    if text.contains("+") || text.contains("#") { bad<()>("${s.name}: $key cannot have + or # in \"$text\"; use {topic} for the whole topic, or {1}, {2}... for its levels")? }
 }
 
 priv fn template(s: Section, key: str, text: str) -> aorta.route.Template fails { BadConfig } {
@@ -350,6 +369,7 @@ priv fn route(s: Section, uplinks: [aorta.uplink.Config]) -> Rule needs { std.sy
     let is_mqtt = uplinks[k].proto is .Mqtt
     let format = uplinks[k].format
     let usual = if !is_mqtt { "" } else if format is .ThingsBoard { "v1/gateway/telemetry" } else { "{topic}" }
+    if is_mqtt { no_wildcards(s, "topic", s.text("topic", usual)?)? }
     let topic = template(s, "topic", s.text("topic", usual)?)?
     if is_mqtt && topic.is_empty() { bad<()>("${s.name}: topic cannot be empty for an MQTT uplink")? }
     let r = aorta.route.Route {
@@ -419,13 +439,12 @@ priv fn opcua(s: Section) -> aorta.opcua.Config needs { std.sys.Env } fails { Ba
     if !url.starts_with("opc.tcp://") { bad<()>("${s.name}: url must start with opc.tcp://")? }
     let rest = url[10..].clone()
     let host = rest[..rest.find("/") ?? rest.len()].clone()
-    let colon = host.find(":") ?? host.len()
-    let port = if colon < host.len() { std.num.parse_u64(host[colon + 1..]) ?? 0 } else { 4840 }
-    if port == 0 || port > 65535 || colon == 0 { bad<()>("${s.name}: the url has a bad host or port")? }
+    let (where, port) = place(host, 4840)
+    if port == 0 || where.is_empty() { bad<()>("${s.name}: the url has a bad host or port")? }
     let topic = s.text("topic", "opcua/$name")?
     if !aorta.mqtt.valid_topic(topic) { bad<()>("${s.name}: topic is not a valid topic")? }
     let o = aorta.opcua.Config {
-        name: move name, host: host[..colon].clone(), port: port.to_u16(), url: move url, topic: move topic
+        name: move name, host: move where, port, url: move url, topic: move topic
         user: s.text("user", "")?, password: s.text("password", "")?
         every_ms: s.number("every_ms", 1000, 10, 3_600_000)?, timeout_ms: s.number("timeout_ms", 10_000, 100, 600_000)?, nodes: []
     }
@@ -472,11 +491,10 @@ priv fn modbus(s: Section) -> aorta.modbus.Config needs { std.sys.Env, aorta.ser
     if path.is_empty() {
         for k in ["baud", "parity", "stop_bits"] { if s.has(k) { bad<()>("${s.name}: $k only makes sense with serial")? } }
         let address = s.required("address")?
-        let colon = address.find(":") ?? address.len()
-        let port = if colon < address.len() { std.num.parse_u64(address[colon + 1..]) ?? 0 } else { 502 }
-        if port == 0 || port > 65535 || colon == 0 { bad<()>("${s.name}: address must be a host and maybe a port, such as \"192.168.1.10:502\"")? }
-        m.host = address[..colon].clone()
-        m.port = port.to_u16()
+        let (where, port) = place(address, 502)
+        if port == 0 || where.is_empty() { bad<()>("${s.name}: address must be a host and maybe a port, such as \"192.168.1.10:502\"")? }
+        m.host = move where
+        m.port = port
         m.rtu = match s.text("framing", "tcp")? {
             "tcp" => false
             "rtu" => true

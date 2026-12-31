@@ -552,7 +552,7 @@ pub fn Device.command(mut d: Device, topic: [u8], payload: [u8]) {
         while c.next_field()? is .Some(f) {
             let known = false
             for p in d.cfg.points {
-                if !p.write || !f.key_raw.eq(p.name) || (split && p.unit != unit) { continue }
+                if !p.write || !f.key_eq(p.name) || (split && p.unit != unit) { continue }
                 known = true
                 if d.state is .Up && d.queue.len() < MAX_WRITES {
                     match encode(p, f.value) {

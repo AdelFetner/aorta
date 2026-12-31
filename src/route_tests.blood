@@ -60,7 +60,7 @@ test "bare values and plain text" {
 
 test "an array is many readings" {
     let r = route(.Influx, "", "{1}", NO_FIELDS)?
-    assert run(r, "k", r#"[{"a":1},{"a":2},7]"#) == "|k|readings,device=k a=1 1700000000000000000 |k|readings,device=k a=2 1700000000000000000"
+    assert run(r, "k", r#"[{"a":1},{"a":2},7]"#) == "|k|readings,device=k a=1 1700000000000000000 |k|readings,device=k a=2 1700000000000000000 |k|readings,device=k value=7 1700000000000000000"
 }
 
 test "line protocol escapes names and text, and skips what it cannot say" {
@@ -109,4 +109,19 @@ test "output is always valid JSON" (seed: u64, mut t: std.Tape) {
         if !(shaped(x.body) ?? false) { good = false }
     }
     assert good
+}
+
+test "names with JSON escapes are the same names" {
+    let r = route(.Json, "t", "d", ["température as t"])?
+    assert run(r, "x", "{\"temp\\u00e9rature\":22}").contains("\"values\":{\"t\":22}")
+    let all = route(.Influx, "t", "d", [])?
+    assert run(all, "x", "{\"temp\\u00e9rature\":22}").contains("température=22")
+}
+
+test "an array of plain values, and nothing at all" {
+    let r = route(.Json, "t", "d", [])?
+    let said = run(r, "x", "[21.5, 22]")
+    assert said.contains("{\"value\":21.5}") && said.contains("{\"value\":22}")
+    let i = route(.Influx, "t", "d", [])?
+    assert run(i, "x", "null") == "" && run(i, "x", "[null, {}]") == ""
 }

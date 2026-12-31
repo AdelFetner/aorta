@@ -39,7 +39,7 @@ pub fn Machine.line(m: Machine) -> aorta.modbus.Serial { if m.is_modbus() { m.mo
 /// Where it is, for people.
 pub fn Machine.place(m: Machine) -> str {
     let line = m.line()
-    if line.path.is_empty() { "${m.host()}:${m.port()}" } else { line.path.clone() }
+    if line.path.is_empty() { aorta.uplink.written(m.host(), m.port()) } else { line.path.clone() }
 }
 
 pub fn Machine.state(m: Machine) -> aorta.uplink.State { if m.is_modbus() { m.modbus[0].state } else { m.opcua[0].state } }

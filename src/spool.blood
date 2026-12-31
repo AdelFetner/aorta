@@ -23,6 +23,10 @@ priv const SMALL: u64 = 1_048_576
 priv const CHUNK: u64 = 1_048_576
 priv const EIO: i32 = 5
 
+/// How large a segment gets. They are dropped whole when the queue is full, so a small queue has
+/// small ones.
+priv fn segment(o: Options) -> u64 { std.num.max<u64>(std.num.min<u64>(SEGMENT, o.max_bytes / 16), 65_536) }
+
 @derive(Copy, Eq, Show)
 priv struct Seg {
     from: u64
@@ -175,6 +179,24 @@ priv fn whole(d: [u8], at: u64) -> bool {
     names <= n && checksum(d[at..at + HEAD + n]) == std.bytes.load_u32_le(d, at + 4)
 }
 
+/// How many unconfirmed readings a directory holds. Changes nothing there, whoever it belongs to.
+pub fn waiting(dir: str) -> u64 needs { std.sys.Fs } {
+    let cursor = read_cursor(dir)
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.ends_with(".log") || e.name.len() != 24 { continue }
+        let named: Option<u64> = try std.num.parse_u64(e.name[..20])
+        let .Some(from) = named else { continue }
+        let data = std.sys.Fs.read(std.path.join(dir, e.name)) ?? []
+        let at: u64 = 0
+        while whole(data, at) {
+            if from + at >= cursor { n += 1 }
+            at += HEAD + length(data, at)
+        }
+    }
+    n
+}
+
 /// The confirmed offset and its checksum, overwritten in place.
 priv fn read_cursor(dir: str) -> u64 needs { std.sys.Fs } {
     let b = std.sys.Fs.read("$dir/cursor") ?? []
@@ -274,7 +296,7 @@ priv fn write_out(mut l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
         defer std.sys.Fs.close_quiet(move last)
         std.sys.Fs.truncate(last, l.segs[n - 1].to - l.segs[n - 1].from)?
     }
-    if n == 0 || l.segs[n - 1].to != l.written || l.segs[n - 1].to - l.segs[n - 1].from >= SEGMENT {
+    if n == 0 || l.segs[n - 1].to != l.written || l.segs[n - 1].to - l.segs[n - 1].from >= segment(l.o) {
         l.segs.push(Seg { from: l.written, to: l.written, held: 0 })
         l.unnamed = true
     }

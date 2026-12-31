@@ -37,7 +37,7 @@ test "secrets come from the environment" {
 test "mistakes are named" {
     provide { std.sys.Env.Test, aorta.serial.Port } {
         let up = "[[uplink]]\nname=\"c\"\nurl=\"mqtt://h\"\n"
-        let cases: [(str, str); 24] = [
+        let cases: [(str, str); 28] = [
             ("[[modbus]]\nname=\"m\"\naddress=\"h\"", "nothing to read")
             ("[[modbus]]\nname=\"m\"\nserial=\"/dev/x\"\nbaud=1", "baud must be")
             ("[[modbus]]\nname=\"m\"\naddress=\"h\"\nbaud=9600", "baud only makes sense")
@@ -62,6 +62,10 @@ test "mistakes are named" {
             ("$up[[route]]\nfrom=\"a/#/b\"\nto=\"c\"", "valid topic filter")
             ("$up[[route]]\nfrom=\"a\"\nto=\"d\"", "no [[uplink]] called \"d\"")
             ("$up[[route]]\nfrom=\"a\"\nto=\"c\"\ntopic=\"{x}\"", "bad placeholder")
+            ("$up[[route]]\nfrom=\"a/#\"\nto=\"c\"\ntopic=\"a/#\"", "topic cannot have + or #")
+            ("[[uplink]]\nname=\"c\"\nurl=\"mqtt://[::1\"", "no host")
+            ("[[uplink]]\nname=\"c\"\nurl=\"mqtt://[::1]x\"", "bad port")
+            ("[[modbus]]\nname=\"m\"\naddress=\"h\"\n[[modbus.read]]\nname=\"r\"\naddress=1\n[[modbus.read]]\nname=\"r\"\naddress=2", "two reads called \"r\"")
         ]
         for (text, want) in cases {
             let got = why(text)
@@ -69,4 +73,10 @@ test "mistakes are named" {
             assert got.contains(want)
         }
     }
+}
+
+test "hosts and ports, IPv6 included" {
+    let cases: [(str, str, u16); 6] = [("h", "h", 9), ("h:1", "h", 1), ("[::1]", "::1", 9), ("[fe80::1]:77", "fe80::1", 77), ("h:x", "h", 0), ("h:70000", "h", 0)]
+    for (text, host, port) in cases { assert place(text, 9) == (host.clone(), port) }
+    assert aorta.uplink.written("::1", 5) == "[::1]:5" && aorta.uplink.written("h", 5) == "h:5"
 }
