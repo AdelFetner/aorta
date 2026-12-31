@@ -114,6 +114,8 @@ pub struct Uplink {
     priv limit: u64 = 1
     /// The largest message the server takes, names included.
     priv max_message: u64 = std.u64.MAX
+    /// Readings before this were queued under an earlier configuration, maybe for another protocol.
+    priv inherited: u64 = 0
     /// When something was last confirmed.
     priv progress_ms: u64 = 0
     /// Where the log stood when a connection ended with messages unconfirmed, and how many times in a
@@ -158,8 +160,9 @@ pub struct Uplink {
 
 pub fn Uplink.new(move cfg: Config, move log: aorta.spool.Log) -> Uplink {
     let limit = cfg.batch
+    let inherited = log.end_at()
     Uplink {
-        cfg: move cfg, log: move log, limit
+        cfg: move cfg, log: move log, limit, inherited
         rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), inflight: std.VecDeque.new()
         stage: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), topic: std.bytes.Bytes.new()
     }
@@ -526,7 +529,7 @@ pub fn Uplink.fill(mut u: Uplink, now: u64) needs { std.sys.Fs } {
         let count = gather(mut u)
         if count == 0 { break }
         let to = u.log.next
-        if u.cfg.proto is .Mqtt && !aorta.mqtt.fits_topic(u.topic) {
+        if u.last_from < u.inherited && u.cfg.proto is .Mqtt && !aorta.mqtt.fits_topic(u.topic) {
             // Queued for a server of another kind, before the configuration changed. This one would
             // hang up over it.
             if trial {

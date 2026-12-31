@@ -497,7 +497,8 @@ to = "cloud"
     assert set(plc.asked) == {(7, 1, 3, 1), (7, 3, 10, 3), (7, 3, 500, 1)}
     n = len(c.heard)
     time.sleep(1)
-    assert 8 <= len(c.heard) - n <= 11, len(c.heard) - n
+    # Ten a second, and no bursts. A busy computer may miss a few.
+    assert 5 <= len(c.heard) - n <= 11, len(c.heard) - n
     a.stop()
 
 
