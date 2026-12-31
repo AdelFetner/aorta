@@ -14,7 +14,7 @@ one() { # name, triple, cpu, strip
     BLOOD_CPU=$3 blood build aorta.main --target "$2" -o "$dir/aorta"
     "$4" "$dir/aorta"
     cp -r README.md examples docs/config.md packaging/aorta.service "$dir"
-    [ ! -e LICENSE ] || cp LICENSE "$dir"
+    cp LICENSE THIRD-PARTY-NOTICES.txt "$dir"
     rm -rf "$dir/examples/__pycache__"
     # The same files give the same archive.
     tar -C dist --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - "aorta-$version-$1" | gzip -9n > "$dir.tar.gz"

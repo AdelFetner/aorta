@@ -9,6 +9,7 @@ RUN mkdir -p /out/data && tar -xzf /aorta-*-linux-$(echo $TARGETARCH | sed s/amd
 FROM gcr.io/distroless/base-debian12:nonroot
 COPY --from=unpack /out/aorta /usr/local/bin/aorta
 COPY --from=unpack /out/examples/docker.toml /etc/aorta/aorta.toml
+COPY --from=unpack /out/LICENSE /out/THIRD-PARTY-NOTICES.txt /usr/share/doc/aorta/
 COPY --from=unpack --chown=nonroot /out/data /data
 VOLUME /data
 EXPOSE 1883 8080 5683/udp

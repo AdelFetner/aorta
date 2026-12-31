@@ -37,7 +37,7 @@ The most each one used during those tests, at 1,000 readings a second, with its 
 
 | | While all is well | Most, during the outage |
 |---|---:|---:|
-| **aorta** | **5 MB** | **9 MB** |
+| **aorta** | **4 MB** | **6 MB** |
 | Telegraf | 176 MB | 201 MB |
 | Node-RED | 156 MB | 175 MB |
 | eKuiper | 53 MB | 69 MB |
@@ -53,7 +53,7 @@ Fifty devices, QoS 0, four seconds at each rate, gateway on two cores and load o
 
 | | Keeps up with | p99 latency at 10,000/s | CPU at 10,000/s |
 |---|---:|---:|---:|
-| **aorta** | **800,000+/s** | **0.5 ms** | **7% of a core** |
+| **aorta** | **800,000+/s** | **0.6 ms** | **8% of a core** |
 | Telegraf | 50,000/s | 100.5 ms | 50% of a core |
 | Node-RED | 40,000/s | 36.7 ms | 45% of a core |
 | eKuiper | 40,000/s | 2.6 ms | 61% of a core |

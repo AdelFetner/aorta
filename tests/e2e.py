@@ -623,6 +623,15 @@ class OpcServer:
         self.do(self.s.stop())
 
 
+    def add(self, name, value):
+        """A node that was not there from the start."""
+        import asyncua
+
+        async def go():
+            await self.s.nodes.objects.add_variable_with_id(asyncua.ua.NodeId(f"Oven.{name}", self.ns), asyncua.ua.QualifiedName(name, self.ns), asyncua.ua.Variant(value, asyncua.ua.VariantType.Int64))
+        self.do(go())
+
+
 def opc_conf(port, extra=""):
     reads = "".join(f'[[opcua.read]]\nname = "{n.lower()}"\nnode = "ns=2;s=Oven.{n}"\nwrite = true\n' for n in ("Temp", "Count", "Label", "Fixed", "Nope"))
     return f'''
@@ -664,6 +673,28 @@ def test_opcua(tmp):
     assert until(lambda: len(now()) > n, 15), c.heard[-3:]
     a.stop()
     s2.stop()
+
+
+def test_opcua_node_that_comes_later(tmp):
+    if not importlib.util.find_spec("asyncua"):
+        return "skipped, for want of pip install asyncua"
+    port = free_port()
+    s = OpcServer(port)
+    web = free_port()
+    a = Aorta(tmp, f'''[http]
+listen = "127.0.0.1:{web}"
+{opc_conf(port)}''')
+    c = Client(a.port, "local")
+    c.subscribe("opcua/oven")
+    assert until(lambda: b"cannot watch nope" in http(web, "GET", "/health")[1].encode())
+    s.add("Nope", 42)
+    assert until(lambda: any(json.loads(m).get("nope") == 42 for _, m in c.heard), 15)
+    # The error goes with it, and the other nodes are still watched.
+    assert "cannot watch" not in http(web, "GET", "/health")[1]
+    s.set("Temp", 99.0)
+    assert until(lambda: any(json.loads(m).get("temp") == 99.0 for _, m in c.heard))
+    a.stop()
+    s.stop()
 
 
 def test_opcua_login(tmp):

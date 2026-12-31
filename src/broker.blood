@@ -329,6 +329,8 @@ pub struct Broker {
     priv retained_bytes: u64 = 0
     /// No retained message expires before this.
     priv retained_stale_at: u64 = NEVER
+    /// What connections read into. See [[Broker.lend]].
+    priv spare: std.bytes.Bytes
     priv hits: Vec<aorta.trie.Target>
     priv props: std.bytes.Bytes
     priv anon_seq: u64
@@ -347,7 +349,7 @@ pub fn Broker.new(key: std.crypto.SipKey, move limits: Limits, move users: Vec<U
         cache: std.SecureMap.with_key<Vec<u8>, Vec<aorta.trie.Target>>(key)
         retained: std.SecureMap.with_key<Vec<u8>, Kept>(key)
         latest: std.SecureMap.with_key<Vec<u8>, Latest>(key), known: std.SecureMap.with_key<Vec<u8>, bool>(key), group_ids: std.SecureMap.with_key<Vec<u8>, u32>(key), ids: std.bytes.Bytes.new()
-        replaying: std.VecDeque.new(), hits: [], props: std.bytes.Bytes.new(), anon_seq: 0
+        spare: std.bytes.Bytes.new(), replaying: std.VecDeque.new(), hits: [], props: std.bytes.Bytes.new(), anon_seq: 0
     }
 }
 
@@ -436,24 +438,7 @@ pub fn Broker.open(mut b: Broker, now: u64) -> u32 {
     let i = c.to_u64()
     b.conns[i].live = true
     b.conns[i].gen += 1
-    b.conns[i].sent = 0
-    b.conns[i].closing = false
-    b.conns[i].leave_by = 0
-    b.conns[i].dirty = false
-    b.conns[i].v5 = false
-    b.conns[i].session = NONE
-    b.conns[i].keep_ms = 0
     b.conns[i].seen_ms = now
-    b.conns[i].peer_max = NEVER
-    b.conns[i].aliases.clear()
-    b.conns[i].names.clear()
-    b.conns[i].names_max = 0
-    b.conns[i].login = .Unknown
-    b.conns[i].may_publish = .None
-    b.conns[i].may_subscribe = .None
-    b.conns[i].allowed_topic.clear()
-    b.conns[i].rx.clear()
-    b.conns[i].tx.clear()
     c
 }
 
@@ -508,13 +493,10 @@ pub fn Broker.reads(mut b: Broker, c: u32, now: u64) { b.conns[c.to_u64()].seen_
 pub fn Broker.closed(mut b: Broker, c: u32, now: u64) {
     let i = c.to_u64()
     if !b.conns[i].live { return }
-    b.conns[i].live = false
-    b.free_conns.push(c)
-    // One large message must not pin its buffers forever.
-    if b.conns[i].rx.cap() > 65536 { b.conns[i].rx = std.bytes.Bytes.new() }
-    if b.conns[i].tx.cap() > 65536 { b.conns[i].tx = std.bytes.Bytes.new() }
     let s = b.conns[i].session
-    b.conns[i].session = NONE
+    // Nothing of it stays, but its number has to be told from the next one's.
+    b.conns[i] = Conn { gen: b.conns[i].gen, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+    b.free_conns.push(c)
     if s != NONE { detach(mut b, s, now) }
 }
 
@@ -565,6 +547,8 @@ pub fn Broker.tick(mut b: Broker, now: u64) {
     if now >= b.watch_until && b.latest.len() >= WATCH_TOPICS { b.latest.clear() }
     for i in 0..b.conns.len() {
         if !b.conns[i].live || b.conns[i].closing { continue }
+        // Someone who gets a message now and then does not need the buffer of a busy one.
+        if b.conns[i].tx.is_empty() && b.conns[i].tx.cap() > 1024 { b.conns[i].tx = std.bytes.Bytes.new() }
         // Waiting for its password to be checked is not its fault.
         if b.conns[i].login is .Asked { continue }
         // A connection that never says CONNECT gets ten seconds.
@@ -616,9 +600,9 @@ pub fn Broker.input(mut b: Broker, c: u32, now: u64) {
     let i = c.to_u64()
     if b.conns[i].closing {
         b.conns[i].rx.clear()
-        return
+        return unlend(mut b, i)
     }
-    if b.conns[i].login is .Asked { return }
+    if b.conns[i].login is .Asked { return unlend(mut b, i) }
     b.conns[i].seen_ms = now
     // The packets are read in place while the broker changes around them.
     let rx = std.mem.take(mut b.conns[i].rx)
@@ -639,7 +623,31 @@ pub fn Broker.input(mut b: Broker, c: u32, now: u64) {
     }
     if b.conns[i].closing { rx.clear() } else { rx.consume(at) }
     b.conns[i].rx = move rx
+    unlend(mut b, i)
 }
+
+/// Lets `c` read into the buffer that all connections share, unless it has half a packet waiting.
+/// Most hold nothing between packets, and a buffer for each would be most of the memory.
+pub fn Broker.lend(mut b: Broker, c: u32) {
+    let i = c.to_u64()
+    if b.conns[i].rx.is_empty() { b.conns[i].rx = std.mem.take(mut b.spare) }
+}
+
+/// Takes the shared buffer back. What is left in it moves to one of its own size.
+priv fn unlend(mut b: Broker, i: u64) {
+    let left = b.conns[i].rx.len()
+    if left > 0 && b.conns[i].rx.cap() < 4 * left + 1024 { return }
+    let own = std.bytes.Bytes.new()
+    if left > 0 { own.push_bytes(b.conns[i].rx) }
+    let used = std.mem.replace(mut b.conns[i].rx, move own)
+    if used.cap() <= 262_144 && used.cap() > b.spare.cap() {
+        used.clear()
+        b.spare = move used
+    }
+}
+
+/// For a read that brought nothing.
+pub fn Broker.idle(mut b: Broker, c: u32) { unlend(mut b, c.to_u64()) }
 
 priv fn packet(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) fails { aorta.mqtt.Bad } {
     let i = c.to_u64()
