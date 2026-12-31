@@ -155,7 +155,7 @@ priv fn address(s: Section, key: str, or: str) -> Option<std.sys.SocketAddr> nee
     }
 }
 
-pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
+pub fn parse(text: str) -> Settings needs { std.sys.Env, aorta.serial.Port } fails { BadConfig } {
     let doc = match (try toml.parse(text)) {
         .Ok(d) => d
         .Err(e) => return bad("line ${e.line}, column ${e.col}: ${e.msg}")?
@@ -383,23 +383,47 @@ priv fn Section.real(s: Section, key: str, or: f64) -> f64 fails { BadConfig } {
     bad("${s.name}: $key must be a number")?
 }
 
-priv fn modbus(s: Section) -> aorta.modbus.Config needs { std.sys.Env } fails { BadConfig } {
-    s.known(["name", "address", "unit", "every_ms", "timeout_ms", "topic", "max_gap", "read"])?
+priv fn modbus(s: Section) -> aorta.modbus.Config needs { std.sys.Env, aorta.serial.Port } fails { BadConfig } {
+    s.known(["name", "address", "serial", "baud", "parity", "stop_bits", "framing", "unit", "every_ms", "timeout_ms", "topic", "max_gap", "read"])?
     let name = label(s)?
-    let address = s.required("address")?
-    let colon = address.find(":") ?? address.len()
-    let port = if colon < address.len() { std.num.parse_u64(address[colon + 1..]) ?? 0 } else { 502 }
-    if port == 0 || port > 65535 || colon == 0 { bad<()>("${s.name}: address must be a host and maybe a port, such as \"192.168.1.10:502\"")? }
     let topic = s.text("topic", "modbus/$name")?
-    if !aorta.mqtt.valid_topic(topic) { bad<()>("${s.name}: topic is not a valid topic")? }
+    let shape = topic.replace("{unit}", "1")
+    if !aorta.mqtt.valid_topic(shape) || shape.contains("{") { bad<()>("${s.name}: topic is not a valid topic; the only placeholder is {unit}")? }
     let m = aorta.modbus.Config {
-        name: move name, host: address[..colon].clone(), port: port.to_u16(), topic: move topic
-        unit: s.number("unit", 1, 0, 255)?.to_u8(), every_ms: s.number("every_ms", 1000, 10, 86_400_000)?
-        timeout_ms: s.number("timeout_ms", 2000, 50, 60_000)?, max_gap: s.number("max_gap", 0, 0, 100)?, points: []
+        name: move name, host: "", topic: move topic, every_ms: s.number("every_ms", 1000, 10, 86_400_000)?
+        timeout_ms: s.number("timeout_ms", 2000, 20, 60_000)?, max_gap: s.number("max_gap", 0, 0, 100)?, points: []
     }
+    let path = s.text("serial", "")?
+    if path.is_empty() {
+        for k in ["baud", "parity", "stop_bits"] { if s.has(k) { bad<()>("${s.name}: $k only makes sense with serial")? } }
+        let address = s.required("address")?
+        let colon = address.find(":") ?? address.len()
+        let port = if colon < address.len() { std.num.parse_u64(address[colon + 1..]) ?? 0 } else { 502 }
+        if port == 0 || port > 65535 || colon == 0 { bad<()>("${s.name}: address must be a host and maybe a port, such as \"192.168.1.10:502\"")? }
+        m.host = address[..colon].clone()
+        m.port = port.to_u16()
+        m.rtu = match s.text("framing", "tcp")? {
+            "tcp" => false
+            "rtu" => true
+            _ => bad("${s.name}: framing must be tcp or rtu")?
+        }
+    } else {
+        if s.has("address") || s.has("framing") { bad<()>("${s.name}: use either address or serial, and serial is always RTU")? }
+        let baud = s.number("baud", 9600, 1, 10_000_000)?.to_u32()
+        if !aorta.serial.knows_baud(baud) { bad<()>("${s.name}: baud must be 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200 or 230400")? }
+        let parity: u8 = match s.text("parity", "none")? {
+            "none" => 0
+            "odd" => 1
+            "even" => 2
+            _ => bad("${s.name}: parity must be none, odd or even")?
+        }
+        m.serial = aorta.modbus.Serial { path: move path, baud, parity, stop_bits: s.number("stop_bits", 1, 1, 2)?.to_u8() }
+        m.rtu = true
+    }
+    let unit = s.number("unit", 1, 0, 255)?
     for r in many(s.table, "read")? {
-        r.known(["name", "table", "address", "type", "scale", "offset", "word_order", "bit"])?
-        let p = aorta.modbus.Point { name: r.required("name")?, address: r.number("address", 0, 0, 65_535)?.to_u16() }
+        r.known(["name", "unit", "table", "address", "type", "scale", "offset", "word_order", "bit", "write"])?
+        let p = aorta.modbus.Point { name: r.required("name")?, address: r.number("address", 0, 0, 65_535)?.to_u16(), unit: r.number("unit", unit, 0, 255)?.to_u8() }
         plain(r, "name", p.name)?
         if !r.has("address") { bad<()>("${r.name} of ${m.name}: address is missing")? }
         p.table = match r.text("table", "holding")? {
@@ -431,6 +455,10 @@ priv fn modbus(s: Section) -> aorta.modbus.Config needs { std.sys.Env } fails { 
             _ => bad("${r.name} of ${m.name}: word_order must be big or little")?
         }
         p.bit = r.number("bit", 0, 0, 15)?.to_u8()
+        p.write = r.flag("write", false)?
+        if p.write && (p.table is .Input | .Discrete || (p.table is .Holding && p.kind is .Bool)) {
+            bad<()>("${r.name} of ${m.name}: only coils and whole holding registers can be written")?
+        }
         if p.address.to_u64() + p.kind.words() > 65_536 { bad<()>("${r.name} of ${m.name}: address is past the end")? }
         m.points.push(move p)
     }

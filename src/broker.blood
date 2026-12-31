@@ -12,6 +12,8 @@ priv const AS_PUBLISHED: u8 = 2
 /// Marks a target that is a route or a shared subscription, not a session.
 priv const ROUTE: u8 = 4
 priv const SHARED: u8 = 8
+/// Marks a target that is the gateway itself: a machine that takes commands.
+priv const TAP: u8 = 16
 
 // MQTT 5 reason codes; the first group has older CONNACK equivalents.
 priv const RC_VERSION: u8 = 0x84
@@ -196,6 +198,13 @@ priv const WATCH_BYTES: u64 = 1024
 /// How long after the last look the recording goes on.
 priv const WATCH_MS: u64 = 10_000
 
+/// A message for tap number `tap`.
+pub struct Tapped {
+    pub tap: u32
+    pub topic: Vec<u8>
+    pub payload: Vec<u8>
+}
+
 pub struct Broker {
     pub conns: Vec<Conn>
     /// Connections with something in `tx` since the server last looked.
@@ -212,6 +221,9 @@ pub struct Broker {
     /// Connections whose password the server has to check.
     pub asked: Vec<u32> = []
     priv route_filters: Vec<Vec<u8>> = []
+    priv tap_topics: Vec<Vec<u8>> = []
+    /// Messages on tapped topics, for the server to take.
+    pub tapped: Vec<Tapped> = []
     priv groups: Vec<Group> = []
     priv free_groups: Vec<u32> = []
     priv group_ids: std.SecureMap<Vec<u8>, u32>
@@ -259,6 +271,16 @@ pub fn Broker.set_routes(mut b: Broker, move filters: Vec<Vec<u8>>) {
     b.cache.clear()
 }
 
+/// Replaces the topics the gateway itself listens to. Messages on `topics[i]` turn up in `tapped`.
+pub fn Broker.set_taps(mut b: Broker, move topics: Vec<Vec<u8>>) {
+    for i in 0..b.tap_topics.len() { let _ = b.trie.remove(b.tap_topics[i], i.to_u32() | TAP_BIT) }
+    b.tap_topics = move topics
+    for i in 0..b.tap_topics.len() {
+        let _ = b.trie.insert(b.tap_topics[i], aorta.trie.Target { owner: i.to_u32() | TAP_BIT, flags: TAP })
+    }
+    b.cache.clear()
+}
+
 /// Replaces who may log in and what they may do. Clients whose login is gone or changed are
 /// disconnected, and so are those with a subscription they may no longer have.
 pub fn Broker.set_users(mut b: Broker, move users: Vec<User>, anonymous: bool, move strangers: Access) {
@@ -290,6 +312,7 @@ pub fn Broker.set_users(mut b: Broker, move users: Vec<User>, anonymous: bool, m
 /// Routes and sessions share the trie, so their owner numbers must not collide.
 priv const ROUTE_BIT: u32 = 0x8000_0000
 priv const GROUP_BIT: u32 = 0x4000_0000
+priv const TAP_BIT: u32 = 0x2000_0000
 
 pub fn Broker.open_conns(b: Broker) -> u64 { b.conns.len() - b.free_conns.len() }
 pub fn Broker.session_count(b: Broker) -> u64 { b.sessions.len() - b.free_sessions.len() }
@@ -995,6 +1018,13 @@ priv fn publish(mut b: Broker, topic: [u8], payload: [u8], props: [u8], how: Pub
         at += 1
         if t.flags & ROUTE != 0 {
             b.flows.offer(t.owner & ~ROUTE_BIT, topic, payload)
+            continue
+        }
+        if t.flags & TAP != 0 {
+            // A retained command would run again at every start, so those are ignored.
+            if !how.retain && b.tapped.len() < 10_000 {
+                b.tapped.push(Tapped { tap: t.owner & ~TAP_BIT, topic: topic.to_vec(), payload: payload.to_vec() })
+            }
             continue
         }
         if t.flags & SHARED != 0 {

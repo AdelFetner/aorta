@@ -1,7 +1,8 @@
-/// Modbus TCP: polls the registers of one device and turns them into a JSON reading.
+/// Modbus: polls the registers of the devices on one connection and turns them into JSON readings,
+/// and writes registers on command. TCP framing, or RTU framing over TCP or a serial line.
 ///
 /// A pure state machine, like the broker and the uplinks. Requests go out one at a time, since
-/// many devices cannot take more.
+/// many devices cannot take more, and on a serial line nobody can.
 namespace aorta.modbus
 
 @derive(Copy, Eq, Show)
@@ -39,6 +40,10 @@ pub struct Point {
     pub name: str
     pub table: Table = .Holding
     pub address: u16
+    /// The device on the line this value belongs to.
+    pub unit: u8 = 1
+    /// Whether commands may write it.
+    pub write: bool = false
     pub kind: Type = .U16
     pub scale: f64 = 1.0
     pub offset: f64 = 0.0
@@ -49,13 +54,25 @@ pub struct Point {
 }
 
 @derive(Eq)
+pub struct Serial {
+    pub path: str = ""
+    pub baud: u32 = 9600
+    /// 0 for none, 1 for odd, 2 for even.
+    pub parity: u8 = 0
+    pub stop_bits: u8 = 1
+}
+
+@derive(Eq)
 pub struct Config {
     pub name: str
     pub host: str
     pub port: u16 = 502
-    pub unit: u8 = 1
     pub every_ms: u64 = 1000
+    /// `{unit}` stands for the unit id, and splits the reading by unit.
     pub topic: str
+    pub rtu: bool = false
+    /// A serial line instead of a host, when `path` is set.
+    pub serial: Serial = Serial {}
     pub points: Vec<Point>
     /// Unwanted registers to read along when that saves a request. Some devices refuse to.
     pub max_gap: u64 = 0
@@ -64,10 +81,44 @@ pub struct Config {
 
 /// One request: a run of registers or bits, and the points it covers.
 priv struct Block {
+    unit: u8
     table: Table
     from: u64
     count: u64
     points: Vec<u64>
+}
+
+/// One register write, ready to send.
+priv struct Write {
+    name: str
+    unit: u8
+    /// Function code and data, without unit and checksum.
+    pdu: Vec<u8>
+    /// The command it came with, to answer for all of its writes together.
+    batch: u64
+}
+
+/// The answer to a command, while its writes are under way.
+priv struct Outcome {
+    batch: u64
+    left: u64
+    unit: u8
+    /// JSON objects without their braces.
+    written: std.bytes.Bytes
+    failed: std.bytes.Bytes
+}
+
+/// Something to publish.
+pub struct Message {
+    pub topic: str
+    pub body: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv enum Asked {
+    Nothing
+    Read
+    Write
 }
 
 pub struct Device {
@@ -77,25 +128,50 @@ pub struct Device {
     pub tx: std.bytes.Bytes
     pub sent: u64 = 0
     pub retry_at: u64 = 0
-    /// A finished reading for the caller to publish and clear.
-    pub ready: bool = false
-    pub body: std.bytes.Bytes
+    /// Readings and command results for the caller to publish and clear.
+    pub ready: Vec<Message> = []
     pub polls: u64 = 0
     pub errors: u64 = 0
+    pub writes: u64 = 0
     pub error: str = ""
     priv blocks: Vec<Block>
-    /// The block being read, or the number of blocks between polls.
+    /// The block to read next, or the number of blocks between polls.
     priv at: u64
+    priv asked: Asked = .Nothing
+    /// What an answer has to look like: its function code, and its unit on a serial line.
+    priv want: u8 = 0
+    priv want_unit: u8 = 0
     priv asked_ms: u64 = 0
+    /// When the line was last busy: RTU needs a pause between messages.
+    priv quiet_ms: u64 = 0
     priv next_poll: u64 = 0
     priv id: u16 = 0
     priv backoff_ms: u64 = 0
+    priv queue: std.VecDeque<Write>
+    priv outcomes: Vec<Outcome> = []
+    priv batches: u64 = 0
+    /// The reading under construction for each unit.
+    priv bodies: Vec<(u8, std.bytes.Bytes)> = []
 }
 
 pub fn Device.new(move cfg: Config) -> Device {
     let blocks = plan(cfg.points, cfg.max_gap)
     let at = blocks.len()
-    Device { cfg: move cfg, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), blocks: move blocks, at }
+    Device { cfg: move cfg, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), blocks: move blocks, at, queue: std.VecDeque.new() }
+}
+
+/// Where the commands of `unit` arrive, and its readings go.
+priv fn topic_of(cfg: Config, unit: u8) -> str { cfg.topic.replace("{unit}", "$unit") }
+
+/// The topics to listen on for commands: one per unit that has something to write.
+pub fn Device.command_topics(d: Device) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in d.cfg.points {
+        if !p.write { continue }
+        let t = "${topic_of(d.cfg, p.unit)}/set"
+        if !out.contains(t) { out.push(move t) }
+    }
+    out
 }
 
 priv fn is_bits(t: Table) -> bool { t is .Coil | .Discrete }
@@ -108,7 +184,8 @@ priv fn code(t: Table) -> u8 {
 priv fn plan(points: [Point], max_gap: u64) -> Vec<Block> {
     let order: Vec<u64> = [i for i in 0..points.len()]
     order.sort_by { a, b =>
-        let t = code(points[a].table).cmp(code(points[b].table))
+        let u = points[a].unit.cmp(points[b].unit)
+        let t = if u is .Equal { code(points[a].table).cmp(code(points[b].table)) } else { u }
         if t is .Equal { points[a].address.cmp(points[b].address) } else { t }
     }
     let out: Vec<Block> = []
@@ -117,7 +194,7 @@ priv fn plan(points: [Point], max_gap: u64) -> Vec<Block> {
         let to = from + (if is_bits(points[i].table) { 1 } else { points[i].kind.words() })
         let most: u64 = if is_bits(points[i].table) { 2000 } else { 125 }
         let n = out.len()
-        if n > 0 && out[n - 1].table == points[i].table {
+        if n > 0 && out[n - 1].table == points[i].table && out[n - 1].unit == points[i].unit {
             let end = out[n - 1].from + out[n - 1].count
             let new_end = std.num.max<u64>(end, to)
             if from <= end + max_gap && new_end - out[n - 1].from <= most {
@@ -126,7 +203,7 @@ priv fn plan(points: [Point], max_gap: u64) -> Vec<Block> {
                 continue
             }
         }
-        out.push(Block { table: points[i].table, from, count: to - from, points: [i] })
+        out.push(Block { unit: points[i].unit, table: points[i].table, from, count: to - from, points: [i] })
     }
     out
 }
@@ -136,9 +213,19 @@ pub fn Device.wants_dial(d: Device, now: u64) -> bool { d.state is .Down && now 
 pub fn Device.wake_at(d: Device) -> u64 {
     match d.state {
         .Down => d.retry_at
-        .Up => if d.at == d.blocks.len() { d.next_poll } else { d.asked_ms + d.cfg.timeout_ms }
+        .Up => {
+            if !(d.asked is .Nothing) { return d.asked_ms + d.cfg.timeout_ms }
+            if !d.queue.is_empty() || d.at < d.blocks.len() { return d.quiet_ms + pause(d.cfg) }
+            d.next_poll
+        }
         _ => std.u64.MAX
     }
+}
+
+/// The silence RTU puts between messages, 3.5 characters, rounded up.
+priv fn pause(cfg: Config) -> u64 {
+    if !cfg.rtu { return 0 }
+    if cfg.serial.path.is_empty() || cfg.serial.baud >= 19_200 { 3 } else { 1 + 38_500 / cfg.serial.baud.to_u64() }
 }
 
 pub fn Device.dialing(mut d: Device, now: u64) {
@@ -152,6 +239,8 @@ pub fn Device.connected(mut d: Device, now: u64) {
     d.tx.clear()
     d.sent = 0
     d.at = d.blocks.len()
+    d.asked = .Nothing
+    d.quiet_ms = now
     d.next_poll = std.num.max<u64>(d.next_poll, now)
 }
 
@@ -163,6 +252,10 @@ pub fn Device.lost(mut d: Device, why: str, now: u64) {
     d.tx.clear()
     d.sent = 0
     d.at = d.blocks.len()
+    // A command is about now. Carrying it out whenever the machine comes back could be dangerous.
+    if d.asked is .Write { fail_write(mut d, why) }
+    while !d.queue.is_empty() { fail_write(mut d, why) }
+    d.asked = .Nothing
     d.backoff_ms = std.num.min<u64>(std.num.max<u64>(d.backoff_ms * 2, 500), 30_000)
     d.retry_at = now + d.backoff_ms
 }
@@ -172,71 +265,327 @@ pub struct Broken {
     pub why: str
 }
 
-/// Starts a poll when it is due, and gives up on a device that stopped answering.
+/// Sends what is due, and gives up on a device that stopped answering.
 pub fn Device.step(mut d: Device, now: u64) fails { Broken } {
     match d.state {
         .Dialing => { if now > d.asked_ms + d.cfg.timeout_ms * 2 { fail Broken { why: "no answer to the connection" } } }
         .Up => {
-            if d.at < d.blocks.len() {
-                if now >= d.asked_ms + d.cfg.timeout_ms { fail Broken { why: "no answer within ${d.cfg.timeout_ms} ms" } }
-            } else if now >= d.next_poll {
+            if !(d.asked is .Nothing) {
+                if now < d.asked_ms + d.cfg.timeout_ms { return }
+                // On a shared line, one dead unit must not take the others down.
+                if !d.cfg.rtu { fail Broken { why: "no answer within ${d.cfg.timeout_ms} ms" } }
+                d.rx.clear()
+                d.errors += 1
+                d.error = "unit ${d.want_unit} does not answer"
+                if d.asked is .Write { fail_write(mut d, "no answer") } else { skip_unit(mut d) }
+                done(mut d, now)
+            }
+            if d.at == d.blocks.len() && now >= d.next_poll {
                 // On a steady beat, but without a burst of polls after falling behind.
                 d.next_poll += d.cfg.every_ms
                 if d.next_poll <= now { d.next_poll = now + d.cfg.every_ms }
-                d.body.clear()
+                d.bodies.clear()
                 d.at = 0
-                ask(mut d, now)
             }
+            ask(mut d, now)
         }
         _ => ()
     }
 }
 
+/// Passes over what is left to read from a unit that is silent.
+priv fn skip_unit(mut d: Device) {
+    let unit = d.blocks[d.at].unit
+    while d.at < d.blocks.len() && d.blocks[d.at].unit == unit { d.at += 1 }
+    finish_poll(mut d)
+}
+
+priv fn done(mut d: Device, now: u64) {
+    d.asked = .Nothing
+    d.quiet_ms = now
+}
+
+/// Sends the next request, commands first.
 priv fn ask(mut d: Device, now: u64) {
-    d.id = if d.id == 65535 { 0 } else { d.id + 1 }
+    if !(d.asked is .Nothing) || now < d.quiet_ms + pause(d.cfg) { return }
+    let pdu: Vec<u8> = []
+    if d.queue.front() is .Some(w) {
+        pdu.push_bytes(w.pdu)
+        d.want_unit = w.unit
+        d.asked = .Write
+    } else if d.at < d.blocks.len() {
+        let k = d.at
+        pdu.push(code(d.blocks[k].table))
+        pdu.push_u16_be(d.blocks[k].from.to_u16())
+        pdu.push_u16_be(d.blocks[k].count.to_u16())
+        d.want_unit = d.blocks[k].unit
+        d.asked = .Read
+    } else {
+        return
+    }
+    d.want = pdu[0]
     d.asked_ms = now
-    let k = d.at
+    if d.cfg.rtu {
+        let at = d.tx.len()
+        d.tx.push_byte(d.want_unit)
+        d.tx.push_bytes(pdu)
+        d.tx.push_u16_le(crc16(d.tx.view_range(at, d.tx.len())))
+        return
+    }
+    d.id = if d.id == 65535 { 0 } else { d.id + 1 }
     d.tx.push_u16_be(d.id)
     d.tx.push_u16_be(0)
-    d.tx.push_u16_be(6)
-    d.tx.push_byte(d.cfg.unit)
-    d.tx.push_byte(code(d.blocks[k].table))
-    d.tx.push_u16_be(d.blocks[k].from.to_u16())
-    d.tx.push_u16_be(d.blocks[k].count.to_u16())
+    d.tx.push_u16_be(pdu.len().to_u16() + 1)
+    d.tx.push_byte(d.want_unit)
+    d.tx.push_bytes(pdu)
+}
+
+/// The checksum of RTU messages.
+pub fn crc16(d: [u8]) -> u16 {
+    let crc: u16 = 0xffff
+    for b in d {
+        crc = crc ^ b.to_u16()
+        for _ in 0..8 { crc = if crc & 1 == 1 { (crc >> 1) ^ 0xa001 } else { crc >> 1 } }
+    }
+    crc
+}
+
+/// Finds the next whole answer. Its unit and data are `[from, to)`, and it ends at `end`.
+@derive(Copy)
+priv struct Frame { from: u64, to: u64, end: u64 }
+
+priv fn next_answer(mut d: Device) -> Option<Frame> fails { Broken } {
+    if !d.cfg.rtu {
+        if d.rx.len() < 9 { return .None }
+        let n = std.bytes.load_u16_be(d.rx, 4).to_u64()
+        if std.bytes.load_u16_be(d.rx, 2) != 0 || n < 3 || n > 254 { fail Broken { why: "that is not a Modbus device" } }
+        if d.rx.len() < 6 + n { return .None }
+        return .Some(Frame { from: 6, to: 6 + n, end: 6 + n })
+    }
+    // RTU says neither where a message starts nor how long it is, so look for one that adds up.
+    while d.rx.len() >= 5 {
+        let function = d.rx.byte(1)
+        let n: u64 = if function & 0x80 != 0 { 3 } else if function <= 4 { 3 + d.rx.byte(2).to_u64() } else { 6 }
+        let plausible = d.rx.byte(0) == d.want_unit && function & 0x7f == d.want
+        if plausible && d.rx.len() < n + 2 { return .None }
+        if plausible && crc16(d.rx.view_range(0, n)) == std.bytes.load_u16_le(d.rx, n) { return .Some(Frame { from: 0, to: n, end: n + 2 }) }
+        // Noise on the line, or the echo some adapters send back.
+        d.rx.consume(1)
+    }
+    .None
 }
 
 pub fn Device.input(mut d: Device, now: u64) fails { Broken } {
-    while d.rx.len() >= 8 {
-        let n = std.bytes.load_u16_be(d.rx, 4).to_u64()
-        if std.bytes.load_u16_be(d.rx, 2) != 0 || n < 3 || n > 254 { fail Broken { why: "that is not a Modbus device" } }
-        if d.rx.len() < 6 + n { return }
-        let id = std.bytes.load_u16_be(d.rx, 0)
+    while next_answer(mut d)? is .Some(f) {
+        let id = if d.cfg.rtu { d.id } else { std.bytes.load_u16_be(d.rx, 0) }
         // A late answer to a request that was given up on.
-        if d.at == d.blocks.len() || id != d.id { d.rx.consume(6 + n); continue }
-        let got = d.rx.byte(7)
-        let want = code(d.blocks[d.at].table)
-        if got == want | 0x80 {
-            d.errors += 1
-            d.error = "${d.cfg.name} refused ${d.blocks[d.at].count} at ${d.blocks[d.at].from}: ${exception(d.rx.byte(8))}"
-        } else if got == want {
-            let bytes = d.rx.byte(8).to_u64()
-            let count = d.blocks[d.at].count
-            let expect = if is_bits(d.blocks[d.at].table) { (count + 7) / 8 } else { count * 2 }
-            if bytes != expect || n != bytes + 3 { fail Broken { why: "an answer of the wrong length" } }
-            decode(d.cfg, d.blocks[d.at], d.rx.view_range(9, 9 + bytes), mut d.body)
-            d.backoff_ms = 0
+        if d.asked is .Nothing || id != d.id { d.rx.consume(f.end); continue }
+        let got = d.rx.byte(f.from + 1)
+        if got & 0x7f != d.want { fail Broken { why: "an answer to another question" } }
+        let refused: Option<str> = if got & 0x80 != 0 { .Some(exception(d.rx.byte(f.from + 2))) } else { .None }
+        if d.asked is .Write {
+            if refused is .Some(why) { fail_write(mut d, why) } else { finish_write(mut d) }
         } else {
-            fail Broken { why: "an answer to another question" }
+            let k = d.at
+            if refused is .Some(why) {
+                d.errors += 1
+                d.error = "unit ${d.want_unit} refused ${d.blocks[k].count} at ${d.blocks[k].from}: $why"
+            } else {
+                let bytes = d.rx.byte(f.from + 2).to_u64()
+                let count = d.blocks[k].count
+                let expect = if is_bits(d.blocks[k].table) { (count + 7) / 8 } else { count * 2 }
+                if bytes != expect || f.to - f.from != bytes + 3 { fail Broken { why: "an answer of the wrong length" } }
+                let n = d.bodies.len()
+                if n == 0 || d.bodies[n - 1].0 != d.blocks[k].unit { d.bodies.push((d.blocks[k].unit, std.bytes.Bytes.new())) }
+                let last = d.bodies.len() - 1
+                decode(d.cfg, d.blocks[k], d.rx.view_range(f.from + 3, f.from + 3 + bytes), mut d.bodies[last].1)
+            }
+            d.backoff_ms = 0
+            d.at += 1
+            finish_poll(mut d)
         }
-        d.rx.consume(6 + n)
-        d.at += 1
-        if d.at < d.blocks.len() { ask(mut d, now); continue }
-        if !d.body.is_empty() {
-            d.body.push_byte('}')
-            d.polls += 1
-            d.ready = true
+        d.rx.consume(f.end)
+        done(mut d, now)
+        ask(mut d, now)
+    }
+}
+
+/// After the last block, hands out what the poll found.
+priv fn finish_poll(mut d: Device) {
+    if d.at < d.blocks.len() { return }
+    let split = d.cfg.topic.contains("{unit}")
+    let whole = std.bytes.Bytes.new()
+    for (unit, body) in std.mem.take(mut d.bodies) {
+        if body.is_empty() { continue }
+        if split {
+            let one = body.clone()
+            one.push_byte('}')
+            d.ready.push(Message { topic: topic_of(d.cfg, unit), body: one.into_vec() })
+        } else {
+            if whole.is_empty() { whole.push_byte('{') } else { whole.push_byte(',') }
+            whole.push_bytes(body.view_range(1, body.len()))
         }
     }
+    if !whole.is_empty() {
+        whole.push_byte('}')
+        d.ready.push(Message { topic: d.cfg.topic.clone(), body: whole.into_vec() })
+    }
+    d.polls += 1
+}
+
+// Commands
+
+priv const MAX_WRITES: u64 = 256
+
+/// Takes a command such as `{"setpoint": 21.5, "pump": true}` that arrived on `topic`. The result
+/// is published on `<topic>/result` once every write is done.
+pub fn Device.command(mut d: Device, topic: [u8], payload: [u8]) {
+    let unit: u8 = 0
+    for p in d.cfg.points { if topic.eq("${topic_of(d.cfg, p.unit)}/set") { unit = p.unit; break } }
+    d.batches += 1
+    let o = Outcome { batch: d.batches, left: 0, unit, written: std.bytes.Bytes.new(), failed: std.bytes.Bytes.new() }
+    let split = d.cfg.topic.contains("{unit}")
+    let r = try {
+        let c = std.json.Cursor.new(payload.trim_ascii())
+        while c.next_field()? is .Some(f) {
+            let known = false
+            for p in d.cfg.points {
+                if !p.write || !f.key_raw.eq(p.name) || (split && p.unit != unit) { continue }
+                known = true
+                if d.state is .Up && d.queue.len() < MAX_WRITES {
+                    match encode(p, f.value) {
+                        .Some(pdu) => {
+                            d.queue.push_back(Write { name: p.name.clone(), unit: p.unit, pdu: move pdu, batch: o.batch })
+                            o.left += 1
+                        }
+                        .None => note(mut o.failed, f.key_raw, "\"the value does not fit\"")
+                    }
+                } else {
+                    note(mut o.failed, f.key_raw, "\"the device is away or busy\"")
+                }
+            }
+            if !known { note(mut o.failed, f.key_raw, "\"there is nothing to write by that name\"") }
+        }
+    }
+    if r is .Err(_) { note(mut o.failed, "command", "\"that is not a JSON object\"") }
+    if o.left == 0 { report(mut d, o) } else { d.outcomes.push(move o) }
+}
+
+priv fn note(mut out: std.bytes.Bytes, key: [u8], value: [u8]) {
+    if !out.is_empty() { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_bytes(key)
+    out.push_bytes("\":")
+    out.push_bytes(value)
+}
+
+priv fn report(mut d: Device, o: Outcome) {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(if o.failed.is_empty() { "{\"ok\":true,\"written\":{" } else { "{\"ok\":false,\"written\":{" })
+    body.push_bytes(o.written)
+    body.push_bytes("},\"failed\":{")
+    body.push_bytes(o.failed)
+    body.push_bytes("}}")
+    d.ready.push(Message { topic: "${topic_of(d.cfg, o.unit)}/set/result", body: body.into_vec() })
+}
+
+priv fn settle_write(mut d: Device, why: Option<str>) {
+    let .Some(w) = d.queue.pop_front() else { return }
+    for i in 0..d.outcomes.len() {
+        if d.outcomes[i].batch != w.batch { continue }
+        if why is .Some(x) {
+            let text = std.bytes.Bytes.new()
+            aorta.route.push_json_text(x, mut text)
+            note(mut d.outcomes[i].failed, w.name, text)
+        } else {
+            note(mut d.outcomes[i].written, w.name, "true")
+        }
+        d.outcomes[i].left -= 1
+        if d.outcomes[i].left == 0 {
+            if (try d.outcomes.remove(i)) is .Ok(o) { report(mut d, o) }
+        }
+        return
+    }
+}
+
+priv fn finish_write(mut d: Device) {
+    d.writes += 1
+    settle_write(mut d, .None)
+}
+
+priv fn fail_write(mut d: Device, why: str) {
+    d.errors += 1
+    settle_write(mut d, .Some(why.clone()))
+}
+
+/// The request that writes a JSON value, or `None` when it cannot be stored as it is.
+priv fn encode(p: Point, v: std.json.Cursor) -> Option<Vec<u8>> {
+    let pdu: Vec<u8> = []
+    if p.table is .Coil {
+        let on = v.as_bool() ?? (match (try v.as_u64()) { .Ok(0) => false, .Ok(1) => true, _ => return .None })
+        pdu.push(5)
+        pdu.push_u16_be(p.address)
+        pdu.push_u16_be(if on { 0xff00 } else { 0 })
+        return .Some(move pdu)
+    }
+    let raw: u64 = 0
+    let plain = p.scale == 1.0 && p.offset == 0.0
+    let given: f64 = v.as_f64() ?? return .None
+    let x = unscaled(given, p)
+    match p.kind {
+        .F32 => {
+            let y = x.to_f32()
+            if !y.is_finite() { return .None }
+            raw = y.to_bits().to_u64()
+        }
+        .F64 => { raw = x.to_bits() }
+        .Bool => return .None
+        _ => {
+            // Whole numbers go through as they are: 64 bits do not fit in a float.
+            let unsigned: Option<u64> = if plain && p.kind is .U64 { try v.as_u64() } else { .None }
+            let signed: Option<i64> = if plain && p.kind is .I64 { try v.as_i64() } else { .None }
+            if unsigned is .Some(n) { raw = n } else if signed is .Some(n) { raw = n.to_u64() } else {
+                let whole = x.round()
+                let off = x - whole
+                if off > 1.0e-6 || off < -1.0e-6 { return .None }
+                let (lo, hi): (f64, f64) = match p.kind {
+                    .U16 => (0.0, 65_535.0)
+                    .I16 => (-32_768.0, 32_767.0)
+                    .U32 => (0.0, 4_294_967_295.0)
+                    .I32 => (-2_147_483_648.0, 2_147_483_647.0)
+                    .U64 => (0.0, 9.0e15)
+                    _ => (-9.0e15, 9.0e15)
+                }
+                if whole < lo || whole > hi { return .None }
+                raw = whole.to_i64().to_u64()
+            }
+        }
+    }
+    let n = p.kind.words()
+    if n == 1 {
+        pdu.push(6)
+        pdu.push_u16_be(p.address)
+        pdu.push_u16_be(raw.to_u16())
+        return .Some(move pdu)
+    }
+    pdu.push(16)
+    pdu.push_u16_be(p.address)
+    pdu.push_u16_be(n.to_u16())
+    pdu.push((n * 2).to_u8())
+    for w in 0..n {
+        let from = if p.swapped { w } else { n - 1 - w }
+        pdu.push_u16_be((raw >> (16 * from)).to_u16())
+    }
+    .Some(move pdu)
+}
+
+/// The opposite of [[scaled]].
+priv fn unscaled(v: f64, p: Point) -> f64 {
+    let x = v - p.offset
+    let inverse = 1.0 / p.scale
+    let whole = inverse.round()
+    let near = inverse - whole
+    if whole > 1.0 && near < 1.0e-9 && near > -1.0e-9 { x * whole } else { x / p.scale }
 }
 
 priv fn exception(c: u8) -> str {

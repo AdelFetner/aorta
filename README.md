@@ -94,7 +94,7 @@ A device that publishes `{"temperature": 21.5, "gps": {"lat": -32.9}, "debug": 7
 | In | |
 |---|---|
 | MQTT 3.1, 3.1.1 and 5 | A full broker: QoS 0, 1 and 2, retained messages, wills, persistent sessions, shared subscriptions. Over TCP, TLS or WebSockets |
-| Modbus TCP | Holding, input, coil and discrete; 16 to 64-bit integers and floats, either word order |
+| Modbus | TCP, RTU over TCP, and RTU on serial lines with many units. 16 to 64-bit integers and floats, either word order. Writes registers and coils on command |
 | CoAP | POST or PUT to a path |
 | HTTP and HTTPS | POST or PUT to a path |
 
@@ -110,7 +110,7 @@ The Eclipse Paho interoperability suite is the usual judge. aorta passes 10 of 1
 
 ## Not yet
 
-- OPC UA and serial Modbus. They have [issues](https://github.com/AdelFetner/aorta/issues).
+- OPC UA. They have [issues](https://github.com/AdelFetner/aorta/issues).
 - Blood is a pre-alpha language, so this is young software on young tools. The tests are thorough, but nobody has run it for a year.
 
 ## How it is built

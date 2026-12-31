@@ -1,0 +1,43 @@
+# Three energy meters on one RS-485 line to ThingsBoard, each as a device of its own.
+[mqtt]
+listen = "off"
+
+[[modbus]]
+name = "meters"
+serial = "/dev/ttyUSB0"
+baud = 9600
+parity = "even"
+every_ms = 5000
+topic = "meter/{unit}"
+
+[[modbus.read]]
+name = "power_w"
+unit = 1
+address = 52
+type = "f32"
+table = "input"
+
+[[modbus.read]]
+name = "power_w"
+unit = 2
+address = 52
+type = "f32"
+table = "input"
+
+[[modbus.read]]
+name = "power_w"
+unit = 3
+address = 52
+type = "f32"
+table = "input"
+
+[[uplink]]
+name = "thingsboard"
+url = "mqtts://thingsboard.example.com"
+user = "${THINGSBOARD_TOKEN}"
+format = "thingsboard"
+
+[[route]]
+from = "meter/+"
+to = "thingsboard"
+device = "meter-{2}"

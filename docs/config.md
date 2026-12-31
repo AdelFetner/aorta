@@ -74,11 +74,14 @@ TLS 1.2 and 1.3 are accepted.
 | Setting | Default | |
 |---|---|---|
 | `name` | required | Letters, digits, `-` and `_` |
-| `address` | required | Host and port; the port is 502 if left out |
-| `unit` | `1` | Unit id |
+| `address` | | Host and port; the port is 502 if left out |
+| `framing` | `"tcp"` | `"rtu"` for serial converters that pass RTU messages through |
+| `serial` | | Instead of `address`: a serial line, such as `"/dev/ttyUSB0"` |
+| `baud`, `parity`, `stop_bits` | `9600`, `"none"`, `1` | For `serial`. Parity is `none`, `odd` or `even` |
+| `unit` | `1` | Unit id of the reads that do not have their own |
 | `every_ms` | `1000` | Time between polls |
 | `timeout_ms` | `2000` | |
-| `topic` | `"modbus/<name>"` | Where the reading is published |
+| `topic` | `"modbus/<name>"` | Where the reading is published. With `{unit}` in it, each unit gets a reading of its own |
 | `max_gap` | `0` | Unwanted registers to read along to save a request. Some devices refuse to |
 
 Each value is a `[[modbus.read]]`:
@@ -92,6 +95,26 @@ Each value is a `[[modbus.read]]`:
 | `scale`, `offset` | `1`, `0` | The value is `raw * scale + offset` |
 | `word_order` | `"big"` | `"little"` when the low word comes first |
 | `bit` | `0` | Which bit of the register, for `bool` |
+| `unit` | the device's | For several units on one line |
+| `write` | `false` | Whether commands may change it |
+
+### Writing
+
+Publish the new values to the device's topic with `/set` at the end:
+
+```sh
+mosquitto_pub -t modbus/oven/set -m '{"setpoint": 180.5, "fan": true}'
+```
+
+The outcome comes back on `modbus/oven/set/result`, once every value is written:
+
+```json
+{"ok":false,"written":{"setpoint":true},"failed":{"fan":"it is busy"}}
+```
+
+Only values with `write = true` can be changed, and one that does not fit its register is refused, not rounded. Commands for a device that is away fail at once: carrying them out whenever it comes back could be dangerous. Retained commands are ignored for the same reason.
+
+**Anyone who may publish to that topic can move the machine.** Set up `[[user]]` with `publish` rules before you turn `write` on.
 
 ## `[spool]`: the disk queue
 
