@@ -4,6 +4,8 @@ namespace aorta.coap
 
 pub const CHANGED: u8 = 0x44
 pub const BAD_REQUEST: u8 = 0x80
+pub const UNAUTHORIZED: u8 = 0x81
+pub const FORBIDDEN: u8 = 0x83
 pub const BAD_OPTION: u8 = 0x82
 pub const NOT_ALLOWED: u8 = 0x85
 

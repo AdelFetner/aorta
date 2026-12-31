@@ -67,6 +67,8 @@ pub struct Limits {
     pub max_pending: u64 = 1_048_576
     /// Messages kept per session for a client that is away or slow.
     pub max_queued: u64 = 1000
+    /// And the bytes in them, so that a few large ones cannot fill the memory.
+    pub max_queued_bytes: u64 = 16_777_216
     /// QoS 1 and 2 messages in flight to one client.
     pub window: u64 = 64
     pub max_retained: u64 = 100_000
@@ -102,6 +104,8 @@ pub struct Conn {
     pub sent: u64 = 0
     /// Set when the connection must close once `tx` is out.
     pub closing: bool = false
+    /// When to stop waiting for that, once someone looked.
+    priv leave_by: u64 = 0
     priv dirty: bool = false
     priv v5: bool = false
     priv session: u32 = NONE
@@ -141,6 +145,17 @@ priv enum Stage {
     Released
 }
 
+priv fn bytes_of(m: Msg) -> u64 { m.topic.len() + m.payload.len() + m.props.len() + 64 }
+
+/// Retained messages still to be sent for a new subscription, from the last one down.
+priv struct Replay {
+    session: u32
+    filter: Vec<u8>
+    qos: u8
+    id: u32
+    left: u64
+}
+
 priv struct Out {
     id: u16
     stage: Stage
@@ -155,6 +170,10 @@ priv struct Sub {
 priv struct Session {
     used: bool = false
     id: Vec<u8> = []
+    /// Who opened it. Nobody else gets to see what waits in it.
+    user: Vec<u8> = []
+    /// Bytes in `queue` and `inflight`.
+    held: u64 = 0
     conn: u32 = NONE
     subs: Vec<Sub> = []
     next_id: u16 = 1
@@ -224,6 +243,7 @@ pub struct Broker {
     priv tap_topics: Vec<Vec<u8>> = []
     /// Messages on tapped topics, for the server to take.
     pub tapped: Vec<Tapped> = []
+    priv replays: std.VecDeque<Replay>
     priv groups: Vec<Group> = []
     priv free_groups: Vec<u32> = []
     priv group_ids: std.SecureMap<Vec<u8>, u32>
@@ -259,7 +279,7 @@ pub fn Broker.new(key: std.crypto.SipKey, move limits: Limits, move users: Vec<U
         cache: std.SecureMap.with_key<Vec<u8>, Vec<aorta.trie.Target>>(key)
         retained: std.SecureMap.with_key<Vec<u8>, Kept>(key)
         latest: std.SecureMap.with_key<Vec<u8>, Latest>(key), known: std.SecureMap.with_key<Vec<u8>, bool>(key), group_ids: std.SecureMap.with_key<Vec<u8>, u32>(key), ids: std.bytes.Bytes.new()
-        hits: [], props: std.bytes.Bytes.new(), anon_seq: 0
+        replays: std.VecDeque.new(), hits: [], props: std.bytes.Bytes.new(), anon_seq: 0
     }
 }
 
@@ -335,6 +355,7 @@ pub fn Broker.open(mut b: Broker, now: u64) -> u32 {
     b.conns[i].gen += 1
     b.conns[i].sent = 0
     b.conns[i].closing = false
+    b.conns[i].leave_by = 0
     b.conns[i].dirty = false
     b.conns[i].v5 = false
     b.conns[i].session = NONE
@@ -354,6 +375,9 @@ pub fn Broker.open(mut b: Broker, now: u64) -> u32 {
 }
 
 /// Marks `c` as having something for the server to write or close.
+/// Notes that there may be something to write.
+pub fn Broker.touch(mut b: Broker, c: u32) { touch(mut b, c) }
+
 priv fn touch(mut b: Broker, c: u32) {
     let i = c.to_u64()
     if !b.conns[i].dirty {
@@ -376,6 +400,26 @@ priv fn hang_up(mut b: Broker, c: u32, code: u8) {
     b.conns[i].closing = true
     touch(mut b, c)
 }
+
+/// Connections that were told to go long ago and still have not read it. Drop them.
+pub fn Broker.stuck(mut b: Broker, now: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..b.conns.len() {
+        if !b.conns[i].live || !b.conns[i].closing { continue }
+        if b.conns[i].leave_by == 0 { b.conns[i].leave_by = now + 10_000 } else if now >= b.conns[i].leave_by { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// Whether `c` has to wait before it may send more: its login is being checked, or it does not read
+/// the answers it gets.
+pub fn Broker.is_full(b: Broker, c: u32) -> bool {
+    let i = c.to_u64()
+    b.conns[i].login is .Asked || b.conns[i].tx.len() - b.conns[i].sent > b.limits.max_pending * 4
+}
+
+/// `c` is reading, if slowly, so it is alive.
+pub fn Broker.reads(mut b: Broker, c: u32, now: u64) { b.conns[c.to_u64()].seen_ms = now }
 
 /// The socket is gone, or the server gave up on it. Fires the will unless the client said goodbye.
 pub fn Broker.closed(mut b: Broker, c: u32, now: u64) {
@@ -424,6 +468,8 @@ priv fn end_session(mut b: Broker, s: u32, now: u64) {
     for sub in gone.subs { let _ = drop_sub(mut b, sub.filter, s) }
     if gone.subs.len() > 0 { b.cache.clear() }
     let _ = b.by_id.remove(gone.id)
+    // Its number goes to someone else next.
+    for _ in 0..b.replays.len() { if b.replays.pop_front() is .Some(r) { if r.session != s { b.replays.push_back(move r) } } }
     b.free_sessions.push(s)
 }
 
@@ -435,6 +481,8 @@ pub fn Broker.tick(mut b: Broker, now: u64) {
     if now >= b.watch_until && b.latest.len() > 0 { b.latest.clear() }
     for i in 0..b.conns.len() {
         if !b.conns[i].live || b.conns[i].closing { continue }
+        // Waiting for its password to be checked is not its fault.
+        if b.conns[i].login is .Asked { continue }
         // A connection that never says CONNECT gets ten seconds.
         let limit: u64 = if b.conns[i].session == NONE { 10_000 } else { b.conns[i].keep_ms }
         if limit != 0 && now > b.conns[i].seen_ms + limit { hang_up(mut b, i.to_u32(), RC_KEEP_ALIVE) }
@@ -626,6 +674,9 @@ pub fn Broker.admits(b: Broker, user: Option<[u8]>, password: [u8]) -> Login {
     check(b, u, password).0
 }
 
+/// Whether clients without a login are welcome.
+pub fn Broker.takes_strangers(b: Broker) -> bool { b.anonymous }
+
 /// The hash stored for `user`, for whoever checks it.
 pub fn Broker.hash_of(b: Broker, user: [u8]) -> str {
     for x in b.users { if user.eq(x.name) { return x.password.clone() } }
@@ -651,10 +702,16 @@ pub fn Broker.login_of(b: Broker, c: u32) -> (Vec<u8>, Vec<u8>) {
     }
 }
 
+/// Whether connection `c` still waits for the password check it asked for as `gen`.
+pub fn Broker.waits(b: Broker, c: u32, gen: u32) -> bool {
+    let i = c.to_u64()
+    b.conns[i].live && !b.conns[i].closing && b.conns[i].gen == gen && b.conns[i].login is .Asked
+}
+
 /// The password check is done; the CONNECT that asked for it goes on.
 pub fn Broker.checked(mut b: Broker, c: u32, gen: u32, good: bool, now: u64) {
     let i = c.to_u64()
-    if !b.conns[i].live || b.conns[i].gen != gen || !(b.conns[i].login is .Asked) { return }
+    if !b.waits(c, gen) { return }
     if good {
         let (user, word) = b.login_of(c)
         b.vouch(user, word)
@@ -706,8 +763,10 @@ priv fn may_publish(mut conn: Conn, topic: [u8]) -> bool {
     false
 }
 
-priv fn may_subscribe(conn: Conn, filter: [u8]) -> bool {
-    let .Some(rules) = conn.may_subscribe else { return true }
+priv fn may_subscribe(conn: Conn, filter: [u8]) -> bool { allows(conn.may_subscribe, filter) }
+
+priv fn allows(which: Option<Vec<Vec<u8>>>, filter: [u8]) -> bool {
+    let .Some(rules) = which else { return true }
     for r in rules { if aorta.mqtt.covers(r, filter) { return true } }
     false
 }
@@ -766,13 +825,16 @@ priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) 
     if b.by_id.index_of_slice_opt(id) is .Some(at) {
         s = b.by_id.values_view()[at]
         let old = b.sessions[s.to_u64()].conn
+        let same = b.sessions[s.to_u64()].user == user
+        // One user does not get to push another one out by using its client id.
+        if !same && old != NONE { return refuse(mut b, c, v5, RC_CLIENT_ID) }
         if old != NONE {
             hang_up(mut b, old, RC_TAKEN_OVER)
             b.conns[old.to_u64()].session = NONE
             // Its will goes out as if the link had dropped, unless it asked for a delay.
             if b.sessions[s.to_u64()].will_delay_ms == 0 || q.clean { fire_will(mut b, s, now) }
         }
-        if q.clean {
+        if q.clean || !same {
             end_session(mut b, s, now)
             s = NONE
         } else {
@@ -790,6 +852,7 @@ priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) 
     }
     let k = s.to_u64()
     b.sessions[k].used = true
+    b.sessions[k].user = user.clone()
     b.sessions[k].conn = c
     b.sessions[k].v5 = v5
     b.sessions[k].expires = NEVER
@@ -831,6 +894,16 @@ priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) 
             b.sessions[k].subs.retain { y => y.filter != x.filter }
             b.cache.clear()
         }
+        // The same goes for what was waiting for it.
+        let waiting = std.mem.replace(mut b.sessions[k].queue, std.VecDeque.new())
+        while waiting.pop_front() is .Some(m) {
+            if may_subscribe(b.conns[i], m.topic) { b.sessions[k].queue.push_back(move m) } else { b.sessions[k].held -= bytes_of(m) }
+        }
+        for x in b.sessions[k].inflight {
+            if x.stage is .Sent && !may_subscribe(b.conns[i], x.msg.topic) { b.sessions[k].held -= bytes_of(x.msg) }
+        }
+        let rules = b.conns[i].may_subscribe.clone()
+        b.sessions[k].inflight.retain { x => !(x.stage is .Sent) || allows(rules, x.msg.topic) }
         resend(mut b, s, now)
     }
 }
@@ -879,6 +952,7 @@ priv fn settle(mut b: Broker, s: u32, id: u16, stage: Stage, qos: u8) {
     for j in 0..b.sessions[k].inflight.len() {
         if b.sessions[k].inflight[j].id == id {
             if b.sessions[k].inflight[j].stage == stage && b.sessions[k].inflight[j].msg.qos == qos {
+                b.sessions[k].held -= bytes_of(b.sessions[k].inflight[j].msg)
                 let _ = try b.sessions[k].inflight.remove(j)
             }
             return
@@ -892,6 +966,7 @@ priv fn release(mut b: Broker, s: u32, id: u16) -> bool {
         if b.sessions[k].inflight[j].id == id && b.sessions[k].inflight[j].msg.qos == 2 {
             b.sessions[k].inflight[j].stage = .Released
             // Only the id matters from here on.
+            b.sessions[k].held -= b.sessions[k].inflight[j].msg.payload.len()
             b.sessions[k].inflight[j].msg.payload = []
             return true
         }
@@ -917,7 +992,11 @@ priv fn pump(mut b: Broker, s: u32, now: u64) {
     let ci = c.to_u64()
     while b.sessions[k].inflight.len() < b.sessions[k].window {
         let .Some(m) = b.sessions[k].queue.pop_front() else { break }
-        if m.expires <= now { b.stats.dropped += 1; continue }
+        if m.expires <= now {
+            b.sessions[k].held -= bytes_of(m)
+            b.stats.dropped += 1
+            continue
+        }
         let id = fresh_id(mut b.sessions[k])
         push_msg(mut b.conns[ci], m, id, false, now)
         b.stats.delivered += 1
@@ -934,6 +1013,8 @@ priv struct Pub {
     expires: u64 = NEVER
     /// The session it came from, for `no local`.
     from: u32 = NONE
+    /// The cloud had it retained, so it says nothing about now.
+    old: bool = false
 }
 
 priv fn on_publish(mut b: Broker, c: u32, s: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) fails { aorta.mqtt.Bad } {
@@ -993,6 +1074,13 @@ pub fn Broker.publish(mut b: Broker, topic: [u8], payload: [u8], retain: bool, n
     publish(mut b, topic, payload, "", Pub { qos: 1, retain }, now)
 }
 
+/// Publishes what a cloud sent. `old` says that it was a retained message.
+pub fn Broker.relay(mut b: Broker, topic: [u8], payload: [u8], old: bool, now: u64) {
+    b.stats.received += 1
+    b.stats.received_bytes += payload.len()
+    publish(mut b, topic, payload, "", Pub { qos: 1, old }, now)
+}
+
 priv fn publish(mut b: Broker, topic: [u8], payload: [u8], props: [u8], how: Pub, now: u64) {
     if now < b.watch_until { note(mut b, topic, payload, now) }
     if how.retain {
@@ -1024,7 +1112,7 @@ priv fn publish(mut b: Broker, topic: [u8], payload: [u8], props: [u8], how: Pub
         }
         if t.flags & TAP != 0 {
             // A retained command would run again at every start, so those are ignored.
-            if !how.retain && b.tapped.len() < 10_000 {
+            if !how.retain && !how.old && b.tapped.len() < 10_000 {
                 b.tapped.push(Tapped { tap: t.owner & ~TAP_BIT, topic: topic.to_vec(), payload: payload.to_vec() })
             }
             continue
@@ -1107,8 +1195,16 @@ priv fn deliver(mut b: Broker, s: u32, topic: [u8], payload: [u8], props: [u8], 
     } else if qos == 0 {
         return
     }
-    if b.sessions[k].queue.len() >= b.limits.max_queued { b.stats.dropped += 1; return }
-    b.sessions[k].queue.push_back(Msg { topic: topic.to_vec(), payload: payload.to_vec(), props: props.to_vec(), qos, retain, expires })
+    let m = Msg { topic: topic.to_vec(), payload: payload.to_vec(), props: props.to_vec(), qos, retain, expires }
+    // What can go out right away does not count as waiting.
+    let direct = c != NONE && b.sessions[k].queue.is_empty() && b.sessions[k].inflight.len() < b.sessions[k].window
+    let full = !direct && b.sessions[k].queue.len() >= b.limits.max_queued
+    if full || (b.sessions[k].held > 0 && b.sessions[k].held + bytes_of(m) > b.limits.max_queued_bytes) {
+        b.stats.dropped += 1
+        return
+    }
+    b.sessions[k].held += bytes_of(m)
+    b.sessions[k].queue.push_back(move m)
     pump(mut b, s, now)
 }
 
@@ -1144,6 +1240,7 @@ priv fn on_subscribe(mut b: Broker, c: u32, s: u32, rx: [u8], f: aorta.mqtt.Fram
     aorta.mqtt.push_codes(mut b.conns[i].tx, aorta.mqtt.SUBACK, q.id, codes, v5)
     touch(mut b, c)
     for x in replay { send_retained(mut b, s, rx[x.text.from..x.text.to], x.qos, q.sub_id, now) }
+    if b.replays.len() > MAX_REPLAYS { hang_up(mut b, c, RC_QUOTA) }
 }
 
 /// The filter inside `$share/group/filter`, or `full` itself when it is not a shared one.
@@ -1200,22 +1297,50 @@ priv fn with_id(props: [u8], id: u32) -> Vec<u8> {
 }
 
 priv fn send_retained(mut b: Broker, s: u32, filter: [u8], qos: u8, id: u32, now: u64) {
-    let retained = std.mem.replace(mut b.retained, std.SecureMap.with_key<Vec<u8>, Kept>(std.crypto.SipKey.from_bytes([0; 16])))
     let wild = filter.find_byte(0, filter.len(), '+') != filter.len() || filter.ends_with("#")
-    if !wild {
-        if retained.index_of_slice_opt(filter) is .Some(at) {
-            let r = retained.values_view()[at]
-            if r.expires > now { deliver(mut b, s, filter, r.payload, with_id(r.props, id), std.num.min<u8>(r.qos, qos), true, r.expires, now) }
-        }
-    } else {
-        for at in 0..retained.len() {
-            let topic = retained.keys_view()[at]
-            if !aorta.mqtt.matches(filter, topic) { continue }
-            let r = retained.values_view()[at]
-            if r.expires > now { deliver(mut b, s, topic, r.payload, with_id(r.props, id), std.num.min<u8>(r.qos, qos), true, r.expires, now) }
-        }
+    if wild {
+        if b.retained.len() > 0 { b.replays.push_back(Replay { session: s, filter: filter.to_vec(), qos, id, left: b.retained.len() }) }
+        return
+    }
+    let retained = std.mem.replace(mut b.retained, std.SecureMap.with_key<Vec<u8>, Kept>(std.crypto.SipKey.from_bytes([0; 16])))
+    if retained.index_of_slice_opt(filter) is .Some(at) {
+        let r = retained.values_view()[at]
+        if r.expires > now { deliver(mut b, s, filter, r.payload, with_id(r.props, id), std.num.min<u8>(r.qos, qos), true, r.expires, now) }
     }
     b.retained = move retained
+}
+
+/// Subscriptions that may wait for their retained messages at once.
+priv const MAX_REPLAYS: u64 = 10_000
+/// Topics to compare per round, about a millisecond's worth.
+priv const REPLAY_STEP: u64 = 10_000
+
+/// Goes on sending retained messages to new subscribers. In portions, since one client can ask for
+/// all of them many times over. Answers whether there is more to do.
+pub fn Broker.replay(mut b: Broker, now: u64) -> bool {
+    if b.replays.is_empty() { return false }
+    let retained = std.mem.replace(mut b.retained, std.SecureMap.with_key<Vec<u8>, Kept>(std.crypto.SipKey.from_bytes([0; 16])))
+    let budget = REPLAY_STEP
+    while budget > 0 {
+        let .Some(r) = b.replays.pop_front() else { break }
+        let c = b.sessions[r.session.to_u64()].conn
+        // A session that left gets them again when it subscribes again.
+        if c == NONE || b.conns[c.to_u64()].closing { continue }
+        let at = std.num.min<u64>(r.left, retained.len())
+        // Going down, a message removed meanwhile cannot make another one slip through.
+        while at > 0 && budget > 0 {
+            at -= 1
+            budget -= 1
+            let topic = retained.keys_view()[at]
+            if !aorta.mqtt.matches(r.filter, topic) { continue }
+            let x = retained.values_view()[at]
+            if x.expires > now { deliver(mut b, r.session, topic, x.payload, with_id(x.props, r.id), std.num.min<u8>(x.qos, r.qos), true, x.expires, now) }
+        }
+        // The next one gets a turn first.
+        if at > 0 { b.replays.push_back(Replay { left: at, ..move r }) }
+    }
+    b.retained = move retained
+    !b.replays.is_empty()
 }
 
 priv fn on_unsubscribe(mut b: Broker, c: u32, s: u32, rx: [u8], f: aorta.mqtt.Frame) fails { aorta.mqtt.Bad } {

@@ -47,6 +47,8 @@ pub struct Conn {
     /// Waiting for its login to be checked, and the answer to that.
     pub held: bool = false
     priv refused: bool = false
+    /// Stopped with requests still in `rx`, because the answers are not being read.
+    priv left: bool = false
     pub gen: u32 = 0
 }
 
@@ -81,6 +83,25 @@ pub fn Server.closed(mut s: Server, c: u32) {
 }
 
 priv const MAX_HEAD: u64 = 16_384
+/// Unread answers one client may pile up before its next requests have to wait.
+priv const MAX_ANSWERS: u64 = 262_144
+
+priv fn choked(c: Conn) -> bool { c.tx.len() - c.sent > MAX_ANSWERS }
+
+/// Whether `c` has to wait before it may send more.
+pub fn Server.is_full(s: Server, c: u32) -> bool { s.conns[c.to_u64()].held || choked(s.conns[c.to_u64()]) }
+
+/// Whether requests were left waiting for room that is there now. Then call [[Server.input]].
+pub fn Server.go_on(s: Server, c: u32) -> bool {
+    let i = c.to_u64()
+    s.conns[i].left && !s.conns[i].held && !choked(s.conns[i])
+}
+
+/// Whether connection `c` still waits for the password check it asked for as `gen`.
+pub fn Server.waits(s: Server, c: u32, gen: u32) -> bool {
+    let i = c.to_u64()
+    i < s.conns.len() && s.conns[i].live && s.conns[i].gen == gen && s.conns[i].held
+}
 
 /// Answers every whole request waiting in `c`'s `rx`, through `handle`.
 pub fn Server.input(mut s: Server, c: u32, now: u64, handle: Request -> Reply) {
@@ -88,7 +109,9 @@ pub fn Server.input(mut s: Server, c: u32, now: u64, handle: Request -> Reply) {
     s.conns[i].seen_ms = now
     if s.conns[i].held { return }
     let rx = std.mem.take(mut s.conns[i].rx)
+    s.conns[i].left = false
     while !s.conns[i].closing && !s.conns[i].upgraded {
+        if choked(s.conns[i]) { s.conns[i].left = !rx.is_empty(); break }
         let head = rx.view_of().find(0, rx.len(), "\r\n\r\n")
         if head == rx.len() {
             if rx.len() > MAX_HEAD { refuse(mut s.conns[i], 431) }
@@ -147,7 +170,7 @@ pub fn Server.input(mut s: Server, c: u32, now: u64, handle: Request -> Reply) {
 /// then call [[Server.input]].
 pub fn Server.checked(mut s: Server, c: u32, gen: u32, good: bool) -> bool {
     let i = c.to_u64()
-    if i >= s.conns.len() || !s.conns[i].live || s.conns[i].gen != gen || !s.conns[i].held { return false }
+    if !s.waits(c, gen) { return false }
     s.conns[i].held = false
     s.conns[i].refused = !good
     true
@@ -305,6 +328,8 @@ priv fn decode_path(target: [u8]) -> Vec<u8> fails { Bad } {
 /// Joins a chunked body. Answers where it ends, or `None` when it is not all there.
 priv fn unchunk(b: [u8], from: u64, max: u64, mut out: Vec<u8>) -> Option<u64> fails { Bad } {
     let at = from
+    // One byte per chunk is six times the size. More than that is not a body any more.
+    if b.len() - from > max * 6 + 65_536 { fail Bad { status: 413 } }
     loop {
         let eol = b.find(at, b.len(), "\r\n")
         if eol == b.len() {
@@ -321,7 +346,9 @@ priv fn unchunk(b: [u8], from: u64, max: u64, mut out: Vec<u8>) -> Option<u64> f
         if digits == 0 || (at + digits < eol && b[at + digits] != ';' && b[at + digits] != ' ') { fail Bad { status: 400 } }
         at = eol + 2
         if n == 0 {
+            let trailers = at
             loop {
+                if at - trailers > MAX_HEAD { fail Bad { status: 431 } }
                 let end = b.find(at, b.len(), "\r\n")
                 if end == b.len() {
                     if b.len() - at > MAX_HEAD { fail Bad { status: 431 } }

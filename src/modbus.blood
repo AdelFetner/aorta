@@ -108,6 +108,9 @@ priv struct Outcome {
     failed: std.bytes.Bytes
 }
 
+/// Whether anything answers there. An open serial line says nothing about that.
+pub fn Device.answers(d: Device) -> bool { d.misses == 0 }
+
 /// Something to publish.
 pub struct Message {
     pub topic: str
@@ -144,6 +147,14 @@ pub struct Device {
     priv asked_ms: u64 = 0
     /// When the line was last busy: RTU needs a pause between messages.
     priv quiet_ms: u64 = 0
+    /// After a timeout on a serial line: ask nothing before this, and ignore what comes.
+    priv rest_until: u64 = 0
+    /// Requests without an answer since the last one that had one.
+    priv misses: u64 = 0
+    /// Whether the last request was a write, so that writes and reads take turns.
+    priv wrote: bool = false
+    /// Address and value of the write under way, which the answer has to repeat.
+    priv echo: Vec<u8> = []
     priv next_poll: u64 = 0
     priv id: u16 = 0
     priv backoff_ms: u64 = 0
@@ -215,7 +226,7 @@ pub fn Device.wake_at(d: Device) -> u64 {
         .Down => d.retry_at
         .Up => {
             if !(d.asked is .Nothing) { return d.asked_ms + d.cfg.timeout_ms }
-            if !d.queue.is_empty() || d.at < d.blocks.len() { return d.quiet_ms + pause(d.cfg) }
+            if !d.queue.is_empty() || d.at < d.blocks.len() { return std.num.max<u64>(d.quiet_ms + pause(d.cfg), d.rest_until) }
             d.next_poll
         }
         _ => std.u64.MAX
@@ -240,6 +251,8 @@ pub fn Device.connected(mut d: Device, now: u64) {
     d.sent = 0
     d.at = d.blocks.len()
     d.asked = .Nothing
+    d.rest_until = 0
+    d.misses = 0
     d.quiet_ms = now
     d.next_poll = std.num.max<u64>(d.next_poll, now)
 }
@@ -272,11 +285,15 @@ pub fn Device.step(mut d: Device, now: u64) fails { Broken } {
         .Up => {
             if !(d.asked is .Nothing) {
                 if now < d.asked_ms + d.cfg.timeout_ms { return }
-                // On a shared line, one dead unit must not take the others down.
-                if !d.cfg.rtu { fail Broken { why: "no answer within ${d.cfg.timeout_ms} ms" } }
-                d.rx.clear()
                 d.errors += 1
                 d.error = "unit ${d.want_unit} does not answer"
+                d.misses += 1
+                // Nobody answers any more, so the connection may be the problem.
+                if !d.cfg.rtu && d.misses >= units(d) { fail Broken { why: "no answer within ${d.cfg.timeout_ms} ms" } }
+                // A late answer on a serial line looks just like the answer to the next question. So
+                // wait for it, and for silence.
+                if d.cfg.rtu { d.rest_until = now + std.num.min<u64>(d.cfg.timeout_ms, 1000) }
+                d.rx.clear()
                 if d.asked is .Write { fail_write(mut d, "no answer") } else { skip_unit(mut d) }
                 done(mut d, now)
             }
@@ -293,6 +310,13 @@ pub fn Device.step(mut d: Device, now: u64) fails { Broken } {
     }
 }
 
+/// How many units there are to read. Blocks are in their order.
+priv fn units(d: Device) -> u64 {
+    let n: u64 = 0
+    for i in 0..d.blocks.len() { if i == 0 || d.blocks[i].unit != d.blocks[i - 1].unit { n += 1 } }
+    n
+}
+
 /// Passes over what is left to read from a unit that is silent.
 priv fn skip_unit(mut d: Device) {
     let unit = d.blocks[d.at].unit
@@ -305,14 +329,21 @@ priv fn done(mut d: Device, now: u64) {
     d.quiet_ms = now
 }
 
-/// Sends the next request, commands first.
+/// Sends the next request. Commands go first, but every other one is a read while there are any, or a
+/// stream of commands would hide the machine.
 priv fn ask(mut d: Device, now: u64) {
-    if !(d.asked is .Nothing) || now < d.quiet_ms + pause(d.cfg) { return }
+    if !(d.asked is .Nothing) || now < d.quiet_ms + pause(d.cfg) || now < d.rest_until { return }
     let pdu: Vec<u8> = []
-    if d.queue.front() is .Some(w) {
-        pdu.push_bytes(w.pdu)
-        d.want_unit = w.unit
+    let reading = d.wrote && d.at < d.blocks.len()
+    d.wrote = false
+    if !reading && !d.queue.is_empty() {
+        if d.queue.front() is .Some(w) {
+            pdu.push_bytes(w.pdu)
+            d.echo = w.pdu.view_of()[1..5].to_vec()
+            d.want_unit = w.unit
+        }
         d.asked = .Write
+        d.wrote = true
     } else if d.at < d.blocks.len() {
         let k = d.at
         pdu.push(code(d.blocks[k].table))
@@ -376,6 +407,12 @@ priv fn next_answer(mut d: Device) -> Option<Frame> fails { Broken } {
 }
 
 pub fn Device.input(mut d: Device, now: u64) fails { Broken } {
+    if d.asked is .Nothing && now < d.rest_until {
+        // It is not over yet: a late answer, or a line full of noise.
+        d.rx.clear()
+        d.rest_until = std.num.max<u64>(d.rest_until, now + 50)
+        return
+    }
     while next_answer(mut d)? is .Some(f) {
         let id = if d.cfg.rtu { d.id } else { std.bytes.load_u16_be(d.rx, 0) }
         // A late answer to a request that was given up on.
@@ -383,8 +420,13 @@ pub fn Device.input(mut d: Device, now: u64) fails { Broken } {
         let got = d.rx.byte(f.from + 1)
         if got & 0x7f != d.want { fail Broken { why: "an answer to another question" } }
         let refused: Option<str> = if got & 0x80 != 0 { .Some(exception(d.rx.byte(f.from + 2))) } else { .None }
+        d.misses = 0
         if d.asked is .Write {
-            if refused is .Some(why) { fail_write(mut d, why) } else { finish_write(mut d) }
+            if refused is .Some(why) { fail_write(mut d, why) } else if f.to - f.from == 6 && d.rx.view_range(f.from + 2, f.to).eq(d.echo) {
+                finish_write(mut d)
+            } else {
+                fail_write(mut d, "the answer is about another write")
+            }
         } else {
             let k = d.at
             if refused is .Some(why) {
@@ -437,6 +479,17 @@ priv fn finish_poll(mut d: Device) {
 
 priv const MAX_WRITES: u64 = 256
 
+/// Whether all of `payload` is one JSON object. A command that was cut short must not be carried out
+/// by half.
+pub fn is_object(payload: [u8]) -> bool {
+    let text = payload.trim_ascii()
+    if text.is_empty() || text[0] != '{' { return false }
+    match (try std.json.Cursor.new(text).raw()) {
+        .Ok(raw) => raw.len() == text.len()
+        .Err(_) => false
+    }
+}
+
 /// Takes a command such as `{"setpoint": 21.5, "pump": true}` that arrived on `topic`. The result
 /// is published on `<topic>/result` once every write is done.
 pub fn Device.command(mut d: Device, topic: [u8], payload: [u8]) {
@@ -445,6 +498,10 @@ pub fn Device.command(mut d: Device, topic: [u8], payload: [u8]) {
     d.batches += 1
     let o = Outcome { batch: d.batches, left: 0, unit, written: std.bytes.Bytes.new(), failed: std.bytes.Bytes.new() }
     let split = d.cfg.topic.contains("{unit}")
+    if !is_object(payload) {
+        note(mut o.failed, "command", "\"that is not a JSON object\"")
+        return report(mut d, o)
+    }
     let r = try {
         let c = std.json.Cursor.new(payload.trim_ascii())
         while c.next_field()? is .Some(f) {

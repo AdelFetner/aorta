@@ -139,7 +139,7 @@ pub struct Vein {
     priv cell: bloodshot.MeshId
     priv lumps: [bloodshot.MeshId; 3]
     priv panel: bloodshot.MeshId
-    priv type_only: bool
+    priv layer: u32
     priv spp: u32
 }
 
@@ -244,6 +244,11 @@ priv fn thousands(n: u64) -> str {
     "$k,$pad$rest"
 }
 
+/// What it says over the dashboard, which is cut in between the flow and the title.
+priv fn caption(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: f32) {
+    line(mut view, mut stage, "c", "The dashboard is inside.", 40.0, ui.FACE_BOLD, 462.0, t, 0.3, 3.3)
+}
+
 priv fn words(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: f32) {
     let b = ui.FACE_BOLD
     let m = ui.FACE_SEMIBOLD
@@ -256,7 +261,7 @@ priv fn words(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stag
         let shown: u64 = if u >= 1.0 { 800_000 } else { n.to_u64() }
         line(mut view, mut stage, "n", thousands(shown), 118.0, b, 176.0, t, BURST + 0.35, 7.55)
         line(mut view, mut stage, "n2", "readings a second, on one CPU core", 27.0, m, 306.0, t, BURST + 0.7, 7.55)
-        line(mut view, mut stage, "in", "MQTT, Modbus, CoAP and HTTP in.", 46.0, b, 206.0, t, 7.85, CUT - 0.25)
+        line(mut view, mut stage, "in", "MQTT, Modbus and OPC UA in.", 46.0, b, 206.0, t, 7.85, CUT - 0.25)
         line(mut view, mut stage, "out", "Any cloud out.", 46.0, b, 262.0, t, 8.75, CUT - 0.25)
     }
     if t >= CUT {
@@ -270,7 +275,7 @@ impl bloodshot.Painter for Vein {
     fn draw(k: Vein, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
         v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
             let t = bloodshot.secs(sample.t_ns)
-            if k.type_only { words(mut v, mut stage, t) } else {
+            if k.layer == 1 { words(mut v, mut stage, t) } else if k.layer == 2 { caption(mut v, mut stage, t) } else {
                 plate(k, mut stage.scene3d, t, stage.shutter_s)
                 stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.06, bloom_threshold: 1.0, bloom_intensity: 0.10, bloom_radius_px: 22.0, vignette: 0.30 })
             }
@@ -279,19 +284,19 @@ impl bloodshot.Painter for Vein {
 }
 
 @derive(Copy)
-priv struct Settings { type_only: bool, spp: u32 }
+priv struct Settings { layer: u32, spp: u32 }
 
 priv fn controls(mut p: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
-    let layer = p.float(bloodshot.FloatParam { name: "layer", domain: .Look, initial: 0.0, min: 0.0, max: 1.0, help: "0 for the plate, 1 for the type" })?
+    let layer = p.float(bloodshot.FloatParam { name: "layer", domain: .Look, initial: 0.0, min: 0.0, max: 2.0, help: "0 for the plate, 1 for the type, 2 for the words over the dashboard" })?
     let spp = p.float(bloodshot.FloatParam { name: "spp", domain: .Look, initial: 16.0, min: 1.0, max: 256.0, help: "Paths per pixel" })?
-    Settings { type_only: layer > 0.5, spp: spp.to_u32() }
+    Settings { layer: layer.round().to_u32(), spp: spp.to_u32() }
 }
 
 priv fn film(s: Settings) -> bloodshot.Scene<Vein> fails { bloodshot.Error } {
     let g = bloodshot.Geometry3D {}
     let rig = Vein {
         vessel: g.add(vessel()), cell: g.add(cell()), lumps: [g.add(lump(1)), g.add(lump(2)), g.add(lump(3))]
-        panel: g.add(bloodshot.Mesh3D.panel()), type_only: s.type_only, spp: s.spp
+        panel: g.add(bloodshot.Mesh3D.panel()), layer: s.layer, spp: s.spp
     }
     let seq = bloodshot.Seq.new()
     let _ = seq.beat("Clogged")

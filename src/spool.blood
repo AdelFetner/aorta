@@ -26,8 +26,8 @@ priv const CHUNK: u64 = 1_048_576
 priv struct Seg {
     from: u64
     to: u64
-    /// Readings logged before `to`, since the start.
-    count: u64
+    /// How many readings are in it.
+    held: u64
 }
 
 /// One reading's place in the log.
@@ -72,6 +72,10 @@ pub struct Log {
     pub dropped: u64 = 0
     /// Failed disk writes in a row. The readings stay in memory meanwhile.
     pub disk_errors: u64 = 0
+    /// What is wrong with the disk, or empty.
+    pub trouble: str = ""
+    /// Readings that are not on disk yet.
+    priv unwritten: u64 = 0
     priv saved: u64 = std.u64.MAX
 }
 
@@ -139,7 +143,7 @@ priv fn recover(mut l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
         }
         if at == 0 { std.sys.Fs.remove(path)?; continue }
         l.logged += seen
-        l.segs.push(Seg { from, to: from + at, count: l.logged })
+        l.segs.push(Seg { from, to: from + at, held: seen })
         if first == std.u64.MAX { first = from }
         l.end = from + at
     }
@@ -205,45 +209,63 @@ pub fn Log.append(mut l: Log, kind: u8, topic: [u8], device: [u8], body: [u8]) {
     }
     l.end += HEAD + n
     l.logged += 1
+    l.unwritten += 1
     let cap = if on_disk(l) { l.o.max_memory * 4 } else { l.o.max_bytes }
     if l.mem.len() > cap && (!on_disk(l) || l.disk_errors > 0) { drop_from_memory(mut l, cap) }
 }
 
-/// Forgets the oldest readings held only in memory until an eighth of `cap` is free.
+/// Makes room in memory when the disk does not take more, or there is none. What the disk has stays
+/// there. Of the rest, the oldest readings are given up until an eighth of `cap` is free.
 priv fn drop_from_memory(mut l: Log, cap: u64) {
+    if l.written > l.mem_from {
+        l.mem.consume(l.written - l.mem_from)
+        l.mem_from = l.written
+        if l.mem.len() <= cap { return }
+    }
     let want = l.end - (cap - cap / 8)
-    if want <= l.mem_from { return }
-    let at = std.num.max<u64>(l.acked, l.mem_from)
+    let at = l.mem_from
     let lost: u64 = 0
     while at < want && at < l.end {
+        if at >= l.acked { lost += 1 }
+        l.unwritten -= 1
         at += HEAD + length(l.mem, at - l.mem_from)
-        lost += 1
     }
-    if at > l.acked {
-        l.dropped += lost
-        l.confirmed += lost
-        l.acked = at
-        l.next = std.num.max<u64>(l.next, at)
-        l.written = std.num.max<u64>(l.written, at)
-    }
+    // Readings before the gap may still be waiting on disk.
+    if l.acked >= l.mem_from { l.acked = std.num.max<u64>(l.acked, at) }
+    if l.next >= l.mem_from { l.next = std.num.max<u64>(l.next, at) }
     l.mem.consume(at - l.mem_from)
     l.mem_from = at
+    l.written = at
+    give_up(mut l, lost)
+}
+
+priv fn give_up(mut l: Log, lost: u64) {
+    l.dropped += lost
+    l.confirmed = std.num.min<u64>(l.confirmed + lost, l.logged)
 }
 
 /// Puts everything appended so far on disk. Call it before acknowledging the devices.
 pub fn Log.sync(mut l: Log) needs { std.sys.Fs } {
     if !on_disk(l) || l.written == l.end { return }
     match (try write_out(mut l)) {
-        .Ok(_) => { l.disk_errors = 0 }
-        .Err(_) => { l.disk_errors += 1 }
+        .Ok(_) => {
+            l.disk_errors = 0
+            l.trouble = ""
+        }
+        .Err(e) => {
+            l.disk_errors += 1
+            l.trouble = "cannot write to ${l.o.dir}: ${e.kind.message()}"
+        }
     }
     if l.end - l.acked > l.o.max_bytes { drop_segments(mut l) }
 }
 
 priv fn write_out(mut l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
     let n = l.segs.len()
+    let fresh = false
     if n == 0 || l.segs[n - 1].to != l.written || l.segs[n - 1].to - l.segs[n - 1].from >= SEGMENT {
-        l.segs.push(Seg { from: l.written, to: l.written, count: 0 })
+        l.segs.push(Seg { from: l.written, to: l.written, held: 0 })
+        fresh = true
     }
     let k = l.segs.len() - 1
     let from = l.segs[k].from
@@ -256,10 +278,15 @@ priv fn write_out(mut l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
         if put == 0 { fail std.sys.io(.Other { code: 5 }, l.o.dir) }
         at += put
     }
-    if l.o.fsync { std.sys.Fs.sync(fd, .Stable)? }
+    if l.o.fsync {
+        std.sys.Fs.sync(fd, .Stable)?
+        // A new file also needs its name to survive.
+        if fresh { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(l.o.dir))? }
+    }
     l.written = l.end
     l.segs[k].to = l.end
-    l.segs[k].count = l.logged
+    l.segs[k].held += l.unwritten
+    l.unwritten = 0
     if l.mem.len() > l.o.max_memory {
         l.mem.clear()
         l.mem_from = l.end
@@ -268,16 +295,32 @@ priv fn write_out(mut l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 priv fn drop_segments(mut l: Log) needs { std.sys.Fs } {
     while l.end - l.acked > l.o.max_bytes && l.segs.len() > 1 {
-        let s = l.segs[0]
-        l.dropped += s.count - l.confirmed
-        l.confirmed = s.count
-        l.acked = s.to
-        l.next = std.num.max<u64>(l.next, s.to)
+        let to = l.segs[0].to
+        // Some of its readings may be confirmed already: whatever the segments hold beyond what is waiting.
+        let all = l.unwritten
+        for s in l.segs { all += s.held }
+        let done = all.saturating_sub(l.pending())
+        give_up(mut l, l.segs[0].held.saturating_sub(done))
+        l.acked = std.num.max<u64>(l.acked, to)
+        l.next = std.num.max<u64>(l.next, l.acked)
         trim(mut l)
     }
 }
 
-/// The first reading at or after `at`, or `None` at the end of the log.
+/// How many readings a damaged segment had from `at` on, by counting the ones before.
+priv fn lost_from(l: Log, s: Seg, at: u64) -> u64 needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(seg_path(l.o.dir, s.from)) ?? []
+    let i: u64 = 0
+    let good: u64 = 0
+    while s.from + i < at && i + HEAD <= data.len() {
+        i += HEAD + length(data, i)
+        good += 1
+    }
+    s.held.saturating_sub(good)
+}
+
+/// The first reading at or after `at`. `None` at the end of the log, or when the disk cannot be read
+/// just now, for want of file descriptors for example. Ask again later.
 pub fn Log.read(mut l: Log, from: u64) -> Option<Rec> needs { std.sys.Fs } {
     let at = from
     while at < l.end {
@@ -287,19 +330,37 @@ pub fn Log.read(mut l: Log, from: u64) -> Option<Rec> needs { std.sys.Fs } {
         }
         let to = l.mem_from
         let start = l.mem_from
-        for s in l.segs {
-            if at < s.to { start = s.from; to = s.to; break }
+        let which = l.segs.len()
+        for k in 0..l.segs.len() {
+            if at < l.segs[k].to { start = l.segs[k].from; to = l.segs[k].to; which = k; break }
         }
         if at < start {
-            // Readings that never reached the disk were dropped here.
+            // Readings that never reached the disk were given up here.
             at = start
-        } else if load(mut l, at) ?? false {
-            return .Some(rec(l.chunk, 0, at, true))
-        } else {
-            // Damaged or gone. Lengths cannot be trusted either, so go on after the segment.
-            l.dropped += 1
-            at = to
+            continue
         }
+        let good = false
+        match (try load(mut l, at)) {
+            .Ok(x) => {
+                good = x
+                if l.disk_errors == 0 { l.trouble = "" }
+            }
+            .Err(e) if e.kind is .NotFound => ()
+            .Err(e) => {
+                l.trouble = "cannot read from ${l.o.dir}: ${e.kind.message()}"
+                return .None
+            }
+        }
+        if good { return .Some(rec(l.chunk, 0, at, true)) }
+        // Damaged or gone. Lengths cannot be trusted either, so go on after the segment.
+        if which < l.segs.len() {
+            let lost = lost_from(l, l.segs[which], at)
+            // The rest of it counts as empty from now on, however often this is asked.
+            l.segs[which].held -= lost
+            l.segs[which].to = std.num.max<u64>(at, l.segs[which].from + 1)
+            give_up(mut l, lost)
+        }
+        at = to
     }
     .None
 }

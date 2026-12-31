@@ -285,7 +285,11 @@ priv fn scalar_json(b: [u8], mut r: Reader, kind: u8, depth: u64, mut out: std.b
         20 => { let _ = u16_at(b, mut r)?; aorta.route.push_json_text(clean(text_at(b, mut r)?), mut out) }
         21 => aorta.route.push_json_text(clean(localized_at(b, mut r)?), mut out)
         22 => { skip_extension(b, mut r)?; out.push_bytes("null") }
-        23 => { if data_value(b, mut r, depth + 1, mut out)?.0 == 0 { out.push_bytes("null") } }
+        23 => {
+            let before = out.len()
+            let _ = data_value(b, mut r, depth + 1, mut out)?
+            if out.len() == before { out.push_bytes("null") }
+        }
         24 => { let _ = variant_json(b, mut r, depth + 1, mut out)? }
         25 => { skip_diagnostic(b, mut r, 0)?; out.push_bytes("null") }
         _ => fail Bad {}
@@ -297,8 +301,10 @@ priv fn clean(s: [u8]) -> Vec<u8> { if std.bytes.is_valid_utf8(s) { s.to_vec() }
 /// 100-nanosecond steps since 1601, as RFC 3339 text.
 priv fn push_time(t: i64, mut out: std.bytes.Bytes) {
     if t <= 116_444_736_000_000_000 || t >= 2_650_467_743_990_000_000 { out.push_bytes("null"); return }
-    let ns = (t - 116_444_736_000_000_000) * 100
-    if ns < 0 { out.push_bytes("null"); return }
+    let since = t - 116_444_736_000_000_000
+    // Nanoseconds in 64 bits end in 2262. Later dates mean "never" anyway.
+    if since > std.i64.MAX / 100 { out.push_bytes("null"); return }
+    let ns = since * 100
     out.push_byte('"')
     out.push_str(std.time.format_rfc3339(std.time.Timestamp { ns }))
     out.push_byte('"')
@@ -380,7 +386,7 @@ priv enum Phase {
 }
 
 /// What a write in progress belongs to.
-priv struct Write { request: u32, name: str }
+priv struct Write { request: u32, name: str, at_ms: u64 }
 
 /// The keys of one token of a secure channel.
 priv struct Token { id: u32, ours: aorta.uacrypt.Keys, theirs: aorta.uacrypt.Keys }
@@ -403,6 +409,7 @@ pub struct Client {
     priv since_ms: u64 = 0
     priv renew_at: u64 = 0
     priv wall_ms: u64 = 0
+    priv now_ms: u64 = 0
     priv channel: u32 = 0
     priv token: u32 = 0
     priv sequence: u32 = 0
@@ -452,7 +459,10 @@ pub fn Client.wants_dial(c: Client, now: u64) -> bool { c.state is .Down && now 
 pub fn Client.wake_at(c: Client) -> u64 {
     match c.state {
         .Down => c.retry_at
-        .Up => std.num.min<u64>(c.renew_at, c.heard_ms + c.keep_alive_ms)
+        .Up => {
+            let due = std.num.min<u64>(c.renew_at, c.heard_ms + c.keep_alive_ms)
+            if c.pending.is_empty() { due } else { std.num.min<u64>(due, c.pending[0].at_ms + c.cfg.timeout_ms) }
+        }
         _ => c.since_ms + c.cfg.timeout_ms
     }
 }
@@ -516,6 +526,10 @@ pub fn Client.lost(mut c: Client, why: str, now: u64) {
 /// Notices a server that went away, and renews the channel in time.
 pub fn Client.step(mut c: Client, now: u64, wall_ms: u64) needs { aorta.uacrypt.Native } fails { aorta.modbus.Broken } {
     c.wall_ms = wall_ms
+    c.now_ms = now
+    while c.pending.len() > 0 && now >= c.pending[0].at_ms + c.cfg.timeout_ms {
+        if (try c.pending.remove(0)) is .Ok(w) { report(mut c, w.name, .Some("no answer")) }
+    }
     let late = "no answer within ${c.cfg.timeout_ms / 1000} s"
     match c.state {
         .Down => ()
@@ -1137,6 +1151,7 @@ pub fn meaning(status: u32) -> str {
 
 /// Takes a command such as `{"setpoint": 21.5}`. Each write is answered on `<topic>/set/result`.
 pub fn Client.command(mut c: Client, payload: [u8]) needs { aorta.uacrypt.Native } {
+    if !aorta.modbus.is_object(payload) { return report(mut c, "command", .Some("that is not a JSON object")) }
     let r = try {
         let cur = std.json.Cursor.new(payload.trim_ascii())
         while cur.next_field()? is .Some(f) {
@@ -1154,7 +1169,7 @@ pub fn Client.command(mut c: Client, payload: [u8]) needs { aorta.uacrypt.Native
                 report(mut c, name, .Some("it cannot be encrypted"))
                 continue
             }
-            c.pending.push(Write { request: c.request, name: move name })
+            c.pending.push(Write { request: c.request, name: move name, at_ms: c.now_ms })
         }
     }
     if r is .Err(_) { report(mut c, "command", .Some("that is not a JSON object")) }
