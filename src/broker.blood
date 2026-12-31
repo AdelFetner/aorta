@@ -238,6 +238,8 @@ pub struct Broker {
     priv trie: aorta.trie.Trie
     /// Topic to its targets, until the next subscription changes.
     priv cache: std.SecureMap<Vec<u8>, Vec<aorta.trie.Target>>
+    /// The random key of every map here, so that nobody can pick topics that collide.
+    pub key: std.crypto.SipKey
     priv retained: std.SecureMap<Vec<u8>, Kept>
     priv hits: Vec<aorta.trie.Target>
     priv props: std.bytes.Bytes
@@ -250,7 +252,7 @@ priv const CACHE_TOPICS: u64 = 16_384
 
 pub fn Broker.new(key: std.crypto.SipKey, move limits: Limits, move users: Vec<User>, anonymous: bool, move flows: aorta.flow.Flows) -> Broker {
     Broker {
-        conns: [], dirty: [], flows: move flows, stats: Stats {}, limits: move limits
+        key, conns: [], dirty: [], flows: move flows, stats: Stats {}, limits: move limits
         users: move users, anonymous, free_conns: [], sessions: [], free_sessions: []
         by_id: std.SecureMap.with_key<Vec<u8>, u32>(key)
         trie: aorta.trie.Trie.new(key)

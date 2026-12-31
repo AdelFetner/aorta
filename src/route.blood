@@ -125,6 +125,7 @@ pub struct Route {
     pub value_name: str = "value"
     /// InfluxDB measurement.
     pub measurement: str = "readings"
+    pub rules: aorta.filter.Rules = aorta.filter.Rules {}
 }
 
 /// One finished reading, in buffers that are reused from message to message.
@@ -132,12 +133,18 @@ pub struct Reading {
     pub device: std.bytes.Bytes
     pub topic: std.bytes.Bytes
     pub body: std.bytes.Bytes
+    /// When it was taken, in milliseconds since 1970.
+    pub ts: u64 = 0
+    /// The chosen fields, as they appear in `body`.
     priv vals: std.bytes.Bytes
 }
 
 pub fn Reading.new() -> Reading {
     Reading { device: std.bytes.Bytes.new(), topic: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), vals: std.bytes.Bytes.new() }
 }
+
+/// Everything the reading says but when.
+pub fn Reading.values(r: Reading, f: Format) -> [u8] from { r } { if f is .Raw { r.body } else { r.vals } }
 
 /// Why a payload was turned away.
 @derive(Copy, Eq, Show)
@@ -163,6 +170,7 @@ pub fn Route.apply(r: Route, topic: [u8], payload: [u8], wall_ms: u64, mut w: Re
         r.topic.render(topic, w.device, mut w.topic)
         w.body.clear()
         w.body.push_bytes(payload)
+        w.ts = wall_ms
         each(w)
         return
     }
@@ -304,6 +312,7 @@ priv fn push_influx_text(s: [u8], mut out: std.bytes.Bytes) {
 }
 
 priv fn finish(r: Route, topic: [u8], ts: u64, mut w: Reading, each: Reading -> ()) {
+    w.ts = ts
     w.topic.clear()
     r.topic.render(topic, w.device, mut w.topic)
     w.body.clear()

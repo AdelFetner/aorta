@@ -37,12 +37,13 @@ test "secrets come from the environment" {
 test "mistakes are named" {
     provide { std.sys.Env.Test, aorta.serial.Port } {
         let up = "[[uplink]]\nname=\"c\"\nurl=\"mqtt://h\"\n"
-        let cases: [(str, str); 20] = [
+        let cases: [(str, str); 21] = [
             ("[[modbus]]\nname=\"m\"\naddress=\"h\"", "nothing to read")
             ("[[modbus]]\nname=\"m\"\nserial=\"/dev/x\"\nbaud=1", "baud must be")
             ("[[modbus]]\nname=\"m\"\naddress=\"h\"\nbaud=9600", "baud only makes sense")
             ("[[modbus]]\nname=\"m\"\naddress=\"h\"\ntopic=\"a/{x}\"", "only placeholder")
             ("[[modbus]]\nname=\"m\"\naddress=\"h\"\n[[modbus.read]]\nname=\"r\"\naddress=1\ntable=\"input\"\nwrite=true", "can be written")
+            ("[[uplink]]\nname=\"u\"\nurl=\"mqtt://h\"\n[[route]]\nfrom=\"a\"\nto=\"u\"\nmax_interval_ms=5", "needs on_change")
             ("[mqtt]\nlisten = 5", "listen must be a string")
             ("[mqtt]\nlisten = \"nowhere\"", "not \"nowhere\"")
             ("[mqtt]\nlisten = ", "line 2")

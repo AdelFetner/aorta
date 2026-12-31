@@ -1,0 +1,47 @@
+namespace aorta.filter
+
+priv fn filter(rules: Rules) -> Filter {
+    let bytes: [u8; 16] = [7; 16]
+    Filter.new(rules, std.crypto.SipKey.from_bytes(bytes))
+}
+
+test "only changes pass, each device by itself" {
+    let f = filter(Rules { on_change: true })
+    assert f.pass("t", "a", "\"x\":1", 0)
+    assert !f.pass("t", "a", "\"x\":1", 5)
+    assert f.pass("t", "b", "\"x\":1", 5)
+    assert f.pass("t", "a", "\"x\":2", 6)
+    assert f.pass("t", "a", "\"x\":1", 7)
+}
+
+test "a deadband ignores jitter but not a slow drift" {
+    let f = filter(Rules { on_change: true, deadband: 0.5 })
+    assert f.pass("t", "a", "\"x\":20.0,\"on\":true", 0)
+    assert !f.pass("t", "a", "\"x\":20.3,\"on\":true", 1)
+    assert !f.pass("t", "a", "\"x\":19.6,\"on\":true", 2)
+    assert f.pass("t", "a", "\"x\":20.3,\"on\":false", 3)
+    // Compared with what was last sent, so a drift adds up.
+    assert !f.pass("t", "a", "\"x\":20.7,\"on\":false", 4)
+    assert f.pass("t", "a", "\"x\":20.8,\"on\":false", 5)
+}
+
+test "limits in time" {
+    let f = filter(Rules { min_ms: 100 })
+    assert f.pass("t", "a", "1", 1000) && !f.pass("t", "a", "2", 1099) && f.pass("t", "a", "3", 1100)
+    // The clock was set back.
+    assert f.pass("t", "a", "4", 10)
+    let g = filter(Rules { on_change: true, max_ms: 100 })
+    assert g.pass("t", "a", "1", 1000) && !g.pass("t", "a", "1", 1099) && g.pass("t", "a", "1", 1100)
+}
+
+test "what counts as the same" {
+    for (a, b) in [("\"a1\":[1,2.5],\"s\":\"x\"", "\"a1\":[1.2,2.4],\"s\":\"x\""), ("a=1,b=-0.1", "a=0.9,b=0.1"), ("1e2", "100.2")] { assert same(a, b, 0.5) }
+    for (a, b) in [("\"s\":\"v1\"", "\"s\":\"v2\""), ("\"x\":1", "\"x\":null"), ("\"x\":1", "\"y\":1"), ("\"x\":1", "\"x\":1,\"y\":1"), ("\"x1\":1", "\"x2\":1"), ("\"s\":\"\\\"1\"", "\"s\":\"\\\"2\""), ("1", "2")] { assert !same(a, b, 0.5) }
+}
+
+test "a filter does not grow without end" {
+    let f = filter(Rules { on_change: true })
+    let big = std.bytes.Bytes.zeroed(1_000_000)
+    for i in 0..100 { assert f.pass("t", "$i", big, 0) }
+    assert f.last.len() < 40
+}

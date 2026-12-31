@@ -169,7 +169,7 @@ aorta speaks OPC UA without signing or encryption (security policy `None`), so k
 | `user`, `password` | | MQTT login or HTTP basic auth |
 | `timeout` | `15` | Seconds without an answer before reconnecting |
 | `qos` | `1` | MQTT: 0 or 1 |
-| `window` | `64` | MQTT with `qos = 1`: messages sent and not confirmed yet |
+| `window` | `64` | MQTT with `qos = 1`: messages sent and not confirmed yet. A cloud 50 ms away confirms at most `window` × 20 messages a second, so raise this or `batch` if you send more |
 | `client_id` | `"aorta-<name>"` | MQTT |
 | `mqtt_version` | `"3.1.1"` | or `"5"` |
 | `keep_alive` | `30` | MQTT, in seconds |
@@ -191,5 +191,11 @@ There is no batching delay to set. Whatever piled up while the last message was 
 | `fields` | all | Fields to keep: `"a"`, `"a.b"` or `"a.b as c"` |
 | `value_name` | `"value"` | What to call a payload that is a bare value, such as `21.5` |
 | `measurement` | `"readings"` | InfluxDB measurement |
+| `on_change` | `false` | Send a reading only when one of its fields changed since the last one sent for that device |
+| `deadband` | `0` | Numbers count as changed when they moved at least this much. Turns `on_change` on |
+| `min_interval_ms` | `0` | Send at most one reading per device in this time, and skip the others |
+| `max_interval_ms` | `0` | With `on_change`: send one after this long even if nothing changed, so that the cloud knows the device lives |
+
+A field that always changes, such as a counter or a time, defeats `on_change`: leave it out with `fields`. Skipped readings still reach local subscribers.
 
 Templates know `{1}`, `{2}`... for topic levels, `{topic}` and `{device}`. A payload that is an array makes one reading per element.

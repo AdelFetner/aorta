@@ -3,12 +3,16 @@ namespace aorta.flow
 
 pub struct Flows {
     pub routes: Vec<aorta.route.Route>
+    /// One per route.
+    priv filters: Vec<aorta.filter.Filter> = []
     pub uplinks: Vec<aorta.uplink.Uplink>
     /// Wall-clock time in milliseconds, for readings that do not bring their own.
     pub wall_ms: u64 = 0
     /// Readings produced, and payloads that could not be understood.
     pub readings: u64 = 0
     pub unreadable: u64 = 0
+    /// Readings that were not sent because they said nothing new.
+    pub unchanged: u64 = 0
     priv scratch: aorta.route.Reading
 }
 
@@ -16,23 +20,37 @@ pub fn Flows.new(move routes: Vec<aorta.route.Route>, move uplinks: Vec<aorta.up
     Flows { routes: move routes, uplinks: move uplinks, scratch: aorta.route.Reading.new() }
 }
 
+/// Replaces every route. What the filters knew starts over.
+pub fn Flows.set_routes(mut f: Flows, move routes: Vec<aorta.route.Route>, key: std.crypto.SipKey) {
+    f.filters = [aorta.filter.Filter.new(r.rules, key) for r in routes]
+    f.routes = move routes
+}
+
 /// Runs a message through one route and queues what comes out.
 pub fn Flows.offer(mut f: Flows, route: u32, topic: [u8], payload: [u8]) {
     let i = route.to_u64()
     let u = f.routes[i].uplink.to_u64()
-    match (try queue(f.routes[i], mut f.uplinks[u].log, topic, payload, f.wall_ms, mut f.scratch)) {
-        .Ok(n) => { f.readings += n }
+    match (try queue(f.routes[i], mut f.filters[i], mut f.uplinks[u].log, topic, payload, f.wall_ms, mut f.scratch)) {
+        .Ok((sent, kept)) => {
+            f.readings += sent
+            f.unchanged += kept
+        }
         .Err(_) => { f.unreadable += 1 }
     }
 }
 
-priv fn queue(r: aorta.route.Route, mut log: aorta.spool.Log, topic: [u8], payload: [u8], wall_ms: u64, mut w: aorta.route.Reading) -> u64
+/// Answers how many readings were queued, and how many the filter kept back.
+priv fn queue(r: aorta.route.Route, mut only: aorta.filter.Filter, mut log: aorta.spool.Log, topic: [u8], payload: [u8], wall_ms: u64, mut w: aorta.route.Reading) -> (u64, u64)
     fails { aorta.route.NotJson }
 {
-    let n: u64 = 0
+    let sent: u64 = 0
+    let kept: u64 = 0
+    let filtering = r.rules.are_on()
     r.apply(topic, payload, wall_ms, mut w) { x =>
-        log.append(r.format.code(), x.topic, x.device, x.body)
-        n += 1
+        if filtering && !only.pass(topic, x.device, x.values(r.format), x.ts) { kept += 1 } else {
+            log.append(r.format.code(), x.topic, x.device, x.body)
+            sent += 1
+        }
     }?
-    n
+    (sent, kept)
 }

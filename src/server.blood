@@ -324,7 +324,7 @@ priv fn set_routes(mut w: World, move rules: Vec<aorta.config.Rule>) {
         filters.push(std.bytes.of_str(from))
         routes.push(move route)
     }
-    w.b.flows.routes = move routes
+    w.b.flows.set_routes(move routes, w.b.key)
     w.b.set_routes(move filters)
 }
 
