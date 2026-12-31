@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Writes the numbers in results/ into the tables of README.md and docs/benchmarks.md, and the charts.
 
-Each gateway ran three times. The table has the middle one, except for losses, which are the worst.
+Each gateway ran three times. The tables have the middle one, except for losses and the
+most memory used, which are the worst.
 """
 import json, re
 from pathlib import Path
@@ -34,7 +35,7 @@ for g in NAMES:
     of = lambda mode, key: [o[key] for o in outages if o["gateway"] == g and o["mode"] == mode]
     facts[g] = {
         "runs": (len(of("outage", "lost")), len(of("kill", "lost"))), "outage": max(of("outage", "lost_pct")), "kill": max(of("kill", "lost_pct")),
-        "ram": median(of("outage", "rss_mb")), "peak": median(of("outage", "peak_rss_mb") + of("kill", "peak_rss_mb")),
+        "ram": median(of("outage", "rss_mb")), "peak": max(of("outage", "peak_rss_mb") + of("kill", "peak_rss_mb")),
         "rate": best, "cpu": median(d["cpu_s"] / 4 for d in by[10000]) if 10000 in by else None,
         "p99": median(d["p99_ms"] for d in by[10000]) if 10000 in by else None,
     }
@@ -81,13 +82,14 @@ def chart(ink, soft, rail, mine, other):
     for i, (g, name) in enumerate(NAMES.items()):
         y = TOP + i * ROW
         me = g == "aorta"
-        out.append(f'<text x="{LEFT - 14}" y="{y + 15}" text-anchor="end" fill="{ink if me else soft}"{" font-weight=" + chr(34) + "700" + chr(34) if me else ""}>{name}</text>')
+        out.append(f'<text x="{LEFT - 14}" y="{y + 15}" text-anchor="end" fill="{ink if me else soft}"{" font-weight=" + chr(34) + "700" + chr(34) if me else ""}>{name.removesuffix(" Gateway")}</text>')
         for x, _, _, key, top, show in panels:
             v = facts[g][key]
             room = half - 62
-            w = max(v / top * room, 3)
+            w = max(v / top * room, 2) if v else 0
             r = min(4, w / 2)
-            out.append(f'<path d="M{x:.0f} {y}h{w - r:.1f}q{r} 0 {r} {r}v{20 - 2 * r}q0 {r} -{r} {r}h-{w - r:.1f}z" fill="{mine if me else other}"/>')
+            if v:
+                out.append(f'<path d="M{x:.0f} {y}h{w - r:.1f}q{r} 0 {r} {r}v{20 - 2 * r}q0 {r} -{r} {r}h-{w - r:.1f}z" fill="{mine if me else other}"/>')
             out.append(f'<text x="{x + w + 8:.1f}" y="{y + 15}" fill="{ink if me else soft}"{" font-weight=" + chr(34) + "700" + chr(34) if me else ""}>{show(v)}</text>')
     out.append(f'<path d="M{LEFT} {TOP - 6}v{ROW * len(NAMES) - 2}M{LEFT + half + GAP:.0f} {TOP - 6}v{ROW * len(NAMES) - 2}" stroke="{rail}" fill="none"/></svg>\n')
     return "".join(out)

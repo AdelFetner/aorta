@@ -297,7 +297,7 @@ def ekuiper(tmp):
     ask("/streams", {"sql": 'CREATE STREAM d () WITH (DATASOURCE="devices/+/telemetry", FORMAT="JSON", TYPE="mqtt", CONF_KEY="in")'})
     ask("/rules", {"id": "r", "sql": "SELECT device, temperature, humidity, seq, sent_ns FROM d",
                    "actions": [{"mqtt": {"server": f"tcp://127.0.0.1:{OUT}", "topic": "telemetry", "clientId": "ek-out", "qos": 1, "sendSingle": True, "enableCache": True,
-                                         "memoryCacheThreshold": 1024, "bufferPageSize": 256, "maxDiskCache": 1024000, "resendInterval": "1ms"}}],
+                                         "memoryCacheThreshold": 102400, "bufferPageSize": 256, "maxDiskCache": 1024000, "resendInterval": "1ms"}}],
                    "options": {"qos": 1, "checkpointInterval": "1s"}})
     time.sleep(1)
     os.killpg(p.pid, signal.SIGTERM)
