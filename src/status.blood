@@ -28,7 +28,7 @@ pub fn health(w: aorta.server.World) -> str {
     out.push_bytes("],\"machines\":[")
     first = true
     for d in w.devices {
-        if !d.is_well() { all = false }
+        if !d.is_well() || (d.is_modbus() && !d.error().is_empty()) { all = false }
         item(mut out, mut first, d.name(), d.is_well(), d.error())
         out.push_byte('}')
     }

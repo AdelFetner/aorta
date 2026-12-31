@@ -328,3 +328,32 @@ test "RTU: noise cannot keep the line at rest for ever" {
     }
     assert false
 }
+
+test "RTU over TCP: commands do not outlive a converter that went away" {
+    let ps: Vec<Point> = [writable("a", 0, .U16), writable("b", 1, .U16), Point { unit: 2, ..writable("c", 0, .U16) }]
+    let d = ready_device(Config { name: "bus", host: "h", topic: "t", points: move ps, rtu: true })
+    d.command("t/set", "{\"a\":1,\"b\":2,\"c\":3}")
+    d.step(10)?
+    assert (try d.step(2010)) is .Err(_)
+    // The rest for the silent unit fails with it. The other unit may still answer.
+    assert d.queue.len() == 1
+    d.lost("again", 2010)
+    assert d.retry_at == 2010
+    d.dialing(2010)
+    d.lost("refused", 2011)
+    assert d.retry_at > 2400 && d.queue.is_empty() && d.error == "refused"
+    let said = heard(mut d)
+    assert said.contains("\"ok\":false,\"written\":{},") && said.contains("\"c\":\"refused\"")
+}
+
+test "an error is over once a poll finds nothing wrong" {
+    let d = device([point("a", 0, .U16)], 0)
+    d.step(0)?
+    d.tx.clear()
+    d.rx.push_bytes(b"\x00\x01\x00\x00\x00\x03\x01\x83\x02")
+    d.input(1)?
+    assert d.error.contains("no such address")
+    d.step(1000)?
+    reply(mut d, b"\x00\x07")?
+    assert d.error == ""
+}

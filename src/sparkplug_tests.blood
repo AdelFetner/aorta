@@ -5,8 +5,9 @@ priv fn nodes() -> Nodes { Nodes.new(std.crypto.SipKey.from_bytes(b"0123456789ab
 priv fn read(mut n: Nodes, topic: str, payload: [u8], now: u64) -> str {
     let out = std.bytes.Bytes.new()
     match (try n.read(topic, payload, now, mut out)) {
-        .Ok(.Some(ts)) => "$ts ${out.to_str() ?? "?"}"
-        .Ok(.None) => "nothing"
+        .Ok(readings) => if readings.is_empty() { "nothing" } else {
+            std.text.join([("${x.ts} ${std.text.from_utf8_lossy(out.view_range(x.from, x.to))}") for x in readings], " ")
+        }
         .Err(_) => "bad"
     }
 }
@@ -29,6 +30,26 @@ test "names are learned once and used from then on" {
     assert read(mut n, "spBv1.0/g/NCMD/n", DATA, 45_000) == "nothing"
 }
 
+/// One value of "T": its own time, and whether it is from before.
+priv fn sample(at: u8, value: u8, old: bool) -> Vec<u8> {
+    let v: Vec<u8> = [0x12, if old { 11 } else { 9 }, 0x0a, 1, 'T', 0x18, at, 0x20, 3, 0x50, value]
+    if old { v.push(0x28); v.push(1) }
+    v
+}
+
+test "values from an outage keep their own times" {
+    let n = nodes()
+    let m: Vec<u8> = [0x08, 9]
+    m.push_bytes(sample(9, 30, false))
+    // The time it brings is the usual difference of a few milliseconds, and says nothing.
+    assert read(mut n, "spBv1.0/g/NDATA/n", m, 0) == "9 {\"T\":30}"
+    m.push_bytes(sample(3, 10, true))
+    m.push_bytes(sample(6, 20, true))
+    assert read(mut n, "spBv1.0/g/NDATA/n", m, 0) == "3 {\"T\":10} 6 {\"T\":20} 9 {\"T\":30}"
+    m.push_bytes(sample(6, 21, true))
+    assert read(mut n, "spBv1.0/g/NDATA/n", m, 0) == "3 {\"T\":10} 6 {\"T\":20} 6 {\"T\":21} 9 {\"T\":30}"
+}
+
 test "what it asks can be read back" {
     let n = nodes()
     let m = rebirth(300)
@@ -48,8 +69,11 @@ test "any bytes give valid JSON or nothing" (seed: u64, mut t: std.Tape) {
         for _ in 0..t.pick(4) { let i = t.pick(b.len()); b[i] = t.pick(256).to_u8() }
         for _ in 0..t.pick(12) { b.push(t.pick(256).to_u8()) }
         let said = read(mut n, "spBv1.0/g/${kinds[t.pick(4)]}/n", b, 0)
-        let brace = said.find("{") ?? continue
-        let text = said[brace..].clone()
-        assert std.json.Cursor.new(text).raw()?.len() == text.len()
+        for part in said.split("} ") {
+            let brace = part.find("{") ?? continue
+            let text = part[brace..].clone()
+            if !text.ends_with("}") { text.push("}") }
+            assert std.json.Cursor.new(text).raw()?.len() == text.len()
+        }
     }
 }
