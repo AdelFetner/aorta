@@ -2,7 +2,7 @@
 
 <img src="docs/brand/aorta.svg" alt="aorta" width="320">
 
-**An IoT gateway in one 5 MB file. The internet goes down, your data does not.**
+**The main artery between your machines and your cloud. An IoT gateway in 6 MB of memory.**
 
 [Install](#install) · [Benchmarks](docs/benchmarks.md) · [Configuration](docs/config.md) · [Examples](examples/)
 
