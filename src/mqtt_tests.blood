@@ -1,0 +1,188 @@
+namespace aorta.mqtt
+
+priv fn frame(b: [u8]) -> Frame fails { Bad } {
+    next_frame(b, 0, 1_000_000)? ?? Frame { head: 0, from: 0, to: 0 }
+}
+
+priv fn why_connect(b: [u8]) -> Option<Why> {
+    match (try { read_connect(b, frame(b)?)? }) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.why)
+    }
+}
+
+priv fn random_bytes(mut t: std.Tape, max: u64) -> Vec<u8> {
+    let n = t.pick(max + 1)
+    let v: Vec<u8> = []
+    for _ in 0..n { v.push(t.pick(256).to_u8()) }
+    v
+}
+
+test "a frame waits for its last byte" {
+    let b: Vec<u8> = b"\x30\x05hello"
+    for cut in 0..b.len() { assert next_frame(b.view_of()[0..cut], 0, 100)? is .None }
+    let f = frame(b)?
+    assert f.kind() == PUBLISH && f.from == 2 && f.to == 7
+}
+
+test "a frame longer than the limit is refused before it is buffered" {
+    let r = try next_frame(b"\x30\xff\x7f", 0, 1000)
+    assert r is .Err(Bad { why: .TooBig })
+}
+
+test "a length of five bytes is refused" {
+    let r = try next_frame(b"\x30\xff\xff\xff\xff\x01", 0, 1_000_000_000)
+    assert r is .Err(Bad { why: .Length })
+}
+
+test "varints survive a round trip at every width" {
+    let sizes: [u64; 9] = [0, 1, 127, 128, 16383, 16384, 2097151, 2097152, 268435455]
+    for n in sizes {
+        let out = std.bytes.Bytes.new()
+        push_varint(mut out, n)
+        assert out.len() == varint_len(n)
+        let r = Reader { at: 0, end: out.len() }
+        assert varint_at(out, mut r)? == n
+    }
+}
+
+test "connect survives a round trip" {
+    for v5 in [false, true] {
+        let out = std.bytes.Bytes.new()
+        push_connect(mut out, Hello { version: if v5 { 5 } else { 4 }, client_id: "pump-1", user: "u", password: "secret", keep_alive: 30, clean: false })
+        let f = frame(out)?
+        assert f.to == out.len()
+        let c = read_connect(out, f)?
+        assert c.keep_alive == 30 && !c.clean && c.will is .None
+        assert out.view_range(c.client_id.from, c.client_id.to).eq("pump-1")
+        let .Some(u) = c.user else { assert false; return }
+        assert out.view_range(u.from, u.to).eq("u")
+        let .Some(p) = c.password else { assert false; return }
+        assert out.view_range(p.from, p.to).eq("secret")
+    }
+}
+
+test "connect refuses what the spec refuses" {
+    // Reserved flag bit set.
+    assert why_connect(b"\x10\x0c\x00\x04MQTT\x04\x01\x00\x3c\x00\x00") is .Some(.Flags)
+    // Unknown protocol level.
+    assert why_connect(b"\x10\x0c\x00\x04MQTT\x09\x02\x00\x3c\x00\x00") is .Some(.Version)
+    // Will QoS without a will.
+    assert why_connect(b"\x10\x0c\x00\x04MQTT\x04\x0a\x00\x3c\x00\x00") is .Some(.Flags)
+    // Bytes after the last field.
+    assert why_connect(b"\x10\x0d\x00\x04MQTT\x04\x02\x00\x3c\x00\x00x") is .Some(.Length)
+    // Client id longer than the packet.
+    assert why_connect(b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x3c\x00\x09") is .Some(.Truncated)
+}
+
+test "a will is read whole" {
+    let b: Vec<u8> = b"\x10\x16\x00\x04MQTT\x04\x2e\x00\x3c\x00\x01c\x00\x02w/\x00\x03bye"
+    let c = read_connect(b, frame(b)?)?
+    let .Some(w) = c.will else { assert false; return }
+    assert b.view_range(w.topic.from, w.topic.to).eq("w/") && b.view_range(w.payload.from, w.payload.to).eq("bye")
+    assert w.qos == 1 && w.retain
+}
+
+test "publish survives a round trip" (seed: u64, mut t: std.Tape) {
+    let payload = random_bytes(mut t, 300)
+    let qos = t.pick(3).to_u8()
+    let retain = t.pick(2) == 1
+    let v5 = t.pick(2) == 1
+    let id = (t.pick(65535) + 1).to_u16()
+    let out = std.bytes.Bytes.new()
+    push_publish(mut out, "plant/7/temp", payload, Meta { qos, retain, id }, "", v5)
+    let f = frame(out)?
+    assert f.to == out.len()
+    let p = read_publish(out, f, v5)?
+    assert out.view_range(p.topic.from, p.topic.to).eq("plant/7/temp")
+    assert out.view_range(p.payload.from, p.payload.to).eq(payload)
+    assert p.qos == qos && p.retain == retain && p.id == (if qos > 0 { id } else { 0 })
+}
+
+test "publish refuses wildcards, QoS 3, NULs and packet id 0" {
+    let cases: [([u8; 8], Why); 4] = [
+        (b"\x30\x06\x00\x03a/#x", .Topic),
+        (b"\x36\x06\x00\x03a/bx", .Flags),
+        (b"\x30\x06\x00\x03a\x00bx", .Text),
+        (b"\x32\x06\x00\x02ab\x00\x00", .PacketId),
+    ]
+    for (b, why) in cases {
+        let r = try { read_publish(b, frame(b)?, false)? }
+        let .Err(e) = r else { assert false; return }
+        assert e.why == why
+    }
+}
+
+test "acks survive a round trip" {
+    for kind in [PUBACK, PUBREC, PUBREL, PUBCOMP] {
+        for v5 in [false, true] {
+            let out = std.bytes.Bytes.new()
+            push_ack(mut out, kind, 777, 0x10, v5)
+            let f = frame(out)?
+            assert f.kind() == kind && f.to == out.len()
+            let a = read_ack(out, f, v5)?
+            assert a.id == 777 && a.code == (if v5 { 0x10 } else { 0 })
+        }
+    }
+}
+
+test "a repeated property is refused" {
+    // Two topic aliases in one PUBLISH.
+    let b: Vec<u8> = b"\x30\x0a\x00\x01a\x06\x23\x00\x01\x23\x00\x02"
+    let r = try { read_publish(b, frame(b)?, true)? }
+    assert r is .Err(Bad { why: .Property })
+}
+
+test "message properties travel on, hop properties do not" {
+    // expiry 9, alias 1, content type "j", user property a=b
+    let b: Vec<u8> = b"\x30\x18\x00\x01t\x13\x02\x00\x00\x00\x09\x23\x00\x01\x03\x00\x01j\x26\x00\x01a\x00\x01bX"
+    let p = read_publish(b, frame(b)?, true)?
+    assert p.props.message_expiry == 9 && p.props.topic_alias == 1 && p.payload.len() == 1
+    let props = std.bytes.Bytes.new()
+    forward_props(b, p.props, mut props)?
+    assert props.view_of().eq(b"\x03\x00\x01j\x26\x00\x01a\x00\x01b")
+    let out = std.bytes.Bytes.new()
+    push_publish(mut out, "t", "X", Meta { has_expiry: true, expiry: 4 }, props, true)
+    let q = read_publish(out, frame(out)?, true)?
+    assert q.props.message_expiry == 4 && q.payload.len() == 1
+}
+
+test "random bytes never trap a reader" (seed: u64, mut t: std.Tape) {
+    let b = random_bytes(mut t, 80)
+    // Half the time, make the length honest so that the readers get past the framing.
+    if b.len() > 2 && t.pick(2) == 1 { b[1] = (b.len() - 2).to_u8() }
+    let v5 = t.pick(2) == 1
+    let r = try next_frame(b, 0, 1000)
+    if r is .Ok(.Some(f)) {
+        let _ = try read_connect(b, f)
+        let _ = try read_publish(b, f, v5)
+        let _ = try read_ack(b, f, v5)
+        let _ = try read_subscribe(b, f, v5)
+        let _ = try read_connack(b, f, v5)
+        assert f.to <= b.len()
+    }
+}
+
+test "filters" {
+    let good: [str; 7] = ["#", "+", "a/#", "+/b/+", "/", "a//b", "$$SYS/#"]
+    for f in good { assert valid_filter(f) }
+    let bad: [str; 6] = ["", "a#", "a/#/b", "a+", "+a/b", "#/"]
+    for f in bad { assert !valid_filter(f) }
+}
+
+test "matching follows the examples in the spec" {
+    let yes: [(str, str); 12] = [
+        ("sport/tennis/player1/#", "sport/tennis/player1"),
+        ("sport/tennis/player1/#", "sport/tennis/player1/score/wimbledon"),
+        ("sport/#", "sport"), ("#", "a/b"), ("sport/tennis/+", "sport/tennis/player1"),
+        ("sport/+", "sport/"), ("+/+", "/finance"), ("/+", "/finance"),
+        ("$$SYS/#", "$$SYS/x"), ("$$SYS/monitor/+", "$$SYS/monitor/Clients"), ("a/b", "a/b"), ("+/b/#", "a/b"),
+    ]
+    for (f, t) in yes { assert matches(f, t) }
+    let no: [(str, str); 9] = [
+        ("sport/tennis/+", "sport/tennis/player1/ranking"), ("sport/+", "sport"), ("+", "/finance"),
+        ("#", "$$SYS/x"), ("+/monitor/Clients", "$$SYS/monitor/Clients"), ("a/b", "a/bc"),
+        ("a/b", "a"), ("a/b/c", "a/b"), ("a/+/c", "a/b/d"),
+    ]
+    for (f, t) in no { assert !matches(f, t) }
+}

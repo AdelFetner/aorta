@@ -1,0 +1,610 @@
+/// MQTT 3.1.1 and 5.0 on the wire: finding a packet in a receive buffer, reading the packets a
+/// gateway takes in, and writing the ones it sends. Nothing here touches a socket or copies a
+/// payload: every reader returns offsets into the caller's buffer.
+namespace aorta.mqtt
+
+pub const CONNECT: u8 = 1
+pub const CONNACK: u8 = 2
+pub const PUBLISH: u8 = 3
+pub const PUBACK: u8 = 4
+pub const PUBREC: u8 = 5
+pub const PUBREL: u8 = 6
+pub const PUBCOMP: u8 = 7
+pub const SUBSCRIBE: u8 = 8
+pub const SUBACK: u8 = 9
+pub const UNSUBSCRIBE: u8 = 10
+pub const UNSUBACK: u8 = 11
+pub const PINGREQ: u8 = 12
+pub const PINGRESP: u8 = 13
+pub const DISCONNECT: u8 = 14
+
+/// The peer broke the protocol; the connection has to go.
+@derive(Copy, Eq, Show)
+pub struct Bad {
+    pub why: Why
+}
+
+@derive(Copy, Eq, Show)
+pub enum Why {
+    Length
+    TooBig
+    Truncated
+    Flags
+    Protocol
+    Version
+    Topic
+    Text
+    PacketId
+    Property
+}
+
+/// Where one packet sits in a buffer: its fixed-header byte and body `[from, to)`.
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    pub head: u8
+    pub from: u64
+    pub to: u64
+}
+
+pub fn Frame.kind(f: Frame) -> u8 { f.head >> 4 }
+
+/// The packet starting at `at`, or `None` when the buffer does not hold all of it yet.
+/// `max` bounds the body, so a peer cannot make the caller buffer without limit.
+pub fn next_frame(b: [u8], at: u64, max: u64) -> Option<Frame> fails { Bad } {
+    let have = b.len()
+    if at + 2 > have { return .None }
+    let len: u64 = 0
+    let shift: u64 = 0
+    let i = at + 1
+    loop {
+        if i >= have { return .None }
+        let c = b[i].to_u64()
+        i += 1
+        len = len | ((c & 0x7f) << shift)
+        if c < 0x80 { break }
+        shift += 7
+        if shift > 21 { fail Bad { why: .Length } }
+    }
+    if len > max { fail Bad { why: .TooBig } }
+    if i + len > have { return .None }
+    .Some(Frame { head: b[at], from: i, to: i + len })
+}
+
+/// A byte range of the buffer a packet was read from.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+}
+
+pub fn Span.len(s: Span) -> u64 { s.to - s.from }
+
+/// Reads forward through one packet body and refuses to leave it.
+@derive(Copy)
+priv struct Reader {
+    at: u64
+    end: u64
+}
+
+priv fn u8_at(b: [u8], mut r: Reader) -> u8 fails { Bad } {
+    if r.at >= r.end { fail Bad { why: .Truncated } }
+    let v = b[r.at]
+    r.at += 1
+    v
+}
+
+priv fn u16_at(b: [u8], mut r: Reader) -> u16 fails { Bad } {
+    if r.end - r.at < 2 { fail Bad { why: .Truncated } }
+    let v = std.bytes.load_u16_be(b, r.at)
+    r.at += 2
+    v
+}
+
+priv fn u32_at(b: [u8], mut r: Reader) -> u32 fails { Bad } {
+    if r.end - r.at < 4 { fail Bad { why: .Truncated } }
+    let v = std.bytes.load_u32_be(b, r.at)
+    r.at += 4
+    v
+}
+
+priv fn bytes_at(b: [u8], mut r: Reader) -> Span fails { Bad } {
+    let n = u16_at(b, mut r)?.to_u64()
+    if r.end - r.at < n { fail Bad { why: .Truncated } }
+    let s = Span { from: r.at, to: r.at + n }
+    r.at += n
+    s
+}
+
+/// UTF-8 text without U+0000, which MQTT forbids everywhere.
+priv fn text_at(b: [u8], mut r: Reader) -> Span fails { Bad } {
+    let s = bytes_at(b, mut r)?
+    if !std.bytes.is_valid_utf8_range(b, s.from, s.to) { fail Bad { why: .Text } }
+    if b.find_byte(s.from, s.to, 0) != s.to { fail Bad { why: .Text } }
+    s
+}
+
+priv fn varint_at(b: [u8], mut r: Reader) -> u64 fails { Bad } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let c = u8_at(b, mut r)?.to_u64()
+        v = v | ((c & 0x7f) << shift)
+        if c < 0x80 { break }
+        shift += 7
+        if shift > 21 { fail Bad { why: .Length } }
+    }
+    v
+}
+
+/// The MQTT 5 properties aorta acts on. Every other property is checked and skipped.
+@derive(Copy, Eq, Show)
+pub struct Props {
+    pub session_expiry: u32 = 0
+    pub receive_max: u16 = 65535
+    pub max_packet: u32 = 0
+    pub topic_alias: u16 = 0
+    pub message_expiry: u32 = 0
+    pub has_expiry: bool = false
+    pub will_delay: u32 = 0
+    pub sub_id: u64 = 0
+    pub server_keep_alive: u16 = 0
+    pub alias_max: u16 = 0
+    /// Where the raw properties sit, for [[forward_props]].
+    pub raw: Span = Span { from: 0, to: 0 }
+}
+
+priv fn props_at(b: [u8], mut r: Reader) -> Props fails { Bad } {
+    let n = varint_at(b, mut r)?
+    if r.end - r.at < n { fail Bad { why: .Truncated } }
+    let q = Reader { at: r.at, end: r.at + n }
+    let p = Props { raw: Span { from: r.at, to: r.at + n } }
+    r.at += n
+    let seen: u64 = 0
+    while q.at < q.end {
+        let id = u8_at(b, mut q)?
+        // User properties (38) and subscription ids (11) may repeat. Nothing else may.
+        if id >= 64 { fail Bad { why: .Property } }
+        let bit: u64 = 1u64 << id.to_u64()
+        if seen & bit != 0 && id != 38 && id != 11 { fail Bad { why: .Property } }
+        seen = seen | bit
+        match id {
+            1 | 23 | 25 | 36 | 37 | 40 | 41 | 42 => {
+                let v = u8_at(b, mut q)?
+                if v > 1 { fail Bad { why: .Property } }
+            }
+            2 => { p.message_expiry = u32_at(b, mut q)?; p.has_expiry = true }
+            17 => { p.session_expiry = u32_at(b, mut q)? }
+            24 => { p.will_delay = u32_at(b, mut q)? }
+            39 => {
+                p.max_packet = u32_at(b, mut q)?
+                if p.max_packet == 0 { fail Bad { why: .Property } }
+            }
+            19 => { p.server_keep_alive = u16_at(b, mut q)? }
+            33 => {
+                p.receive_max = u16_at(b, mut q)?
+                if p.receive_max == 0 { fail Bad { why: .Property } }
+            }
+            34 => { p.alias_max = u16_at(b, mut q)? }
+            35 => {
+                p.topic_alias = u16_at(b, mut q)?
+                if p.topic_alias == 0 { fail Bad { why: .Property } }
+            }
+            11 => {
+                p.sub_id = varint_at(b, mut q)?
+                if p.sub_id == 0 { fail Bad { why: .Property } }
+            }
+            3 | 8 | 18 | 21 | 26 | 28 | 31 => { let _ = text_at(b, mut q)? }
+            9 | 22 => { let _ = bytes_at(b, mut q)? }
+            38 => {
+                let _ = text_at(b, mut q)?
+                let _ = text_at(b, mut q)?
+            }
+            _ => fail Bad { why: .Property }
+        }
+    }
+    p
+}
+
+/// Appends the properties of a PUBLISH that belong to the message rather than to the hop it came
+/// over: all but the topic alias, subscription ids and the expiry, which the sender recomputes.
+/// `p` must come from a packet in `b` that was already read.
+pub fn forward_props(b: [u8], p: Props, mut out: std.bytes.Bytes) fails { Bad } {
+    let r = Reader { at: p.raw.from, end: p.raw.to }
+    while r.at < r.end {
+        let from = r.at
+        let id = u8_at(b, mut r)?
+        let keep = match id {
+            1 => { let _ = u8_at(b, mut r)?; true }
+            2 => { let _ = u32_at(b, mut r)?; false }
+            11 => { let _ = varint_at(b, mut r)?; false }
+            35 => { let _ = u16_at(b, mut r)?; false }
+            3 | 8 | 9 => { let _ = bytes_at(b, mut r)?; true }
+            38 => { let _ = bytes_at(b, mut r)?; let _ = bytes_at(b, mut r)?; true }
+            _ => fail Bad { why: .Property }
+        }
+        if keep { out.push_bytes(b[from..r.at]) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Will {
+    pub topic: Span
+    pub payload: Span
+    pub qos: u8
+    pub retain: bool
+    pub delay: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Connect {
+    pub version: u8
+    pub clean: bool
+    pub keep_alive: u16
+    pub client_id: Span
+    pub will: Option<Will> = .None
+    pub user: Option<Span> = .None
+    pub password: Option<Span> = .None
+    pub props: Props = Props {}
+}
+
+pub fn read_connect(b: [u8], f: Frame) -> Connect fails { Bad } {
+    if f.head & 0xf != 0 { fail Bad { why: .Flags } }
+    let r = Reader { at: f.from, end: f.to }
+    let name = bytes_at(b, mut r)?
+    let version = u8_at(b, mut r)?
+    let known = (b[name.from..name.to].eq("MQTT") && (version == 4 || version == 5))
+        || (b[name.from..name.to].eq("MQIsdp") && version == 3)
+    if !known { fail Bad { why: .Version } }
+    let flags = u8_at(b, mut r)?
+    if flags & 1 != 0 { fail Bad { why: .Flags } }
+    let keep_alive = u16_at(b, mut r)?
+    let props = if version == 5 { props_at(b, mut r)? } else { Props {} }
+    let c = Connect { version, clean: flags & 2 != 0, keep_alive, client_id: text_at(b, mut r)?, props }
+    let will_qos = (flags >> 3) & 3
+    if flags & 4 != 0 {
+        if will_qos == 3 { fail Bad { why: .Flags } }
+        let wp = if version == 5 { props_at(b, mut r)? } else { Props {} }
+        let topic = text_at(b, mut r)?
+        if !valid_topic(b[topic.from..topic.to]) { fail Bad { why: .Topic } }
+        let payload = bytes_at(b, mut r)?
+        c.will = .Some(Will { topic, payload, qos: will_qos, retain: flags & 32 != 0, delay: wp.will_delay })
+    } else if flags & 0x38 != 0 {
+        fail Bad { why: .Flags }
+    }
+    if flags & 128 != 0 { c.user = .Some(text_at(b, mut r)?) }
+    if flags & 64 != 0 {
+        if flags & 128 == 0 && version != 5 { fail Bad { why: .Flags } }
+        c.password = .Some(bytes_at(b, mut r)?)
+    }
+    if r.at != r.end { fail Bad { why: .Length } }
+    c
+}
+
+@derive(Copy, Eq, Show)
+pub struct Publish {
+    pub topic: Span
+    pub payload: Span
+    pub qos: u8
+    pub retain: bool
+    pub dup: bool
+    /// 0 for QoS 0.
+    pub id: u16
+    pub props: Props
+}
+
+/// An empty topic is allowed only with an MQTT 5 topic alias; the caller resolves it.
+pub fn read_publish(b: [u8], f: Frame, v5: bool) -> Publish fails { Bad } {
+    let qos = (f.head >> 1) & 3
+    let dup = f.head & 8 != 0
+    if qos == 3 || (dup && qos == 0) { fail Bad { why: .Flags } }
+    let r = Reader { at: f.from, end: f.to }
+    let topic = text_at(b, mut r)?
+    let id: u16 = 0
+    if qos > 0 {
+        id = u16_at(b, mut r)?
+        if id == 0 { fail Bad { why: .PacketId } }
+    }
+    let props = if v5 { props_at(b, mut r)? } else { Props {} }
+    if topic.len() == 0 {
+        if props.topic_alias == 0 { fail Bad { why: .Topic } }
+    } else if !valid_topic(b[topic.from..topic.to]) {
+        fail Bad { why: .Topic }
+    }
+    Publish { topic, payload: Span { from: r.at, to: r.end }, qos, retain: f.head & 1 != 0, dup, id, props }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ack {
+    pub id: u16
+    /// The MQTT 5 reason code; 0 means success.
+    pub code: u8
+}
+
+/// PUBACK, PUBREC, PUBREL and PUBCOMP share one shape.
+pub fn read_ack(b: [u8], f: Frame, v5: bool) -> Ack fails { Bad } {
+    let want: u8 = if f.kind() == PUBREL { 2 } else { 0 }
+    if f.head & 0xf != want { fail Bad { why: .Flags } }
+    let r = Reader { at: f.from, end: f.to }
+    let id = u16_at(b, mut r)?
+    if id == 0 { fail Bad { why: .PacketId } }
+    let code: u8 = 0
+    if v5 && r.at < r.end {
+        code = u8_at(b, mut r)?
+        if r.at < r.end { let _ = props_at(b, mut r)? }
+    }
+    if r.at != r.end { fail Bad { why: .Length } }
+    Ack { id, code }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Filter {
+    pub text: Span
+    pub qos: u8 = 0
+    pub no_local: bool = false
+    pub retain_as_published: bool = false
+    /// 0: send retained messages, 1: only for a new subscription, 2: never.
+    pub retain_handling: u8 = 0
+}
+
+pub struct Subscribe {
+    pub id: u16
+    pub filters: Vec<Filter>
+}
+
+/// SUBSCRIBE, or UNSUBSCRIBE, whose filters carry no options. The filters are not checked here:
+/// a bad one is refused by its own SUBACK code, not by closing the connection.
+pub fn read_subscribe(b: [u8], f: Frame, v5: bool) -> Subscribe fails { Bad } {
+    if f.head & 0xf != 2 { fail Bad { why: .Flags } }
+    let r = Reader { at: f.from, end: f.to }
+    let id = u16_at(b, mut r)?
+    if id == 0 { fail Bad { why: .PacketId } }
+    if v5 { let _ = props_at(b, mut r)? }
+    let out = Subscribe { id, filters: [] }
+    while r.at < r.end {
+        let text = text_at(b, mut r)?
+        let x = Filter { text }
+        if f.kind() == SUBSCRIBE {
+            let o = u8_at(b, mut r)?
+            x.qos = o & 3
+            if x.qos == 3 { fail Bad { why: .Flags } }
+            if v5 {
+                x.no_local = o & 4 != 0
+                x.retain_as_published = o & 8 != 0
+                x.retain_handling = (o >> 4) & 3
+                if x.retain_handling == 3 || o & 0xc0 != 0 { fail Bad { why: .Flags } }
+            } else if o & 0xfc != 0 {
+                fail Bad { why: .Flags }
+            }
+        }
+        out.filters.push(x)
+    }
+    if out.filters.is_empty() { fail Bad { why: .Protocol } }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Connack {
+    pub session: bool
+    pub code: u8
+    pub props: Props
+}
+
+pub fn read_connack(b: [u8], f: Frame, v5: bool) -> Connack fails { Bad } {
+    let r = Reader { at: f.from, end: f.to }
+    let flags = u8_at(b, mut r)?
+    if flags > 1 { fail Bad { why: .Flags } }
+    let code = u8_at(b, mut r)?
+    let props = if v5 && r.at < r.end { props_at(b, mut r)? } else { Props {} }
+    Connack { session: flags == 1, code, props }
+}
+
+/// A name to publish to: not empty and free of wildcards.
+pub fn valid_topic(t: [u8]) -> bool {
+    if t.is_empty() { return false }
+    for c in t {
+        if c == '+' || c == '#' { return false }
+    }
+    true
+}
+
+/// A filter to subscribe with: `+` fills a whole level, and `#` only the last one.
+pub fn valid_filter(f: [u8]) -> bool {
+    let n = f.len()
+    if n == 0 { return false }
+    for i in 0..n {
+        let c = f[i]
+        if c == '+' || c == '#' {
+            if i > 0 && f[i - 1] != '/' { return false }
+            if c == '#' && i + 1 != n { return false }
+            if c == '+' && i + 1 < n && f[i + 1] != '/' { return false }
+        }
+    }
+    true
+}
+
+/// Whether `topic` falls under `filter`. Wildcards never reach `$` topics from the first level.
+pub fn matches(filter: [u8], topic: [u8]) -> bool {
+    let fl = filter.len()
+    let tl = topic.len()
+    if tl > 0 && topic[0] == '$' && fl > 0 && (filter[0] == '+' || filter[0] == '#') { return false }
+    let f: u64 = 0
+    let t: u64 = 0
+    while f < fl {
+        let c = filter[f]
+        if c == '#' { return true }
+        if c == '+' {
+            while t < tl && topic[t] != '/' { t += 1 }
+            f += 1
+        } else {
+            if t >= tl {
+                // "a/#" also covers "a" itself.
+                return c == '/' && f + 2 == fl && filter[f + 1] == '#'
+            }
+            if topic[t] != c { return false }
+            f += 1
+            t += 1
+        }
+    }
+    t == tl
+}
+
+pub fn varint_len(n: u64) -> u64 {
+    if n < 128 { 1 } else if n < 16384 { 2 } else if n < 2097152 { 3 } else { 4 }
+}
+
+pub fn push_varint(mut out: std.bytes.Bytes, n: u64) {
+    let v = n
+    while v >= 128 {
+        out.push_byte(((v & 0x7f) | 0x80).to_u8())
+        v = v >> 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_u16_be(s.len().to_u16())
+    out.push_bytes(s)
+}
+
+/// What to open a session with, for the client side of the gateway.
+pub struct Hello {
+    pub version: u8 = 4
+    pub client_id: str
+    pub user: str = ""
+    pub password: str = ""
+    pub keep_alive: u16 = 60
+    pub clean: bool = true
+}
+
+pub fn push_connect(mut out: std.bytes.Bytes, h: Hello) {
+    let n = 10 + 2 + h.client_id.len()
+    if h.version == 5 { n += 1 }
+    let flags: u8 = if h.clean { 2 } else { 0 }
+    if h.user.len() > 0 { flags = flags | 128; n += 2 + h.user.len() }
+    if h.password.len() > 0 { flags = flags | 64; n += 2 + h.password.len() }
+    out.push_byte(0x10)
+    push_varint(mut out, n)
+    push_text(mut out, "MQTT")
+    out.push_byte(h.version)
+    out.push_byte(flags)
+    out.push_u16_be(h.keep_alive)
+    if h.version == 5 { out.push_byte(0) }
+    push_text(mut out, h.client_id)
+    if h.user.len() > 0 { push_text(mut out, h.user) }
+    if h.password.len() > 0 { push_text(mut out, h.password) }
+}
+
+/// What the broker tells an MQTT 5 client about itself. It always declines subscription ids and
+/// shared subscriptions, so that clients do not count on them.
+pub struct Offer {
+    pub assigned_id: str = ""
+    pub alias_max: u16 = 0
+    pub receive_max: u16 = 65535
+    pub max_packet: u32 = 0
+}
+
+pub fn push_connack(mut out: std.bytes.Bytes, session: bool, code: u8, v5: bool, o: Offer) {
+    let props: u64 = 4
+    if v5 {
+        if o.assigned_id.len() > 0 { props += 3 + o.assigned_id.len() }
+        if o.alias_max > 0 { props += 3 }
+        if o.receive_max < 65535 { props += 3 }
+        if o.max_packet > 0 { props += 5 }
+    }
+    out.push_byte(0x20)
+    push_varint(mut out, if v5 { 2 + varint_len(props) + props } else { 2 })
+    out.push_byte(if session { 1 } else { 0 })
+    out.push_byte(code)
+    if v5 {
+        push_varint(mut out, props)
+        if o.assigned_id.len() > 0 { out.push_byte(18); push_text(mut out, o.assigned_id) }
+        if o.alias_max > 0 { out.push_byte(34); out.push_u16_be(o.alias_max) }
+        if o.receive_max < 65535 { out.push_byte(33); out.push_u16_be(o.receive_max) }
+        if o.max_packet > 0 { out.push_byte(39); out.push_u32_be(o.max_packet) }
+        out.push_byte(41)
+        out.push_byte(0)
+        out.push_byte(42)
+        out.push_byte(0)
+    }
+}
+
+/// What a PUBLISH says besides its topic and payload. `props` holds encoded MQTT 5 properties
+/// from [[forward_props]], and `expiry` seconds are sent when `has_expiry` is set.
+@derive(Copy)
+pub struct Meta {
+    pub qos: u8 = 0
+    pub retain: bool = false
+    pub dup: bool = false
+    pub id: u16 = 0
+    pub has_expiry: bool = false
+    pub expiry: u32 = 0
+}
+
+/// Everything of a PUBLISH but its payload, which the caller appends: `payload_len` bytes.
+pub fn push_publish_head(mut out: std.bytes.Bytes, topic: [u8], payload_len: u64, m: Meta, props: [u8], v5: bool) {
+    let n = 2 + topic.len() + payload_len
+    if m.qos > 0 { n += 2 }
+    let pn = props.len()
+    if m.has_expiry { pn += 5 }
+    if v5 { n += varint_len(pn) + pn }
+    out.push_byte(0x30 | (m.qos << 1) | (if m.retain { 1 } else { 0 }) | (if m.dup { 8 } else { 0 }))
+    push_varint(mut out, n)
+    push_text(mut out, topic)
+    if m.qos > 0 { out.push_u16_be(m.id) }
+    if v5 {
+        push_varint(mut out, pn)
+        if m.has_expiry { out.push_byte(2); out.push_u32_be(m.expiry) }
+        out.push_bytes(props)
+    }
+}
+
+pub fn push_publish(mut out: std.bytes.Bytes, topic: [u8], payload: [u8], m: Meta, props: [u8], v5: bool) {
+    push_publish_head(mut out, topic, payload.len(), m, props, v5)
+    out.push_bytes(payload)
+}
+
+/// PUBACK, PUBREC, PUBREL or PUBCOMP. A zero code is left out, as both versions allow.
+pub fn push_ack(mut out: std.bytes.Bytes, kind: u8, id: u16, code: u8, v5: bool) {
+    out.push_byte((kind << 4) | (if kind == PUBREL { 2 } else { 0 }))
+    let long = v5 && code != 0
+    out.push_byte(if long { 3 } else { 2 })
+    out.push_u16_be(id)
+    if long { out.push_byte(code) }
+}
+
+/// SUBACK or UNSUBACK with one code per filter. MQTT 3's UNSUBACK carries none.
+pub fn push_codes(mut out: std.bytes.Bytes, kind: u8, id: u16, codes: [u8], v5: bool) {
+    let bare = kind == UNSUBACK && !v5
+    out.push_byte(kind << 4)
+    let n: u64 = 2
+    if v5 { n += 1 }
+    if !bare { n += codes.len() }
+    push_varint(mut out, n)
+    out.push_u16_be(id)
+    if v5 { out.push_byte(0) }
+    if !bare { out.push_bytes(codes) }
+}
+
+pub fn push_subscribe(mut out: std.bytes.Bytes, id: u16, filter: [u8], qos: u8, v5: bool) {
+    let n = 5 + filter.len()
+    if v5 { n += 1 }
+    out.push_byte(0x82)
+    push_varint(mut out, n)
+    out.push_u16_be(id)
+    if v5 { out.push_byte(0) }
+    push_text(mut out, filter)
+    out.push_byte(qos)
+}
+
+/// PINGREQ, PINGRESP or DISCONNECT without a body.
+pub fn push_empty(mut out: std.bytes.Bytes, kind: u8) {
+    out.push_byte(kind << 4)
+    out.push_byte(0)
+}
+
+/// An MQTT 5 DISCONNECT that says why.
+pub fn push_disconnect(mut out: std.bytes.Bytes, code: u8) {
+    out.push_byte(0xe0)
+    out.push_byte(1)
+    out.push_byte(code)
+}
