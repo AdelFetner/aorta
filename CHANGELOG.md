@@ -2,10 +2,6 @@
 
 Versions follow [semver](https://semver.org). While they carry `-alpha`, settings and formats may change from one to the next, and this file says how.
 
-## Unreleased
-
-**New:** a [Switchblade extension](extras/switchblade), to see a gateway and send commands to a machine from your keyboard.
-
 ## 0.1.0-alpha.1
 
 The first release.
@@ -16,7 +12,7 @@ The first release.
 
 **In between:** routes that pick, rename and reshape fields, and that can send only what changed. A queue on disk that survives crashes and outages. Users with rules and hashed passwords. Reloading without dropping anyone.
 
-**Around it:** a dashboard, Prometheus metrics, `/health`, an installer with a systemd service, and files for x86-64 and 64-bit ARM Linux.
+**Around it:** a dashboard, a [Switchblade extension](extras/switchblade) for your keyboard, Prometheus metrics, `/health`, an installer with a systemd service, and files for x86-64 and 64-bit ARM Linux.
 
 **Known limits**
 

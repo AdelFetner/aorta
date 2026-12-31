@@ -453,6 +453,7 @@ test "readings without a topic do not end an MQTT connection" {
     provide { std.sys.MemFs } {
         let u = up_with(Config { name: "c" })?
         for i in 0..100 { add(mut u, "", "d", "$i") }
+        u.inherited = u.log.end_at()
         add(mut u, "t", "d", "good")
         u.fill(0)
         assert wrote(mut u)?.ends_with("=good") && u.rejected == 100 && u.log.pending() == 1 && u.error.contains("left out")

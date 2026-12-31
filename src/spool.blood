@@ -89,6 +89,8 @@ pub struct Log {
 }
 
 pub fn Log.pending(l: Log) -> u64 { l.logged - l.confirmed }
+/// Where the next reading to be added will start.
+pub fn Log.end_at(l: Log) -> u64 { l.end }
 pub fn Log.pending_bytes(l: Log) -> u64 { l.end - l.acked }
 /// Whether there is anything the uplink has not been given yet.
 pub fn Log.has_next(l: Log) -> bool { l.next < l.end }
