@@ -73,6 +73,8 @@ pub fn Log.pending_bytes(l: Log) -> u64 { l.end - l.acked }
 /// Whether there is anything the uplink has not been given yet.
 pub fn Log.has_next(l: Log) -> bool { l.next < l.end }
 
+/// Whether the readings outlive the process.
+pub fn Log.is_durable(l: Log) -> bool { on_disk(l) }
 priv fn on_disk(l: Log) -> bool { l.o.dir.len() > 0 }
 
 priv fn seg_path(dir: str, from: u64) -> str {

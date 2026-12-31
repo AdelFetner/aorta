@@ -1,0 +1,222 @@
+namespace aorta.uplink
+
+priv fn up_with(move cfg: Config) -> Uplink needs { std.sys.Fs } fails { std.sys.IoError } {
+    let u = Uplink.new(move cfg, aorta.spool.Log.open(aorta.spool.Options {})?)
+    u.dialing(0)
+    u.connected(0)
+    if u.cfg.proto is .Mqtt {
+        u.tx.clear()
+        u.rx.push_bytes(b"\x20\x02\x00\x00")
+        u.input(0) ?? ()
+    }
+    u
+}
+
+priv fn add(mut u: Uplink, topic: str, device: str, body: str) { u.log.append(topic, device, body) }
+
+/// What went out since last asked: `topic#id=payload` per message.
+priv fn wrote(mut u: Uplink) -> str fails { aorta.mqtt.Bad, std.Malformed } {
+    let s = ""
+    let at: u64 = 0
+    while aorta.mqtt.next_frame(u.tx, at, 1_000_000)? is .Some(f) {
+        at = f.to
+        if s.len() > 0 { s.push(" ") }
+        if f.kind() == aorta.mqtt.PUBLISH {
+            let p = aorta.mqtt.read_publish(u.tx, f, false)?
+            s.push("${std.bytes.to_str(u.tx.view_range(p.topic.from, p.topic.to))?}#${p.id}=${std.bytes.to_str(u.tx.view_range(p.payload.from, p.payload.to))?}")
+        } else { s.push("<${f.kind()}>") }
+    }
+    u.tx.clear()
+    s
+}
+
+priv fn puback(mut u: Uplink, id: u16) needs { std.sys.Fs } fails { Broken } {
+    aorta.mqtt.push_ack(mut u.rx, aorta.mqtt.PUBACK, id, 0, false)
+    u.input(1)?
+}
+
+test "QoS 1: the window holds, acks open it, order is kept" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", window: 2 })?
+        for x in ["1", "2", "3"] { add(mut u, "t", "d", x) }
+        u.fill(0)
+        assert wrote(mut u)? == "t#1=1 t#2=2"
+        // The second ack alone confirms nothing: the first reading might still be lost.
+        puback(mut u, 2)?
+        assert u.log.pending() == 3
+        puback(mut u, 1)?
+        assert u.log.pending() == 1 && u.delivered == 2
+        u.fill(0)
+        assert wrote(mut u)? == "t#3=3"
+        puback(mut u, 3)?
+        assert u.log.pending() == 0
+    }
+}
+
+test "what was not confirmed is sent again after a reconnect" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c" })?
+        for x in ["1", "2"] { add(mut u, "t", "d", x) }
+        u.fill(0)
+        assert wrote(mut u)? == "t#1=1 t#2=2"
+        puback(mut u, 1)?
+        u.lost("connection closed", 100)
+        assert !u.wants_dial(100) && u.wants_dial(600)
+        u.dialing(600)
+        u.connected(600)
+        u.tx.clear()
+        u.rx.push_bytes(b"\x20\x02\x00\x00")
+        u.input(600)?
+        u.fill(600)
+        assert wrote(mut u)? == "t#3=2"
+    }
+}
+
+test "batches grow with the backlog and never mix topics" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", batch: 3 })?
+        for (t, x) in [("a", "1"), ("a", "2"), ("a", "3"), ("a", "4"), ("b", "5")] { add(mut u, t, "d", x) }
+        u.fill(0)
+        assert wrote(mut u)? == "a#1=[1,2,3] a#2=[4] b#3=[5]"
+    }
+}
+
+test "ThingsBoard batches list each device once" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", batch: 10, format: .ThingsBoard })?
+        for (d, x) in [("b", "1"), ("a\"", "2"), ("b", "3")] { add(mut u, "t", d, x) }
+        u.fill(0)
+        assert wrote(mut u)? == "t#1={\"a\\\"\":[2],\"b\":[1,3]}"
+    }
+}
+
+test "commands from the cloud are renamed and acknowledged" {
+    provide { std.sys.MemFs } {
+        let u = Uplink.new(
+            Config { name: "c", commands: [Command { filter: "cloud/+/set", topic: aorta.route.Template.parse("devices/{2}/set")? }] }
+            aorta.spool.Log.open(aorta.spool.Options {})?
+        )
+        u.dialing(0)
+        u.connected(0)
+        u.rx.push_bytes(b"\x20\x02\x00\x00")
+        u.input(0)?
+        assert wrote(mut u)? == "<1> <8>"
+        aorta.mqtt.push_publish(mut u.rx, "cloud/7/set", "on", aorta.mqtt.Meta { qos: 1, id: 4 }, "", false)
+        aorta.mqtt.push_publish(mut u.rx, "other", "x", aorta.mqtt.Meta {}, "", false)
+        u.input(0)?
+        assert u.inbound.len() == 1 && u.inbound[0].topic.view_of().eq("devices/7/set") && u.inbound[0].payload.view_of().eq("on")
+        assert wrote(mut u)? == "<4>"
+    }
+}
+
+test "a refused login and a dead server are noticed" {
+    provide { std.sys.MemFs } {
+        let u = Uplink.new(Config { name: "c" }, aorta.spool.Log.open(aorta.spool.Options {})?)
+        u.dialing(0)
+        assert (try u.tick(15_000)) is .Ok(_) && (try u.tick(15_001)) is .Err(_)
+        u.connected(0)
+        u.rx.push_bytes(b"\x20\x02\x00\x05")
+        assert (try u.input(0)) is .Err(_)
+        let v = up_with(Config { name: "c" })?
+        assert (try v.tick(15_000)) is .Ok(_)
+        assert wrote(mut v)? == "<12>"
+        assert (try v.tick(45_001)) is .Err(_)
+        let w = up_with(Config { name: "c" })?
+        add(mut w, "t", "d", "1")
+        w.fill(0)
+        assert (try w.tick(15_001)) is .Err(_)
+    }
+}
+
+priv fn answer(mut u: Uplink, text: str) needs { std.sys.Fs } fails { Broken } {
+    u.tx.clear()
+    u.rx.push_str(text)
+    u.input(0)?
+}
+
+test "HTTP: one request at a time, confirmed by a 2xx" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", proto: .Http, host: "h", port: 8086, path: "/write?db=x", batch: 10, format: .Influx, headers: ["X-Key: k"] })?
+        add(mut u, "", "d", "m a=1 1")
+        add(mut u, "", "d", "m a=2 2")
+        u.fill(0)
+        assert u.tx.to_str()? == "POST /write?db=x HTTP/1.1\r\nHost: h:8086\r\nContent-Type: text/plain; charset=utf-8\r\nX-Key: k\r\nContent-Length: 15\r\n\r\nm a=1 1\nm a=2 2"
+        add(mut u, "", "d", "m a=3 3")
+        u.tx.clear()
+        u.fill(0)
+        assert u.tx.is_empty()
+        answer(mut u, "HTTP/1.1 204 No Content\r\n\r\n")?
+        assert u.delivered == 2 && u.log.pending() == 1
+        u.fill(0)
+        assert !u.tx.is_empty()
+    }
+}
+
+test "HTTP: server trouble keeps the readings and waits" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", proto: .Http, batch: 10 })?
+        add(mut u, "", "d", "1")
+        u.fill(0)
+        answer(mut u, "HTTP/1.1 503 Busy\r\nRetry-After: 2\r\nContent-Length: 4\r\n\r\nbusy")?
+        assert u.log.pending() == 1 && u.log.has_next()
+        u.fill(1999)
+        assert u.tx.is_empty()
+        u.fill(2000)
+        assert !u.tx.is_empty()
+    }
+}
+
+/// One bad reading must not take its neighbours with it.
+test "HTTP: a refused batch is split until the bad reading stands alone" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", proto: .Http, batch: 100 })?
+        for i in 0..50 { add(mut u, "", "d", if i == 37 { "\"bad\"" } else { "$i" }) }
+        let got = std.bytes.Bytes.new()
+        let requests: u64 = 0
+        while u.log.pending() > 0 && requests < 100 {
+            u.fill(0)
+            requests += 1
+            let all = u.tx.to_str()?
+            let body = all[(all.find("\r\n\r\n") ?? 0) + 4..].clone()
+            if body.contains("bad") { answer(mut u, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")? } else {
+                got.push_str(body[1..body.len() - 1])
+                got.push_byte(',')
+                answer(mut u, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?
+            }
+        }
+        assert u.log.pending() == 0 && u.rejected == 1 && u.delivered == 49
+        let want = std.bytes.Bytes.new()
+        for i in 0..50 { if i != 37 { want.push_u64(i); want.push_byte(',') } }
+        assert got.view_of().eq(want)
+        assert requests < 25
+    }
+}
+
+test "HTTP: answers arrive in pieces, chunked or cut off" {
+    let answers: [(str, u64); 4] = [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", 200)
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n1;x=y\r\n!\r\n0\r\nT: 1\r\n\r\n", 200)
+        ("HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n", 204)
+        ("HTTP/1.1 100 Continue\r\n\r\n", 100)
+    ]
+    for (text, status) in answers {
+        for cut in 0..text.len() {
+            let part: [u8] = std.bytes.of_str(text)
+            assert read_response(part[0..cut])? is .None
+        }
+        let .Some(r) = read_response(text)? else { assert false; return }
+        assert r.status == status && r.len == text.len() && !r.close
+    }
+    for junk in ["SSH-2.0-OpenSSH_9.6\r\n\r\n", "HTTP/1.1 abc\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n"] {
+        assert (try read_response(junk)) is .Err(_)
+    }
+}
+
+test "a topic cannot smuggle a second request" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", proto: .Http })?
+        add(mut u, "a b\r\nX: y/é", "d", "1")
+        u.fill(0)
+        assert u.tx.to_str()?.starts_with("POST /a%20b%0D%0AX:%20y/%C3%A9 HTTP/1.1\r\n")
+    }
+}

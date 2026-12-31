@@ -1,10 +1,38 @@
-/// Routes and the uplinks they feed.
+/// Routes and the uplinks they feed: what happens to a message besides reaching subscribers.
 namespace aorta.flow
 
 pub struct Flows {
-    pub offered: u64 = 0
+    pub routes: Vec<aorta.route.Route>
+    pub uplinks: Vec<aorta.uplink.Uplink>
+    /// Wall-clock time in milliseconds, for readings that do not bring their own.
+    pub wall_ms: u64 = 0
+    /// Readings produced, and payloads that could not be understood.
+    pub readings: u64 = 0
+    pub unreadable: u64 = 0
+    priv scratch: aorta.route.Reading
 }
 
-pub fn Flows.offer(mut f: Flows, _route: u32, _topic: [u8], _payload: [u8]) {
-    f.offered += 1
+pub fn Flows.new(move routes: Vec<aorta.route.Route>, move uplinks: Vec<aorta.uplink.Uplink>) -> Flows {
+    Flows { routes: move routes, uplinks: move uplinks, scratch: aorta.route.Reading.new() }
+}
+
+/// Runs a message through one route and queues what comes out.
+pub fn Flows.offer(mut f: Flows, route: u32, topic: [u8], payload: [u8]) {
+    let i = route.to_u64()
+    let u = f.routes[i].uplink.to_u64()
+    match (try queue(f.routes[i], mut f.uplinks[u].log, topic, payload, f.wall_ms, mut f.scratch)) {
+        .Ok(n) => { f.readings += n }
+        .Err(_) => { f.unreadable += 1 }
+    }
+}
+
+priv fn queue(r: aorta.route.Route, mut log: aorta.spool.Log, topic: [u8], payload: [u8], wall_ms: u64, mut w: aorta.route.Reading) -> u64
+    fails { aorta.route.NotJson }
+{
+    let n: u64 = 0
+    r.apply(topic, payload, wall_ms, mut w) { x =>
+        log.append(x.topic, x.device, x.body)
+        n += 1
+    }?
+    n
 }

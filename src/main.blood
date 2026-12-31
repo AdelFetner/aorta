@@ -1,12 +1,75 @@
+/// The `aorta` command: reads the configuration, opens the queues and runs the event loop.
 namespace aorta
 
 pub const VERSION: str = "0.1.0"
 
-pub fn main() fails { std.sys.IoError, std.os.Errno, std.Malformed } {
-    provide { std.sys.Host } {
-        let key = std.crypto.SipKey.random()?
-        let b = aorta.broker.Broker.new(key, aorta.broker.Limits {}, [], true, aorta.flow.Flows {})
-        let addr = std.sys.SocketAddr.parse_bytes("127.0.0.1:1883")?
-        aorta.server.run(aorta.server.Config { mqtt: .Some(addr) }, mut b)?
+priv const USAGE: str = """
+    aorta - an IoT gateway
+
+    usage: aorta [options] [config.toml]
+
+      --check      read the configuration, say what is wrong with it, and exit
+      --version    print the version
+      --help       print this
+
+    Without a file, aorta is a plain MQTT broker on 127.0.0.1:1883.
+
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { start()? } catch {
+            aorta.config.BadConfig { why } => complain(why)
+            std.sys.IoError { path, kind } => complain(if path.is_empty() { kind.message() } else { "$path: ${kind.message()}" })
+            std.Malformed { .. } => complain("the configuration file is not UTF-8")
+            std.os.Errno { .. } => complain("cannot get random numbers from the system")
+        }
     }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("aorta: $why")
+    1
+}
+
+priv fn start() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { aorta.config.BadConfig, std.sys.IoError, std.Malformed, std.os.Errno } {
+    let file = ""
+    let check = false
+    for a in std.os.args() {
+        match a {
+            "--version" => { std.sys.Stdio.write_out("aorta $VERSION\n")?; return 0 }
+            "--help" | "-h" => { std.sys.Stdio.write_out(USAGE)?; return 0 }
+            "--check" => { check = true }
+            _ => {
+                if a.starts_with("-") || !file.is_empty() { return complain("did not expect \"$a\"; try --help") }
+                file = a.clone()
+            }
+        }
+    }
+    let text = if file.is_empty() { "[mqtt]\nlisten = \"127.0.0.1:1883\"\n" } else { std.sys.Fs.read_text(file)? }
+    let cfg = aorta.config.parse(text)?
+    if check {
+        std.sys.Stdio.write_out("${if file.is_empty() { "the default configuration" } else { file }} is fine: ${cfg.routes.len()} routes, ${cfg.uplinks.len()} uplinks\n")?
+        return 0
+    }
+    let aorta.config.Settings { mqtt, anonymous, users, max_conns, limits, spool_dir, spool_max, fsync, uplinks, routes } = move cfg
+
+    let ups: Vec<aorta.uplink.Uplink> = []
+    for u in move uplinks {
+        let dir = if spool_dir.is_empty() { "" } else { std.path.join(spool_dir, u.name) }
+        let log = aorta.spool.Log.open(aorta.spool.Options { dir: move dir, max_bytes: spool_max, fsync })?
+        if log.pending() > 0 { std.sys.Stdio.eprintln("aorta: ${log.pending()} readings for ${u.name} are left from last time") }
+        ups.push(aorta.uplink.Uplink.new(move u, move log))
+    }
+    let filters: Vec<str> = []
+    let rs: Vec<aorta.route.Route> = []
+    for r in move routes {
+        let aorta.config.Rule { from, route } = move r
+        filters.push(move from)
+        rs.push(move route)
+    }
+    let b = aorta.broker.Broker.new(std.crypto.SipKey.random()?, move limits, move users, anonymous, aorta.flow.Flows.new(move rs, move ups))
+    for i in 0..filters.len() { b.add_route(filters[i], i.to_u32()) }
+    aorta.server.run(aorta.server.Config { mqtt, max_conns }, mut b)?
+    0
 }

@@ -1,0 +1,19 @@
+# The same job the other gateways do in this benchmark: but batched, confirmed (QoS 1) and with a disk queue.
+[mqtt]
+listen = "127.0.0.1:1883"
+
+[[uplink]]
+name = "cloud"
+url = "mqtt://127.0.0.1:2883"
+qos = 1
+batch = 500
+
+[[route]]
+from = "devices/+/telemetry"
+to = "cloud"
+topic = "telemetry"
+device_field = "device"
+fields = ["temperature", "humidity", "seq", "sent_ns"]
+
+[spool]
+dir = "/tmp/aorta-bench-spool"

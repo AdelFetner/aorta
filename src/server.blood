@@ -7,9 +7,9 @@ namespace aorta.server
 
 @derive(Copy, Eq, Show)
 pub enum Kind {
-    Signals
     MqttListener
     Mqtt
+    Uplink
 }
 
 /// What a watched socket is for.
@@ -24,7 +24,25 @@ priv struct Role {
 pub struct Config {
     pub mqtt: Option<std.sys.SocketAddr>
     pub max_conns: u64 = 65_536
+    /// How long to keep delivering after being asked to stop.
+    pub drain_ms: u64 = 3000
 }
+
+/// The socket side of an uplink.
+priv struct Link {
+    key: Option<std.SlotMap.Key<std.os.Fd>> = .None
+    /// Addresses the host name stands for, and which one to try next.
+    addrs: Vec<std.sys.SocketAddr> = []
+    turn: u64 = 0
+    /// Whether the last thing said about it was good news.
+    was_up: bool = false
+    said: str = ""
+}
+
+/// A host name for the resolver thread, and its answer. Looking a name up can take many seconds
+/// when the network is down, and the devices must not wait for it.
+priv struct Question { uplink: u32, host: str }
+priv struct Answer { uplink: u32, hosts: Vec<str> }
 
 /// Sockets by key, with what each is for beside them.
 priv linear struct Socks {
@@ -40,6 +58,7 @@ priv struct Loop {
     mqtt: Vec<std.SlotMap.Key<std.os.Fd>>
     /// Listeners that ran out of file descriptors, waiting for the next tick.
     paused: Vec<std.SlotMap.Key<std.os.Fd>>
+    links: Vec<Link>
 }
 
 priv const READ_CHUNK: u64 = 65_536
@@ -68,12 +87,40 @@ priv fn drop_sock(mut l: Loop, mut socks: Socks, key: std.SlotMap.Key<std.os.Fd>
     }
 }
 
-pub fn run(cfg: Config, mut b: aorta.broker.Broker)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
-{
+pub fn run(cfg: Config, mut b: aorta.broker.Broker) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Opened before any other thread exists, so that all of them leave the signals to it.
     let watcher = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move watcher) ?? ()
-    let l = Loop { poller: std.sys.Poll.open()?, mqtt: [], paused: [] }
+    let l = Loop { poller: std.sys.Poll.open()?, mqtt: [], paused: [], links: [Link {} for _ in b.flows.uplinks] }
+    let waker = l.poller.waker(std.sys.WAKE_TOKEN)?
+    defer waker.release()
+    let questions: std.sync.Channel<Question> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move questions)
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move answers)
+    let done: Result<(), std.sys.IoError> = scope {
+        let resolver = fork { resolve(questions, answers, waker) }
+        let r = try turn(cfg, mut b, mut l, watcher, questions, answers)
+        std.sync.Channel.close(questions)
+        resolver.cancel()
+        r
+    }
+    let _ = try std.sys.Poll.close(mut l.poller)
+    done?
+}
+
+priv fn resolve(questions: std.sync.Channel<Question>, answers: std.sync.Channel<Answer>, waker: std.sys.Waker) needs { std.sys.Dns } {
+    while (try questions.recv()) is .Ok(q) {
+        let hosts: Option<Vec<str>> = try std.sys.Dns.resolve(q.host)
+        let _ = answers.try_send(Answer { uplink: q.uplink, hosts: hosts ?? [] })
+        waker.wake()
+    }
+}
+
+priv fn turn(
+    cfg: Config, mut b: aorta.broker.Broker, mut l: Loop, watcher: std.sys.SignalWatcher
+    questions: std.sync.Channel<Question>, answers: std.sync.Channel<Answer>
+) needs { std.sys.Host } fails { std.sys.IoError } {
     let socks = Socks { fds: std.SlotMap.new(), roles: [] }
     defer close_all(move socks)
     let signal_token = std.sys.Token { raw: 1 }
@@ -89,46 +136,208 @@ pub fn run(cfg: Config, mut b: aorta.broker.Broker)
     let events: Vec<std.sys.PollEvent> = []
     let dirty: Vec<u32> = []
     let next_tick = now_ms() + TICK_MS
-    let stopping = false
-    while !stopping {
+    let ticks: u64 = 0
+    let busy = false
+    // Once asked to stop, when to give up on delivering the rest.
+    let deadline: u64 = 0
+    loop {
         let start = now_ms()
-        let wait = if next_tick > start { next_tick - start } else { 0 }
+        let until = next_tick
+        for u in b.flows.uplinks { until = std.num.min<u64>(until, u.wake_at(start)) }
+        let wait = if busy || until <= start { 0 } else { until - start }
         let _ = std.sys.Poll.wait(mut l.poller, mut events, .Some(wait * 1_000_000))?
         let now = now_ms()
+        b.flows.wall_ms = std.num.max<i64>(std.time.wall_ns(), 0).to_u64() / 1_000_000
         for e in events {
             if e.token.raw == signal_token.raw {
-                stopping = std.sys.Signals.try_recv(watcher)? is .Some(_)
+                if std.sys.Signals.try_recv(watcher)? is .Some(_) {
+                    // A second signal means now.
+                    if deadline != 0 { return }
+                    std.sys.Stdio.eprintln("aorta: stopping")
+                    deadline = now + cfg.drain_ms
+                    b.shutdown()
+                }
                 continue
             }
+            if e.token.raw == std.sys.WAKE_TOKEN.raw { continue }
             let .Some(key) = std.SlotMap.Key.from_raw<std.os.Fd>(e.token.raw) else { continue }
             // The socket may have closed earlier in this same batch.
             if !socks.fds.contains(key) { continue }
             let role = socks.roles[slot(key)]
             match role.kind {
-                .MqttListener => accept(mut l, mut socks, mut b, key, cfg.max_conns, now)
+                .MqttListener => accept(mut l, mut socks, mut b, key, if deadline == 0 { cfg.max_conns } else { 0 }, now)
                 .Mqtt => {
                     if e.readable || e.hangup || e.error { read_mqtt(mut l, mut socks, mut b, key, role.peer, now) }
                     if e.writable && socks.fds.contains(key) { write_mqtt(mut l, mut socks, mut b, role.peer, now) }
                 }
-                .Signals => ()
+                .Uplink => uplink_ready(mut l, mut socks, mut b, key, role.peer.to_u64(), now)
             }
         }
+        while answers.try_recv() is .Ok(a) { answered(mut l, mut socks, mut b, a, now) }
         if now >= next_tick {
             next_tick = now + TICK_MS
+            ticks += 1
             b.tick(now)
+            for i in 0..b.flows.uplinks.len() {
+                if (try b.flows.uplinks[i].tick(now)) is .Err(e) { lose(mut l, mut socks, mut b, i, e.why, now) }
+                if ticks % 5 == 0 { b.flows.uplinks[i].log.checkpoint() }
+            }
             for key in std.mem.take(mut l.paused) {
                 if socks.fds.get_view(key) is .Some(fd) {
                     std.sys.Poll.register_fd(mut l.poller, std.os.Fd.borrow(fd), std.sys.Token { raw: key.raw() }, readable())?
                 }
             }
         }
+        // Readings reach the disk before their devices hear that they arrived.
+        for i in 0..b.flows.uplinks.len() { b.flows.uplinks[i].log.sync() }
         // Closing a connection can publish its will, which gives others something to send.
         flush(mut l, mut socks, mut b, mut dirty, now)
+        busy = false
+        let waiting: u64 = 0
+        let hope = false
+        for i in 0..b.flows.uplinks.len() {
+            if b.flows.uplinks[i].wants_dial(now) { dial(mut l, mut socks, mut b, i, questions, now) }
+            if feed(mut l, mut socks, mut b, i, now) { busy = true }
+            let left = b.flows.uplinks[i].log.pending()
+            waiting += left
+            if left > 0 && b.flows.uplinks[i].state is .Up { hope = true }
+        }
+        // Readings for a cloud that is away are not worth waiting for.
+        if deadline != 0 && (!hope || now >= deadline) {
+            if waiting > 0 { std.sys.Stdio.eprintln("aorta: $waiting readings were not delivered${if b.flows.uplinks[0].log.is_durable() { "; they are on disk" } else { " and are lost, since [spool] has no dir" }}") }
+            break
+        }
     }
-    std.sys.Stdio.eprintln("aorta: stopping")
-    b.shutdown()
-    flush(mut l, mut socks, mut b, mut dirty, now_ms())
-    let _ = try std.sys.Poll.close(mut l.poller)
+    for i in 0..b.flows.uplinks.len() {
+        b.flows.uplinks[i].log.sync()
+        b.flows.uplinks[i].log.checkpoint()
+    }
+}
+
+/// Starts connecting an uplink, by way of the resolver when it has a host name.
+priv fn dial(mut l: Loop, mut socks: Socks, mut b: aorta.broker.Broker, i: u64, questions: std.sync.Channel<Question>, now: u64) needs { std.sys.Host } {
+    b.flows.uplinks[i].dialing(now)
+    let port = b.flows.uplinks[i].cfg.port
+    let literal: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_bytes("${b.flows.uplinks[i].cfg.host}:$port")
+    if literal is .Some(a) {
+        connect(mut l, mut socks, mut b, i, a, now)
+        return
+    }
+    // Every address found last time gets a try before asking again.
+    if l.links[i].turn < l.links[i].addrs.len() {
+        let a = l.links[i].addrs[l.links[i].turn]
+        l.links[i].turn += 1
+        connect(mut l, mut socks, mut b, i, a, now)
+        return
+    }
+    let _ = questions.try_send(Question { uplink: i.to_u32(), host: b.flows.uplinks[i].cfg.host.clone() })
+}
+
+priv fn answered(mut l: Loop, mut socks: Socks, mut b: aorta.broker.Broker, a: Answer, now: u64) needs { std.sys.Host } {
+    let i = a.uplink.to_u64()
+    // The answer may come after the dial timed out.
+    if !(b.flows.uplinks[i].state is .Dialing) || l.links[i].key is .Some(_) { return }
+    l.links[i].addrs = std.sys.SocketAddr.from_dns(a.hosts, b.flows.uplinks[i].cfg.port) ?? []
+    l.links[i].turn = 1
+    if l.links[i].addrs.is_empty() {
+        lose(mut l, mut socks, mut b, i, "cannot find the host ${b.flows.uplinks[i].cfg.host}", now)
+        return
+    }
+    connect(mut l, mut socks, mut b, i, l.links[i].addrs[0], now)
+}
+
+priv fn connect(mut l: Loop, mut socks: Socks, mut b: aorta.broker.Broker, i: u64, addr: std.sys.SocketAddr, now: u64) needs { std.sys.Host } {
+    let role = Role { kind: .Uplink, peer: i.to_u32() }
+    let started = match (try std.sys.Net.connect_start(addr)) {
+        .Ok(s) => s
+        .Err(e) => return lose(mut l, mut socks, mut b, i, "cannot reach ${addr.text()}: ${e.kind.message()}", now)
+    }
+    let (fd, ready) = match move started {
+        .Connected { fd } => (fd, true)
+        .InProgress { fd } => (fd, false)
+    }
+    match (try add(mut l, mut socks, move fd, role)) {
+        .Err(e) => lose(mut l, mut socks, mut b, i, e.kind.message(), now)
+        .Ok(key) => {
+            l.links[i].key = .Some(key)
+            if ready { b.flows.uplinks[i].connected(now) } else { watch(mut l, mut socks, key, true) }
+        }
+    }
+}
+
+/// Closes an uplink's socket and tells the operator, once per change.
+priv fn lose(mut l: Loop, mut socks: Socks, mut b: aorta.broker.Broker, i: u64, why: str, now: u64) needs { std.sys.Host } {
+    if l.links[i].key is .Some(key) { drop_sock(mut l, mut socks, key) }
+    l.links[i].key = .None
+    b.flows.uplinks[i].lost(why, now)
+    if b.flows.uplinks[i].retry_at > now && (l.links[i].was_up || l.links[i].said != why) {
+        std.sys.Stdio.eprintln("aorta: uplink ${b.flows.uplinks[i].cfg.name} is down: $why")
+        l.links[i].said = why.clone()
+        l.links[i].was_up = false
+    }
+}
+
+priv fn uplink_ready(mut l: Loop, mut socks: Socks, mut b: aorta.broker.Broker, key: std.SlotMap.Key<std.os.Fd>, i: u64, now: u64) needs { std.sys.Host } {
+    let .Some(fd) = socks.fds.get_view(key) else { return }
+    if b.flows.uplinks[i].state is .Dialing {
+        if (try std.sys.Net.connect_finish(fd)) is .Err(e) {
+            return lose(mut l, mut socks, mut b, i, "cannot connect to ${b.flows.uplinks[i].cfg.host}:${b.flows.uplinks[i].cfg.port}: ${e.kind.message()}", now)
+        }
+        b.flows.uplinks[i].connected(now)
+        return
+    }
+    let ended = ""
+    match (try std.sys.Net.recv_upto(fd, mut b.flows.uplinks[i].rx, READ_CHUNK)) {
+        .Ok(n) => {
+            if n == 0 {
+                ended = "connection closed"
+            } else if (try b.flows.uplinks[i].input(now)) is .Err(e) {
+                ended = e.why
+            }
+        }
+        .Err(e) => { if !(e.kind is .WouldBlock) { ended = e.kind.message() } }
+    }
+    for m in std.mem.take(mut b.flows.uplinks[i].inbound) { b.publish(m.topic, m.payload, false, now) }
+    if ended.len() > 0 { return lose(mut l, mut socks, mut b, i, ended, now) }
+    if b.flows.uplinks[i].state is .Up && !l.links[i].was_up {
+        l.links[i].was_up = true
+        l.links[i].said = ""
+        std.sys.Stdio.eprintln("aorta: uplink ${b.flows.uplinks[i].cfg.name} is up")
+    }
+}
+
+/// Fills an uplink's window and writes it out. Answers whether there is more it could send now.
+priv fn feed(mut l: Loop, mut socks: Socks, mut b: aorta.broker.Broker, i: u64, now: u64) -> bool needs { std.sys.Host } {
+    let .Some(key) = l.links[i].key else { return false }
+    if b.flows.uplinks[i].state is .Dialing { return false }
+    for _ in 0..8 {
+        b.flows.uplinks[i].fill(now)
+        if b.flows.uplinks[i].tx.is_empty() { watch(mut l, mut socks, key, false); return false }
+        let .Some(fd) = socks.fds.get_view(key) else { return false }
+        while b.flows.uplinks[i].sent < b.flows.uplinks[i].tx.len() {
+            match (try std.sys.Net.send_from(fd, b.flows.uplinks[i].tx, b.flows.uplinks[i].sent)) {
+                .Ok(n) => { b.flows.uplinks[i].sent += n }
+                .Err(e) => {
+                    if e.kind is .WouldBlock { watch(mut l, mut socks, key, true); return false }
+                    lose(mut l, mut socks, mut b, i, e.kind.message(), now)
+                    return false
+                }
+            }
+        }
+        b.flows.uplinks[i].tx.clear()
+        b.flows.uplinks[i].sent = 0
+    }
+    true
+}
+
+/// Asks to hear about room to write, or not.
+priv fn watch(mut l: Loop, mut socks: Socks, key: std.SlotMap.Key<std.os.Fd>, writing: bool) needs { std.sys.Poll } {
+    let s = slot(key)
+    if socks.roles[s].writing == writing { return }
+    let .Some(fd) = socks.fds.get_view(key) else { return }
+    socks.roles[s].writing = writing
+    let want = if writing { readable().with(.Writable) } else { readable() }
+    let _ = try std.sys.Poll.modify_fd(mut l.poller, std.os.Fd.borrow(fd), std.sys.Token { raw: key.raw() }, want)
 }
 
 priv fn listen(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
@@ -236,10 +445,5 @@ priv fn write_mqtt(mut l: Loop, mut socks: Socks, mut b: aorta.broker.Broker, c:
         b.conns[i].tx.consume(b.conns[i].sent)
         b.conns[i].sent = 0
     }
-    let s = slot(key)
-    if socks.roles[s].writing != full {
-        socks.roles[s].writing = full
-        let want = if full { readable().with(.Writable) } else { readable() }
-        let _ = try std.sys.Poll.modify_fd(mut l.poller, std.os.Fd.borrow(fd), std.sys.Token { raw: key.raw() }, want)
-    }
+    watch(mut l, mut socks, key, full)
 }

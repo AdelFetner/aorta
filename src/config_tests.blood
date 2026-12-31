@@ -1,0 +1,63 @@
+namespace aorta.config
+
+priv fn why(text: str) -> str needs { std.sys.Env } {
+    match (try parse(text)) {
+        .Ok(_) => "fine"
+        .Err(e) => e.why.clone()
+    }
+}
+
+test "the smallest useful file" {
+    provide { std.sys.Env.Test } {
+        let c = parse("""
+            [[uplink]]
+            name = "cloud"
+            url = "mqtt://broker.example.com"
+            [[route]]
+            from = "devices/+/telemetry"
+            to = "cloud"
+            """)?
+        assert c.mqtt is .Some(_) && c.anonymous && c.uplinks[0].port == 1883 && c.uplinks[0].client_id == "aorta-cloud"
+        let out = std.bytes.Bytes.new()
+        c.routes[0].route.device.render("devices/pump/telemetry", "", mut out)
+        c.routes[0].route.topic.render("/x", "", mut out)
+        assert out.view_of().eq("pump/x")
+    }
+}
+
+test "secrets come from the environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("TOKEN", "s3cret")
+        let c = parse("[[uplink]]\nname=\"a\"\nurl=\"http://h/x\"\npassword=\"<$${TOKEN}>\"\nuser=\"u\"")?
+        assert c.uplinks[0].password == "<s3cret>" && c.uplinks[0].headers == ["Authorization: Basic dTo8czNjcmV0Pg=="]
+        assert why("[[uplink]]\nname=\"a\"\nurl=\"http://h/x\"\npassword=\"$${NOPE}\"").contains("NOPE")
+    }
+}
+
+test "mistakes are named" {
+    provide { std.sys.Env.Test } {
+        let up = "[[uplink]]\nname=\"c\"\nurl=\"mqtt://h\"\n"
+        let cases: [(str, str); 15] = [
+            ("[mqtt]\nlisten = 5", "listen must be a string")
+            ("[mqtt]\nlisten = \"nowhere\"", "not \"nowhere\"")
+            ("[mqtt]\nlisten = ", "line 2")
+            ("[mqtt]\nlisen = \"x\"", "unknown setting \"lisen\"")
+            ("[mqttt]", "unknown setting \"mqttt\"")
+            ("[mqtt]\nanonymous = false", "nobody could connect")
+            ("[uplink]\nname=\"c\"", "write [[uplink]]")
+            ("[[uplink]]\nname=\"c\"", "url is missing")
+            ("[[uplink]]\nname=\"../c\"\nurl=\"mqtt://h\"", "name may only")
+            ("[[uplink]]\nname=\"c\"\nurl=\"ftp://h\"", "must start with")
+            ("[[uplink]]\nname=\"c\"\nurl=\"mqtt://h:99999\"", "bad port")
+            ("$up$up", "two uplinks")
+            ("$up[[route]]\nfrom=\"a/#/b\"\nto=\"c\"", "valid topic filter")
+            ("$up[[route]]\nfrom=\"a\"\nto=\"d\"", "no [[uplink]] called \"d\"")
+            ("$up[[route]]\nfrom=\"a\"\nto=\"c\"\ntopic=\"{x}\"", "bad placeholder")
+        ]
+        for (text, want) in cases {
+            let got = why(text)
+            if !got.contains(want) { std.test.assert_eq(text, got, want) }
+            assert got.contains(want)
+        }
+    }
+}

@@ -1,0 +1,302 @@
+/// The TOML configuration file, checked in full before anything starts. A misspelled key is an
+/// error, not a setting that silently does nothing.
+namespace aorta.config
+
+@derive(Show)
+pub struct BadConfig {
+    pub why: str
+}
+
+pub struct Settings {
+    pub mqtt: Option<std.sys.SocketAddr> = .None
+    pub anonymous: bool = true
+    pub users: Vec<aorta.broker.User> = []
+    pub max_conns: u64 = 65_536
+    pub limits: aorta.broker.Limits
+    pub spool_dir: str = ""
+    pub spool_max: u64 = 1_073_741_824
+    pub fsync: bool = false
+    pub uplinks: Vec<aorta.uplink.Config> = []
+    pub routes: Vec<Rule> = []
+}
+
+/// A route and the topics it listens to.
+pub struct Rule {
+    pub from: str
+    pub route: aorta.route.Route
+}
+
+priv fn bad<T>(why: str) -> T fails { BadConfig } { fail BadConfig { why: why.clone() } }
+
+/// One table of the file, with the name to call it by in errors.
+priv struct Section {
+    name: str
+    table: toml.Value
+}
+
+priv fn Section.known(s: Section, keys: [str]) fails { BadConfig } {
+    if s.table is .Table(entries) {
+        for e in entries {
+            let ok = false
+            for k in keys { if e.key == k { ok = true } }
+            if !ok { bad<()>("${s.name}: unknown setting \"${e.key}\"; it knows ${std.text.join(keys.to_vec(), ", ")}")? }
+        }
+    }
+}
+
+priv fn Section.has(s: Section, key: str) -> bool { s.table.get(key) is .Some(_) }
+
+/// A string setting, with every `${NAME}` replaced from the environment.
+priv fn Section.text(s: Section, key: str, or: str) -> str needs { std.sys.Env } fails { BadConfig } {
+    if !s.has(key) { return or.clone() }
+    let .Some(raw) = s.table.get_str(key) else { return bad("${s.name}: $key must be a string")? }
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let open = raw.find_from("$${", at) ?? raw.len()
+        out.push(raw[at..open])
+        if open == raw.len() { break }
+        let close = raw.find_from("}", open) ?? raw.len()
+        if close == raw.len() { return bad("${s.name}: $key has a $${ without its }")? }
+        let name = raw[open + 2..close].clone()
+        let .Some(v) = std.sys.Env.var(name) else { return bad("${s.name}: $key needs the environment variable $name, which is not set")? }
+        out.push(v)
+        at = close + 1
+    }
+    out
+}
+
+priv fn Section.required(s: Section, key: str) -> str needs { std.sys.Env } fails { BadConfig } {
+    let v = s.text(key, "")?
+    if v.is_empty() { return bad("${s.name}: $key is missing")? }
+    v
+}
+
+priv fn Section.number(s: Section, key: str, or: u64, min: u64, max: u64) -> u64 fails { BadConfig } {
+    if !s.has(key) { return or }
+    let n = s.table.get_int(key) ?? -1
+    if n < 0 || n.to_u64() < min || n.to_u64() > max { return bad("${s.name}: $key must be a whole number from $min to $max")? }
+    n.to_u64()
+}
+
+priv fn Section.flag(s: Section, key: str, or: bool) -> bool fails { BadConfig } {
+    if !s.has(key) { return or }
+    let .Some(b) = s.table.get_bool(key) else { return bad("${s.name}: $key must be true or false")? }
+    b
+}
+
+priv fn Section.list(s: Section, key: str) -> Vec<str> fails { BadConfig } {
+    let out: Vec<str> = []
+    let .Some(v) = s.table.get(key) else { return out }
+    if v is .Array(items) {
+        for x in items {
+            if x is .Str(t) { out.push(t.clone()) } else { bad<()>("${s.name}: $key must be a list of strings")? }
+        }
+        return out
+    }
+    bad("${s.name}: $key must be a list of strings")?
+}
+
+priv fn one(doc: toml.Value, name: str) -> Section fails { BadConfig } {
+    match doc.get(name) {
+        .None => Section { name: "[$name]", table: .Table([]) }
+        .Some(t) => {
+            if !(t is .Table(_)) { bad<()>("$name must be a table: write [$name]")? }
+            Section { name: "[$name]", table: move t }
+        }
+    }
+}
+
+priv fn many(doc: toml.Value, name: str) -> Vec<Section> fails { BadConfig } {
+    let out: Vec<Section> = []
+    let .Some(v) = doc.get(name) else { return out }
+    if v is .Array(items) {
+        for i in 0..items.len() {
+            if !(items[i] is .Table(_)) { bad<()>("$name must be tables: write [[$name]]")? }
+            out.push(Section { name: "[[$name]] number ${i + 1}", table: items[i].clone() })
+        }
+        return out
+    }
+    bad("$name must be tables: write [[$name]]")?
+}
+
+priv fn address(s: Section, key: str, or: str) -> Option<std.sys.SocketAddr> needs { std.sys.Env } fails { BadConfig } {
+    let text = s.text(key, or)?
+    if text.is_empty() || text == "off" { return .None }
+    match (try std.sys.SocketAddr.parse_bytes(text)) {
+        .Ok(a) => .Some(a)
+        .Err(_) => bad("${s.name}: $key must be an address and port, such as \"0.0.0.0:1883\", not \"$text\"")?
+    }
+}
+
+pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
+    let doc = match (try toml.parse(text)) {
+        .Ok(d) => d
+        .Err(e) => return bad("line ${e.line}, column ${e.col}: ${e.msg}")?
+    }
+    let whole = Section { name: "the file", table: doc.clone() }
+    whole.known(["mqtt", "user", "spool", "uplink", "route"])?
+
+    let cfg = Settings { limits: aorta.broker.Limits {} }
+    let m = one(doc, "mqtt")?
+    m.known(["listen", "anonymous", "max_connections", "max_packet_kb", "max_queued", "session_hours"])?
+    cfg.mqtt = address(m, "listen", "0.0.0.0:1883")?
+    cfg.max_conns = m.number("max_connections", 65_536, 1, 1_000_000)?
+    cfg.limits.max_packet = m.number("max_packet_kb", 1024, 1, 262_144)? * 1024
+    cfg.limits.max_queued = m.number("max_queued", 1000, 0, 10_000_000)?
+    cfg.limits.session_expiry_s = m.number("session_hours", 24, 0, 100_000)? * 3600
+
+    for s in many(doc, "user")? {
+        s.known(["name", "password"])?
+        cfg.users.push(aorta.broker.User { name: s.required("name")?, password: s.required("password")? })
+    }
+    // Listing users only makes sense when strangers stay out.
+    cfg.anonymous = m.flag("anonymous", cfg.users.is_empty())?
+    if !cfg.anonymous && cfg.users.is_empty() && cfg.mqtt is .Some(_) {
+        bad<()>("[mqtt]: anonymous is false and there is no [[user]], so nobody could connect")?
+    }
+
+    let sp = one(doc, "spool")?
+    sp.known(["dir", "max_mb", "fsync"])?
+    cfg.spool_dir = sp.text("dir", "")?
+    cfg.spool_max = sp.number("max_mb", if cfg.spool_dir.is_empty() { 64 } else { 1024 }, 1, 100_000_000)? * 1_048_576
+    cfg.fsync = sp.flag("fsync", false)?
+    if cfg.fsync && cfg.spool_dir.is_empty() { bad<()>("[spool]: fsync needs a dir")? }
+
+    for s in many(doc, "uplink")? {
+        let u = uplink(s)?
+        for other in cfg.uplinks { if other.name == u.name { bad<()>("two uplinks are called \"${u.name}\"")? } }
+        cfg.uplinks.push(move u)
+    }
+    for s in many(doc, "route")? { cfg.routes.push(route(s, cfg.uplinks)?) }
+    cfg
+}
+
+priv fn uplink(s: Section) -> aorta.uplink.Config needs { std.sys.Env } fails { BadConfig } {
+    s.known(["name", "url", "format", "batch", "qos", "window", "client_id", "user", "password", "mqtt_version", "keep_alive", "headers", "commands", "timeout"])?
+    let name = s.required("name")?
+    for c in std.bytes.of_str(name) {
+        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !fine { bad<()>("${s.name}: name may only have letters, digits, - and _, because it also names a directory")? }
+    }
+    let u = aorta.uplink.Config { name: name.clone(), client_id: "aorta-$name" }
+    let url = s.required("url")?
+    let at = url.find("://") ?? url.len()
+    let scheme = url[..at].clone()
+    match scheme {
+        "mqtt" => { u.proto = .Mqtt; u.port = 1883 }
+        "http" => { u.proto = .Http; u.port = 80 }
+        "mqtts" | "https" => bad<()>("${s.name}: $scheme is not supported yet")?
+        _ => bad<()>("${s.name}: url must start with mqtt:// or http://")?
+    }
+    let rest = url[at + 3..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    if slash < rest.len() { u.path = rest[slash..].clone() }
+    for c in std.bytes.of_str(u.path) { if c <= 32 || c >= 127 { bad<()>("${s.name}: the url has a character that must be written as %XX")? } }
+    let host = rest[..slash].clone()
+    if host.contains("@") { bad<()>("${s.name}: put the login in user and password, not in the url")? }
+    let colon = host.find(":") ?? host.len()
+    if colon < host.len() {
+        let port = std.num.parse_u64(host[colon + 1..]) ?? 0
+        if port == 0 || port > 65535 { bad<()>("${s.name}: the url has a bad port")? }
+        u.port = port.to_u16()
+    }
+    u.host = host[..colon].clone()
+    if u.host.is_empty() { bad<()>("${s.name}: the url has no host")? }
+
+    let format = s.text("format", "json")?
+    u.format = match format {
+        "json" => .Json
+        "raw" => .Raw
+        "thingsboard" => .ThingsBoard
+        "influx" => .Influx
+        _ => bad("${s.name}: format must be json, raw, thingsboard or influx, not \"$format\"")?
+    }
+    let default_batch: u64 = if u.format is .Raw || (u.proto is .Mqtt && u.format is .Json) { 1 } else { 500 }
+    u.batch = s.number("batch", default_batch, 1, 100_000)?
+    if u.format is .Raw && u.batch > 1 { bad<()>("${s.name}: raw payloads cannot be batched")? }
+    u.qos = s.number("qos", 1, 0, 1)?.to_u8()
+    u.window = s.number("window", 64, 1, 65_000)?
+    u.client_id = s.text("client_id", u.client_id)?
+    u.user = s.text("user", "")?
+    u.password = s.text("password", "")?
+    u.version = match s.text("mqtt_version", "3.1.1")? {
+        "3.1.1" => 4
+        "5" => 5
+        _ => bad("${s.name}: mqtt_version must be \"3.1.1\" or \"5\"")?
+    }
+    u.keep_alive_s = s.number("keep_alive", 30, 5, 65_535)?.to_u16()
+    u.timeout_ms = s.number("timeout", 15, 1, 3600)? * 1000
+    u.headers = s.list("headers")?
+    for h in u.headers {
+        if !h.contains(":") || h.contains("\n") || h.contains("\r") { bad<()>("${s.name}: a header must look like \"Name: value\"")? }
+    }
+    if u.proto is .Http && u.user.len() > 0 {
+        u.headers.push("Authorization: Basic ${std.enc.base64_str("${u.user}:${u.password}", .Standard)}")
+    }
+    for c in s.list("commands")? {
+        if u.proto is .Http { bad<()>("${s.name}: commands need an mqtt:// uplink")? }
+        // `cloud/filter -> local/topic`, or just the filter to keep the topic.
+        let arrow = c.find("->") ?? c.len()
+        let filter = c[..arrow].trim()
+        let topic = if arrow < c.len() { c[arrow + 2..].trim() } else { "" }
+        if !aorta.mqtt.valid_filter(filter) { bad<()>("${s.name}: \"$filter\" is not a valid topic filter")? }
+        u.commands.push(aorta.uplink.Command { filter: move filter, topic: template(s, "commands", topic)? })
+    }
+    u
+}
+
+priv fn template(s: Section, key: str, text: str) -> aorta.route.Template fails { BadConfig } {
+    match (try aorta.route.Template.parse(text)) {
+        .Ok(t) => t
+        .Err(_) => bad("${s.name}: $key has a bad placeholder in \"$text\"; use {1}, {2}... for topic levels, {topic} or {device}")?
+    }
+}
+
+/// Names end up inside JSON text as they are, so they may not need escaping.
+priv fn plain(s: Section, key: str, name: str) fails { BadConfig } {
+    for c in std.bytes.of_str(name) {
+        if c < 32 || c == '"' || c == '\\' { bad<()>("${s.name}: $key has a quote, backslash or control character")? }
+    }
+    if name.is_empty() { bad<()>("${s.name}: $key has an empty name")? }
+}
+
+priv fn route(s: Section, uplinks: [aorta.uplink.Config]) -> Rule needs { std.sys.Env } fails { BadConfig } {
+    s.known(["from", "to", "topic", "device", "device_field", "time_field", "fields", "value_name", "measurement"])?
+    let from = s.required("from")?
+    if !aorta.mqtt.valid_filter(from) { bad<()>("${s.name}: from is not a valid topic filter")? }
+    let to = s.required("to")?
+    let k = uplinks.len()
+    for i in 0..uplinks.len() { if uplinks[i].name == to { k = i } }
+    if k == uplinks.len() { bad<()>("${s.name}: there is no [[uplink]] called \"$to\"")? }
+    let is_mqtt = uplinks[k].proto is .Mqtt
+    let format = uplinks[k].format
+    let usual = if !is_mqtt { "" } else if format is .ThingsBoard { "v1/gateway/telemetry" } else { "{topic}" }
+    let topic = template(s, "topic", s.text("topic", usual)?)?
+    if is_mqtt && topic.is_empty() { bad<()>("${s.name}: topic cannot be empty for an MQTT uplink")? }
+    let r = aorta.route.Route {
+        name: from.clone(), uplink: k.to_u32(), format, topic: move topic
+        device: template(s, "device", s.text("device", first_wildcard(from))?)?
+        device_field: s.text("device_field", "")?, time_field: s.text("time_field", "")?
+        value_name: s.text("value_name", "value")?, measurement: s.text("measurement", "readings")?
+    }
+    plain(s, "value_name", r.value_name)?
+    plain(s, "measurement", r.measurement)?
+    for f in s.list("fields")? {
+        let x = aorta.route.Field.parse(f)
+        plain(s, "fields", x.name)?
+        for p in x.path { plain(s, "fields", p)? }
+        r.fields.push(move x)
+    }
+    Rule { from: move from, route: move r }
+}
+
+/// The device is usually the first `+` in the filter: `devices/+/telemetry` means `{2}`.
+priv fn first_wildcard(filter: str) -> str {
+    let n: u64 = 1
+    for l in filter.split("/") {
+        if l == "+" { return "{$n}" }
+        n += 1
+    }
+    "{topic}"
+}
