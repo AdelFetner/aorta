@@ -17,7 +17,7 @@ Ten devices publish 1,000 readings a second at QoS 1 and note what was confirmed
 | **aorta** | **0** | **0** |
 | Telegraf | 0 | 0 |
 | Node-RED | 67% | 68% |
-| eKuiper | 0.08% | 37% |
+| eKuiper | 0 | 37% |
 | ThingsBoard Gateway | 0 | 0.47% |
 
 <!-- /bench -->
@@ -40,7 +40,7 @@ The most each one used during those tests, at 1,000 readings a second, with its 
 | **aorta** | **5 MB** | **9 MB** |
 | Telegraf | 176 MB | 201 MB |
 | Node-RED | 156 MB | 175 MB |
-| eKuiper | 51 MB | 60 MB |
+| eKuiper | 53 MB | 69 MB |
 | ThingsBoard Gateway | 70 MB | 114 MB |
 
 <!-- /bench -->

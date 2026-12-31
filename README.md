@@ -35,7 +35,7 @@ aorta reads your machines and sensors, reshapes the data and sends it to your cl
 | **aorta** | **0** | **0** | **9 MB** | **7% of a core** | **800,000+/s** |
 | Telegraf | 0 | 0 | 201 MB | 50% of a core | 50,000/s |
 | Node-RED | 67% | 68% | 175 MB | 45% of a core | 40,000/s |
-| eKuiper | 0.08% | 37% | 60 MB | 61% of a core | 40,000/s |
+| eKuiper | 0 | 37% | 69 MB | 61% of a core | 40,000/s |
 | ThingsBoard Gateway | 0 | 0.47% | 114 MB | too slow | 4,000/s |
 
 <!-- /bench -->
