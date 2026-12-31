@@ -120,13 +120,20 @@ pub struct Uplink {
     /// row it stood there. One bad reading can do that, and must not block the ones behind it.
     priv stuck_at: u64 = std.u64.MAX
     priv stuck: u64 = 0
+    /// The server took a reading from further ahead since.
+    priv proven: bool = false
+    /// How far ahead that was.
+    priv taken_at: u64 = 0
+    /// How often the first reading failed right after such proof, and whether that was enough.
+    priv blame: u64 = 0
+    priv condemned: bool = false
     /// Where the message being built starts in the log.
     priv last_from: u64 = 0
     /// HTTP: whether the server took a reading lately, and how many it refused since. Only a server
     /// that takes others can say that one reading is bad.
     priv healthy: bool = false
     priv refusals: u64 = 0
-    /// HTTP: how many readings to skip for the next trial. 0 when there is no doubt.
+    /// How many readings to skip for the next trial. 0 when there is no doubt.
     priv ahead: u64 = 0
     /// HTTP asked to wait until then.
     priv hold_until: u64 = 0
@@ -208,10 +215,7 @@ priv fn up(mut u: Uplink) {
 pub fn Uplink.lost(mut u: Uplink, why: str, now: u64) {
     let idle = u.cfg.proto is .Http && u.state is .Up && u.inflight.is_empty()
     if u.state is .Up {
-        if !u.inflight.is_empty() {
-            u.stuck = if u.log.acked == u.stuck_at { u.stuck + 1 } else { 1 }
-            u.stuck_at = u.log.acked
-        }
+        if u.inflight.front() is .Some(s) { suspect(mut u, s.trial) }
         // A connection that held for a while was a good one.
         if now >= u.since_ms + 60_000 { u.backoff_ms = 0 }
     }
@@ -226,6 +230,31 @@ pub fn Uplink.lost(mut u: Uplink, why: str, now: u64) {
     if u.error.is_empty() || why != "connection closed" { u.error = why.clone() }
     back_off(mut u)
     u.retry_at = now + u.backoff_ms
+}
+
+/// How far to look ahead next: 1, 2, 4 and so on.
+priv fn further(ahead: u64) -> u64 { if ahead == 0 || ahead >= 64 { 1 } else { ahead * 2 } }
+
+/// A connection ended with messages unconfirmed. After three times at the same reading, either that
+/// one or the server is to blame. Readings further ahead tell which: if the server takes one of them,
+/// and the first one ends the connection again, twice, then it is the reading.
+priv fn suspect(mut u: Uplink, trial: bool) {
+    if trial {
+        u.ahead = further(u.ahead)
+        u.proven = false
+        return
+    }
+    u.stuck = if u.log.acked == u.stuck_at { u.stuck + 1 } else { 1 }
+    u.stuck_at = u.log.acked
+    if u.stuck < 3 { return }
+    if u.proven {
+        u.blame += 1
+        u.condemned = u.blame >= 2
+        u.ahead = 0
+    }
+    u.proven = false
+    // Where the server took one before is the best place to look again.
+    u.ahead = if u.ahead == 0 && u.taken_at > 0 { u.taken_at } else { further(u.ahead) }
 }
 
 priv fn back_off(mut u: Uplink) {
@@ -278,7 +307,10 @@ priv fn mqtt_input(mut u: Uplink, now: u64) needs { std.sys.Fs } fails { Broken,
                     // Only a bad topic or payload is the message's own fault. After anything else, the
                     // same message may be welcome later.
                     if a.code >= 0x80 && a.code != 0x90 && a.code != 0x99 { fail Broken { why: "the server refused a message: ${refusal(a.code)}" } }
-                    mark_done(mut u, i, a.code >= 0x80)
+                    if s.trial {
+                        let _ = u.inflight.pop_front()
+                        judged(mut u, a.code < 0x80)
+                    } else { mark_done(mut u, i, a.code >= 0x80) }
                     break
                 }
                 progressed(mut u, now)
@@ -332,9 +364,16 @@ priv fn refusal(code: u8) -> str {
 priv fn progressed(mut u: Uplink, now: u64) {
     u.progress_ms = now
     u.backoff_ms = 0
-    u.stuck = 0
     u.error = ""
     u.limit = std.num.min<u64>(u.cfg.batch, u.limit * 2)
+}
+
+/// The server answered a trial. Either way, the readings before it have their turn first.
+priv fn judged(mut u: Uplink, taken: bool) {
+    u.proven = taken
+    if taken { u.taken_at = u.ahead }
+    u.ahead = if taken { 0 } else { further(u.ahead) }
+    u.log.rewind()
 }
 
 priv fn mark_done(mut u: Uplink, i: u64, refused: bool) {
@@ -376,17 +415,34 @@ pub fn Uplink.fill(mut u: Uplink, now: u64) needs { std.sys.Fs } {
         }
     }
     // Without acknowledgements there is nothing to wait for, and only the socket sets the pace.
-    if u.ahead > 0 && u.inflight.is_empty() { u.log.rewind(); u.limit = 1 }
-    let suspect = u.stuck >= 3
-    if suspect { u.limit = 1 }
-    let window = if u.cfg.proto is .Http || suspect { 1 } else if u.cfg.qos == 0 { std.u64.MAX } else { u.window }
-    while u.inflight.len() < window && u.tx.len() - u.sent < 262_144 {
-        let skipped: u64 = 0
-        if suspect && u.stuck % 2 == 0 {
-            // The same reading ended the connection again and again. If the server takes the next one
-            // instead, this one is to blame. If not, it is the server, and nothing is lost.
-            if u.log.read(u.log.next) is .Some(r) { if u.log.read(r.to) is .Some(_) { u.log.next = r.to; skipped = 1 } }
+    if u.stuck > 0 && u.log.acked != u.stuck_at {
+        // It got past that point.
+        u.stuck = 0
+        u.taken_at = 0
+        u.blame = 0
+        u.proven = false
+        u.ahead = 0
+    }
+    if u.condemned {
+        u.condemned = false
+        if u.log.read(u.log.acked) is .Some(r) {
+            u.log.ack(r.to, 1)
+            u.rejected += 1
+            u.error = "a reading ended the connection every time, while the server took others, and was left out"
+            // The next one may be no better, so keep an eye on it.
+            u.stuck_at = u.log.acked
+            u.stuck = 2
+            u.blame = 0
+            u.ahead = 0
         }
+    }
+    let doubt = u.stuck >= 3 || u.ahead > 0
+    if doubt {
+        u.limit = 1
+        if u.inflight.is_empty() { u.log.rewind() }
+    }
+    let window = if u.cfg.proto is .Http || doubt { 1 } else if u.cfg.qos == 0 { std.u64.MAX } else { u.window }
+    while u.inflight.len() < window && u.tx.len() - u.sent < 262_144 {
         let trial = false
         for _ in 0..u.ahead {
             let .Some(r) = u.log.read(u.log.next) else { break }
@@ -403,8 +459,15 @@ pub fn Uplink.fill(mut u: Uplink, now: u64) needs { std.sys.Fs } {
                 u.limit = count / 2
                 continue
             }
+            if trial {
+                // Says nothing about the server. Try another one.
+                u.log.rewind()
+                u.ahead += 1
+                if u.ahead > 200 { break }
+                continue
+            }
             u.error = "a reading is larger than the ${u.max_message} bytes the server takes, and was left out"
-            u.inflight.push_back(Sent { id: 0, to, count: 1 + skipped, lost: 1 + skipped, done: true, at_ms: now })
+            u.inflight.push_back(Sent { id: 0, to, count: 1, lost: 1, done: true, at_ms: now })
             settle(mut u)
             continue
         }
@@ -415,7 +478,7 @@ pub fn Uplink.fill(mut u: Uplink, now: u64) needs { std.sys.Fs } {
         }
         u.messages += 1
         u.spoke_ms = now
-        u.inflight.push_back(Sent { id, to, count: count + skipped, lost: skipped, done: false, at_ms: now, trial })
+        u.inflight.push_back(Sent { id, to, count, done: false, at_ms: now, trial })
     }
 }
 
@@ -567,14 +630,12 @@ priv fn http_input(mut u: Uplink, now: u64) needs { std.sys.Fs } fails { Broken 
         if code >= 200 && code < 300 {
             u.healthy = true
             u.refusals = 0
-            u.ahead = 0
             progressed(mut u, now)
-            // A trial only shows that the server is fine. The readings before it have their turn first.
-            if s.trial { u.log.rewind() } else {
+            if s.trial { judged(mut u, true) } else {
+                u.ahead = 0
                 u.log.ack(s.to, s.count)
                 u.delivered += s.count - s.lost
                 u.rejected += s.lost
-                if s.lost > 0 { u.error = "a reading ended the connection every time, and was left out" }
             }
         } else if code != 400 && code != 413 && code != 414 && code != 422 {
             // Not the readings' fault: a login, a wrong address, a redirect, a server in trouble. Keep
@@ -598,7 +659,7 @@ priv fn http_input(mut u: Uplink, now: u64) needs { std.sys.Fs } fails { Broken 
             // It has not taken anything yet, so the readings may be fine and the route or the server
             // wrong. Look further ahead for one it takes, and keep them all.
             u.log.rewind()
-            u.ahead = if u.ahead >= 64 { 1 } else { std.num.max<u64>(u.ahead * 2, 1) }
+            u.ahead = further(u.ahead)
             back_off(mut u)
             u.hold_until = now + u.backoff_ms
             u.error = "the server refuses every reading with $code, so they wait here$said"

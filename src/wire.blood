@@ -160,9 +160,15 @@ priv fn Wires.listen_for(mut w: Wires, key: Key, deaf: bool, writing: bool) need
     let i = slot(key)
     if w.writing[i] == writing && w.deaf[i] == deaf { return }
     let .Some(s) = w.socks.get_view(key.k) else { return }
-    let want = if deaf { std.sys.Interest.empty() } else { readable() }
-    if writing { want = want.with(.Writable) }
-    if (try std.sys.Poll.modify_fd(mut w.poller, std.os.Fd.borrow(s.fd), std.sys.Token { raw: key.k.raw() }, want)) is .Ok(_) {
+    // The poller does not take "nothing" for an answer, so then the socket leaves it for a while.
+    let fd = std.os.Fd.borrow(s.fd)
+    let token = std.sys.Token { raw: key.k.raw() }
+    let was_out = w.deaf[i] && !w.writing[i]
+    let r: Result<(), std.sys.IoError> = if deaf && !writing { try std.sys.Poll.deregister_fd(mut w.poller, fd) } else {
+        let want = if !deaf && writing { readable().with(.Writable) } else if writing { std.sys.Interest.of(.Writable) } else { readable() }
+        if was_out { try std.sys.Poll.register_fd(mut w.poller, fd, token, want) } else { try std.sys.Poll.modify_fd(mut w.poller, fd, token, want) }
+    }
+    if r is .Ok(_) {
         w.writing[i] = writing
         w.deaf[i] = deaf
     }

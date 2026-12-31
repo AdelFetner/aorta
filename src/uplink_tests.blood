@@ -257,25 +257,72 @@ priv fn again(mut u: Uplink, why: str, now: u64) needs { std.sys.Fs } fails { Br
     }
 }
 
-test "one reading that ends every connection is left out, once the next one proves it" {
+/// The packet ids in what [[wrote]] says, but for messages with "mute" in them.
+priv fn ids_in(out: str) -> Vec<u16> {
+    let ids: Vec<u16> = []
+    for w in out.split(" ") {
+        if !w.contains("#") || w.contains("mute") { continue }
+        ids.push((std.num.parse_u64(w[(w.find("#") ?? 0) + 1..w.find("=") ?? 0]) ?? 0).to_u16())
+    }
+    ids
+}
+
+/// Runs against a server that hangs up on any message with "bad" in it. Answers how many connections
+/// it took.
+priv fn endure(mut u: Uplink) -> u64 needs { std.sys.Fs } fails { Broken, aorta.mqtt.Bad, std.Malformed } {
+    let ended: u64 = 0
+    for n in 0..400 {
+        u.fill(n)
+        let out = wrote(mut u)?
+        if out.is_empty() { break }
+        if out.contains("bad") {
+            again(mut u, "connection closed", n)?
+            ended += 1
+        } else {
+            for id in ids_in(out) { puback(mut u, id)? }
+        }
+    }
+    ended
+}
+
+test "readings that end every connection are left out, and only those" {
     provide { std.sys.MemFs } {
         let u = up_with(Config { name: "c", window: 10, batch: 5 })?
-        for k in 0..4 { add(mut u, "t", "", "$k") }
-        let tries: u64 = 0
-        while u.rejected == 0 && tries < 10 {
-            u.fill(tries)
-            // The server hangs up on anything with reading 0 in it, and takes the rest.
-            let out = wrote(mut u)?
-            if out.contains("0") {
-                again(mut u, "connection closed", tries)?
-                tries += 1
-            } else {
-                puback(mut u, u.next_id - 1)?
+        for k in 0..30 { add(mut u, "t", "", if k == 3 || k == 4 || k == 5 || k == 20 { "bad" } else { "$k" }) }
+        let ended = endure(mut u)?
+        assert u.log.pending() == 0 && u.rejected == 4 && u.delivered == 26 && ended < 45
+    }
+}
+
+test "trouble at the server costs nothing, however long it lasts" {
+    provide { std.sys.MemFs } {
+        for outage in 1..14 {
+            let u = up_with(Config { name: "c" })?
+            for k in 0..20 { add(mut u, "t", "", "$k") }
+            for n in 0..outage {
+                u.fill(n)
+                let _ = wrote(mut u)?
+                again(mut u, "connection closed", n)?
             }
+            assert endure(mut u)? == 0 && u.rejected == 0 && u.delivered == 20
         }
-        assert u.rejected == 1 && u.delivered == 1 && tries == 4 && u.log.pending() == 2
-        u.fill(20)
-        assert wrote(mut u)?.contains("2")
+    }
+}
+
+test "a message that is never confirmed does not hold up the rest for ever" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", timeout_ms: 1000 })?
+        for k in 0..200 { add(mut u, "t", "", if k == 2 { "mute" } else { "$k" }) }
+        let now: u64 = 0
+        for _ in 0..300 {
+            u.fill(now)
+            for id in ids_in(wrote(mut u)?) { aorta.mqtt.push_ack(mut u.rx, aorta.mqtt.PUBACK, id, 0, false) }
+            u.input(now)?
+            now += 1100
+            if (try u.tick(now)) is .Err(e) { again(mut u, e.why, now)? }
+            if u.log.pending() == 0 { break }
+        }
+        assert u.log.pending() == 0 && u.rejected <= 1
     }
 }
 

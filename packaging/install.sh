@@ -33,7 +33,7 @@ get "$file"
 (cd "$tmp" && grep "  $file\$" SHA256SUMS | sha256sum -c - >/dev/null) || die "$file does not match its checksum"
 tar -xzf "$tmp/$file" -C "$tmp"
 new=$tmp/${file%.tar.gz}
-"$new/aorta" --version >/dev/null 2>&1 || die "it does not run here; it needs glibc 2.34 or newer (Debian 12, Ubuntu 22.04)"
+"$new/aorta" --version >/dev/null 2>&1 || die "it does not run from $tmp; it needs glibc 2.34 or newer (Debian 12, Ubuntu 22.04). If $tmp is mounted noexec, set TMPDIR to another folder"
 
 if [ "$(id -u)" != 0 ]; then
     mkdir -p "$HOME/.local/bin"

@@ -230,3 +230,25 @@ test "survives a disk that comes and goes" (seed: u64, mut t: std.Tape) {
         assert rest.len() == l.pending()
     }
 }
+
+test "a write that failed halfway does not cost the segment after it" {
+    provide { std.sys.MemFs } {
+        let l = Log.open(disk(1_000_000, 10))?
+        for i in 0..5 { add(mut l, i) }
+        l.sync()
+        // The disk took two more than it said, and then nothing for a while.
+        for i in 5..9 { add(mut l, i) }
+        let data = std.sys.Fs.read(seg_path("/q", 0))?
+        data.push_bytes(l.mem.view_range(l.written - l.mem_from, l.end - l.mem_from))
+        std.sys.Fs.write(seg_path("/q", 0), data)?
+        l.o.dir = BROKEN
+        drop_from_memory(mut l, 80)
+        l.o.dir = "/q"
+        for i in 9..14 { add(mut l, i) }
+        l.sync()
+        let kept = l.pending()
+        let back = Log.open(disk(1_000_000, 10))?
+        let got = drain(mut back)
+        assert got.len() == kept && got[got.len() - 1] == 13 && got[0] == 0
+    }
+}

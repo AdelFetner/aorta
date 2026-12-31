@@ -139,7 +139,7 @@ test "the checksum from the standard" {
 
 test "RTU: units share a line, noise is skipped, and a dead unit costs only itself" {
     let ps: Vec<Point> = [Point { name: "a", address: 0, unit: 1 }, Point { name: "b", address: 0, unit: 2 }, Point { name: "c", address: 0, unit: 3 }]
-    let d = ready_device(Config { name: "bus", host: "", topic: "m/{unit}", points: move ps, rtu: true })
+    let d = ready_device(Config { name: "bus", host: "", serial: Serial { path: "/dev/x" }, topic: "m/{unit}", points: move ps, rtu: true })
     d.step(10)?
     assert d.tx.view_of().eq(b"\x01\x03\x00\x00\x00\x01\x84\x0a")
     d.tx.clear()
@@ -150,19 +150,19 @@ test "RTU: units share a line, noise is skipped, and a dead unit costs only itse
     d.input(13)?
     // The line rests before the next request.
     assert d.tx.is_empty()
-    d.step(16)?
+    d.step(18)?
     assert d.tx.byte(0) == 2
     d.tx.clear()
     // After a timeout the line rests, in case the answer is only late.
-    d.step(2016)?
-    d.step(2019)?
+    d.step(2018)?
+    d.step(2021)?
     assert d.tx.is_empty()
-    d.step(3016)?
+    d.step(4018)?
     assert d.tx.byte(0) == 3 && d.error.contains("unit 2")
     let answer: Vec<u8> = b"\x03\x03\x02\x00\x07"
     answer.push_u16_le(crc16(answer))
     d.rx.push_bytes(answer)
-    d.input(3020)?
+    d.input(4020)?
     assert heard(mut d) == "m/1 {\"a\":42}\nm/3 {\"c\":7}"
 }
 
@@ -231,7 +231,7 @@ priv fn frame(b: [u8]) -> Vec<u8> {
 
 test "RTU: a late answer is not taken for the next one" {
     let ps: Vec<Point> = [Point { name: "a", address: 0 }, Point { name: "b", address: 100 }]
-    let d = ready_device(Config { name: "bus", host: "", topic: "t", points: move ps, rtu: true, timeout_ms: 500 })
+    let d = ready_device(Config { name: "bus", host: "", serial: Serial { path: "/dev/x" }, topic: "t", points: move ps, rtu: true, timeout_ms: 500 })
     d.step(10)?
     d.step(510)?
     // The answer to the first question comes while the line rests.
@@ -300,4 +300,31 @@ test "a stream of commands does not hide the machine" {
         if !write { reads += 1 }
     }
     assert reads == 3 && d.queue.len() < 3
+}
+
+test "RTU over TCP: a timeout ends the connection, and the poll goes on after it" {
+    let ps: Vec<Point> = [Point { name: "a", address: 0, unit: 1 }, Point { name: "b", address: 0, unit: 2 }]
+    let d = ready_device(Config { name: "bus", host: "h", topic: "t", points: move ps, rtu: true })
+    d.step(10)?
+    assert (try d.step(2010)) is .Err(_)
+    d.lost("again", 2010)
+    assert d.wants_dial(2010)
+    d.dialing(2010)
+    d.connected(2012)
+    d.step(2015)?
+    assert d.tx.byte(0) == 2 && d.tx.len() == 8
+}
+
+test "RTU: noise cannot keep the line at rest for ever" {
+    let d = ready_device(Config { name: "bus", host: "", serial: Serial { path: "/dev/x" }, topic: "t", points: [point("a", 0, .U16)], rtu: true, timeout_ms: 500 })
+    d.step(10)?
+    d.step(510)?
+    d.tx.clear()
+    for ms in 0..200 {
+        d.rx.push_byte(0x55)
+        d.input(520 + ms * 30)?
+        d.step(521 + ms * 30)?
+        if !d.tx.is_empty() { return }
+    }
+    assert false
 }

@@ -21,6 +21,7 @@ priv const SEGMENT: u64 = 8_388_608
 /// A confirmed segment smaller than this is kept and appended to, rather than replaced.
 priv const SMALL: u64 = 1_048_576
 priv const CHUNK: u64 = 1_048_576
+priv const EIO: i32 = 5
 
 @derive(Copy, Eq, Show)
 priv struct Seg {
@@ -74,6 +75,10 @@ pub struct Log {
     pub disk_errors: u64 = 0
     /// What is wrong with the disk, or empty.
     pub trouble: str = ""
+    /// The newest segment's name may not be on the device yet, only with `fsync`.
+    priv unnamed: bool = false
+    /// Failed reads in a row at one place.
+    priv read_errors: u64 = 0
     /// Readings that are not on disk yet.
     priv unwritten: u64 = 0
     priv saved: u64 = std.u64.MAX
@@ -121,15 +126,16 @@ priv fn recover(mut l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
     // Until the cursor is found on a boundary, start from the oldest reading.
     let found = false
     let first: u64 = std.u64.MAX
-    for from in froms {
+    for k in 0..froms.len() {
+        let from = froms[k]
         let path = seg_path(l.o.dir, from)
-        // A file from a crash between two segments, or one that was already confirmed.
-        if from < l.end && l.segs.len() > 0 { std.sys.Fs.remove(path)?; continue }
+        // A write that failed halfway can leave readings in a file that went on in the next one.
+        let limit = if k + 1 < froms.len() { froms[k + 1] - from } else { std.u64.MAX }
         let data = std.bytes.Bytes.new()
         std.sys.Fs.read_into(path, mut data)?
         let at: u64 = 0
         let seen: u64 = 0
-        while whole(data, at) {
+        while at < limit && whole(data, at) && at + HEAD + length(data, at) <= limit {
             if from + at == cursor { found = true; before = l.logged + seen }
             at += HEAD + length(data, at)
             seen += 1
@@ -254,7 +260,7 @@ pub fn Log.sync(mut l: Log) needs { std.sys.Fs } {
         }
         .Err(e) => {
             l.disk_errors += 1
-            l.trouble = "cannot write to ${l.o.dir}: ${e.kind.message()}"
+            l.trouble = "cannot write to ${l.o.dir}: ${e.kind.message()}; readings are only in memory for now"
         }
     }
     if l.end - l.acked > l.o.max_bytes { drop_segments(mut l) }
@@ -262,10 +268,15 @@ pub fn Log.sync(mut l: Log) needs { std.sys.Fs } {
 
 priv fn write_out(mut l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
     let n = l.segs.len()
-    let fresh = false
+    if n > 0 && l.segs[n - 1].to != l.written {
+        // Readings were given up after a write that failed, and part of them may be in this file.
+        let last = std.sys.Fs.open(seg_path(l.o.dir, l.segs[n - 1].from), .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move last)
+        std.sys.Fs.truncate(last, l.segs[n - 1].to - l.segs[n - 1].from)?
+    }
     if n == 0 || l.segs[n - 1].to != l.written || l.segs[n - 1].to - l.segs[n - 1].from >= SEGMENT {
         l.segs.push(Seg { from: l.written, to: l.written, held: 0 })
-        fresh = true
+        l.unnamed = true
     }
     let k = l.segs.len() - 1
     let from = l.segs[k].from
@@ -281,7 +292,8 @@ priv fn write_out(mut l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
     if l.o.fsync {
         std.sys.Fs.sync(fd, .Stable)?
         // A new file also needs its name to survive.
-        if fresh { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(l.o.dir))? }
+        if l.unnamed { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(l.o.dir))? }
+        l.unnamed = false
     }
     l.written = l.end
     l.segs[k].to = l.end
@@ -343,12 +355,17 @@ pub fn Log.read(mut l: Log, from: u64) -> Option<Rec> needs { std.sys.Fs } {
         match (try load(mut l, at)) {
             .Ok(x) => {
                 good = x
+                l.read_errors = 0
                 if l.disk_errors == 0 { l.trouble = "" }
             }
             .Err(e) if e.kind is .NotFound => ()
             .Err(e) => {
+                // Descriptors and memory come back. A sector that went bad does not.
+                l.read_errors += 1
                 l.trouble = "cannot read from ${l.o.dir}: ${e.kind.message()}"
-                return .None
+                let lasting = e.kind is .Other { code } && code == EIO
+                if !lasting || l.read_errors < 10 { return .None }
+                l.read_errors = 0
             }
         }
         if good { return .Some(rec(l.chunk, 0, at, true)) }
