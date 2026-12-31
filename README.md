@@ -2,7 +2,7 @@
 
 **Your IoT gateway has clogged arteries.**
 
-aorta takes readings from your devices over MQTT, Modbus, CoAP or HTTP, reshapes them, and gets them to your cloud. It is one 1.5 MB program, one config file, and a few megabytes of RAM. Written in [Blood](https://github.com/anomalyco/blood).
+aorta takes readings from your devices over MQTT, Modbus, CoAP or HTTP, reshapes them, and gets them to your cloud. It is one 5 MB program, one config file, and a few megabytes of RAM. Written in [Blood](https://github.com/anomalyco/blood).
 
 ```
   MQTT devices ──┐                               ┌──▶ any MQTT broker, ThingsBoard
@@ -80,27 +80,27 @@ A device that publishes `{"temperature": 21.5, "gps": {"lat": -32.9}, "debug": 7
 - **The cloud can go away.** Readings queue up on disk, in order, up to the size you set. When it is back they go out in batches.
 - **One bad reading does not block the rest.** If an HTTP cloud refuses a batch, aorta halves it until the culprit stands alone, drops that one and says so.
 - **Memory has a ceiling.** Every queue has a limit. Slow subscribers lose QoS 0 messages before they cost you the gateway, and `/metrics` counts them.
+- **TLS is real TLS.** 1.2 and 1.3 through [AWS-LC](https://github.com/aws/aws-lc), with client certificates both ways. Certificates are always checked, and there is no switch to turn that off.
 - **A typo is an error.** An unknown setting stops the start and tells you which ones exist.
 
 ## What it speaks
 
 | In | |
 |---|---|
-| MQTT 3.1, 3.1.1 and 5 | A full broker: QoS 0, 1 and 2, retained messages, wills, persistent sessions |
+| MQTT 3.1, 3.1.1 and 5 | A full broker: QoS 0, 1 and 2, retained messages, wills, persistent sessions. Over TCP, TLS or WebSockets |
 | Modbus TCP | Holding, input, coil and discrete; 16 to 64-bit integers and floats, either word order |
 | CoAP | POST or PUT to a path |
-| HTTP | POST or PUT to a path |
+| HTTP and HTTPS | POST or PUT to a path |
 
 | Out | |
 |---|---|
-| MQTT 3.1.1 and 5 | QoS 0 or 1, batching, commands back down to devices |
-| HTTP | Batched POST, retries, `Retry-After` |
+| MQTT 3.1.1 and 5, with or without TLS | QoS 0 or 1, batching, commands back down to devices |
+| HTTP and HTTPS | Batched POST, retries, `Retry-After` |
 | Formats | JSON, ThingsBoard, InfluxDB line protocol, or the payload untouched |
 
 ## Not yet
 
-- **TLS.** Until [#19](https://github.com/AdelFetner/aorta/issues/19) is done, use it inside a trusted network or behind a tunnel.
-- OPC UA, serial Modbus, WebSockets, per-topic permissions. They have [issues](https://github.com/AdelFetner/aorta/issues).
+- OPC UA, serial Modbus, per-topic permissions. They have [issues](https://github.com/AdelFetner/aorta/issues).
 - Blood is a pre-alpha language, so this is young software on young tools. The tests are thorough, but nobody has run it for a year.
 
 ## How it is built

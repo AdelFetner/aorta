@@ -1,0 +1,107 @@
+/// WebSocket framing (RFC 6455) for MQTT in browsers: the upgrade answer, and turning frames into
+/// the byte stream MQTT expects, and back.
+namespace aorta.ws
+
+priv const MAGIC: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+priv const CONTINUE: u8 = 0
+priv const TEXT: u8 = 1
+priv const BINARY: u8 = 2
+priv const CLOSE: u8 = 8
+priv const PING: u8 = 9
+priv const PONG: u8 = 10
+
+/// The value of `Sec-WebSocket-Accept` for a client's `Sec-WebSocket-Key`.
+pub fn accept_key(key: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(key)
+    b.push_str(MAGIC)
+    std.enc.base64_str(std.crypto.sha1(b), .Standard)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bad {}
+
+/// Takes the whole frames out of `raw` and appends what they carry to `into`. Answers to pings and
+/// a closing handshake go to `reply`. Answers `true` once the client has closed.
+pub fn unframe(mut raw: std.bytes.Bytes, max: u64, mut into: std.bytes.Bytes, mut reply: std.bytes.Bytes) -> bool fails { Bad } {
+    let at: u64 = 0
+    let closed = false
+    while !closed {
+        let have = raw.len() - at
+        if have < 2 { break }
+        let head = raw.byte(at)
+        let second = raw.byte(at + 1)
+        let op = head & 15
+        // Clients must mask, and nobody agreed on extensions.
+        if head & 0x70 != 0 || second & 0x80 == 0 { fail Bad {} }
+        let len = (second & 0x7f).to_u64()
+        let body = at + 2
+        if len == 126 {
+            if have < 4 { break }
+            len = std.bytes.load_u16_be(raw, at + 2).to_u64()
+            body += 2
+        } else if len == 127 {
+            if have < 10 { break }
+            len = std.bytes.load_u64_be(raw, at + 2)
+            body += 8
+        }
+        if len > max { fail Bad {} }
+        // Control frames are short and never split.
+        if op >= 8 && (len > 125 || head & 0x80 == 0) { fail Bad {} }
+        if raw.len() < body + 4 + len { break }
+        let mask = body
+        let from = body + 4
+        match op {
+            CONTINUE | BINARY => unmask(raw, mask, from, len, mut into)
+            CLOSE => {
+                let code = std.bytes.Bytes.new()
+                unmask(raw, mask, from, std.num.min<u64>(len, 2), mut code)
+                push_frame(CLOSE, code, mut reply)
+                closed = true
+            }
+            PING => {
+                let echo = std.bytes.Bytes.new()
+                unmask(raw, mask, from, len, mut echo)
+                push_frame(PONG, echo, mut reply)
+            }
+            PONG => ()
+            // MQTT is binary; a text frame is a protocol error.
+            _ => fail Bad {}
+        }
+        at = from + len
+    }
+    raw.consume(at)
+    closed
+}
+
+@overflow(wrap)
+priv fn unmask(raw: std.bytes.Bytes, mask: u64, from: u64, len: u64, mut into: std.bytes.Bytes) {
+    let b: [u8] = raw
+    let start = into.len()
+    into.push_bytes(b[from..from + len])
+    let key: [u8; 4] = [b[mask], b[mask + 1], b[mask + 2], b[mask + 3]]
+    let out = into.slice_mut(start, start + len)
+    for i in 0..len { out[i] = out[i] ^ key[i & 3] }
+}
+
+/// Wraps `data` in one binary frame.
+pub fn frame(data: [u8], mut out: std.bytes.Bytes) { push_frame(BINARY, data, mut out) }
+
+/// A closing frame that says the server is done.
+pub fn goodbye(mut out: std.bytes.Bytes) { push_frame(CLOSE, [0x03, 0xe8], mut out) }
+
+priv fn push_frame(op: u8, data: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(0x80 | op)
+    let n = data.len()
+    if n < 126 {
+        out.push_byte(n.to_u8())
+    } else if n < 65_536 {
+        out.push_byte(126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(data)
+}

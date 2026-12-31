@@ -3,7 +3,7 @@
 
 Needs only Python 3 and a built aorta: python3 tests/e2e.py [build/aorta] [name...]
 """
-import json, os, signal, socket, struct, subprocess, sys, tempfile, threading, time
+import base64, json, os, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -60,8 +60,10 @@ def read_packet(f):
 class Client:
     """A small MQTT 3.1.1 client that keeps every message it hears."""
 
-    def __init__(self, port, cid, clean=True):
+    def __init__(self, port, cid, clean=True, wrap=None):
         self.s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        if wrap:
+            self.s = wrap(self.s)
         self.s.settimeout(None)
         self.f = self.s.makefile("rb")
         self.heard, self.acked, self.pid = [], set(), 0
@@ -105,8 +107,8 @@ class Client:
 class MqttCloud:
     """An MQTT server that keeps what it is sent and can vanish mid-sentence."""
 
-    def __init__(self, port, ack=True):
-        self.port, self.ack, self.got, self.conns = port, ack, [], []
+    def __init__(self, port, ack=True, wrap=None):
+        self.port, self.ack, self.got, self.conns, self.wrap = port, ack, [], [], wrap
         self.up()
 
     def up(self):
@@ -123,8 +125,10 @@ class MqttCloud:
             pass
 
     def serve(self, c):
-        f = c.makefile("rb")
         try:
+            if self.wrap:
+                c = self.wrap(c)
+            f = c.makefile("rb")
             while (p := read_packet(f)) is not None:
                 h, b = p
                 if h >> 4 == 1:
@@ -456,6 +460,141 @@ def test_logins(tmp):
         assert False, "let a stranger in"
     except AssertionError as e:
         assert "stranger" not in str(e)
+    a.stop()
+
+
+def certificates(tmp):
+    """A CA, and certificates it signed for localhost: one for servers, one for clients."""
+    def run(*a):
+        subprocess.run(["openssl", *a], cwd=tmp, check=True, capture_output=True)
+    ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
+    run("req", "-x509", *ec, "-keyout", "ca.key", "-out", "ca.crt", "-days", "2", "-subj", "/CN=test-ca", "-addext", "keyUsage=critical,keyCertSign")
+    (Path(tmp) / "ext").write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
+    for n in ("server", "client"):
+        run("req", *ec, "-keyout", f"{n}.key", "-out", f"{n}.csr", "-subj", f"/CN={n}")
+        run("x509", "-req", "-in", f"{n}.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "ext", "-out", f"{n}.crt")
+    return lambda name: str(Path(tmp) / name)
+
+
+def test_tls_devices(tmp):
+    at, tls, web = certificates(tmp), free_port(), free_port()
+    a = Aorta(tmp, f'listen_tls = "127.0.0.1:{tls}"\n[http]\nlisten_tls = "127.0.0.1:{web}"\n[tls]\ncert = "{at("server.crt")}"\nkey = "{at("server.key")}"\n')
+    for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+        ctx = ssl.create_default_context(cafile=at("ca.crt"))
+        ctx.minimum_version = ctx.maximum_version = version
+        c = Client(tls, f"dev-{version}", wrap=lambda s: ctx.wrap_socket(s, server_hostname="localhost"))
+        c.subscribe("t")
+        big = os.urandom(300_000)
+        c.publish("t", big, 1)
+        assert until(lambda: c.heard == [("t", big)])
+    import http.client
+    h = http.client.HTTPSConnection("localhost", web, timeout=5, context=ctx)
+    h.request("POST", "/t", b"over https")
+    assert h.getresponse().status == 204
+    assert until(lambda: c.heard[-1] == ("t", b"over https"))
+    # Someone who does not speak TLS gets nowhere, and bothers nobody.
+    s = socket.create_connection(("127.0.0.1", tls))
+    s.sendall(packet(0x10, text("MQTT") + bytes([4, 2, 0, 60]) + text("x")))
+    s.settimeout(5)
+    assert b"\x20\x02" not in s.recv(100)
+    c.publish("t", b"still here", 1)
+    assert until(lambda: c.heard[-1] == ("t", b"still here"))
+    a.stop()
+
+
+def test_client_certificates(tmp):
+    at, tls = certificates(tmp), free_port()
+    a = Aorta(tmp, f'listen_tls = "127.0.0.1:{tls}"\n[tls]\ncert = "{at("server.crt")}"\nkey = "{at("server.key")}"\nclient_ca = "{at("ca.crt")}"\n')
+    ctx = ssl.create_default_context(cafile=at("ca.crt"))
+    wrap = lambda s: ctx.wrap_socket(s, server_hostname="localhost")
+    try:
+        Client(tls, "nobody", wrap=wrap)
+        raise RuntimeError("let in without a certificate")
+    except (OSError, TypeError):
+        pass
+    ctx.load_cert_chain(at("client.crt"), at("client.key"))
+    c = Client(tls, "known", wrap=wrap)
+    pid = c.publish("t", "1", 1)
+    assert until(lambda: pid in c.acked)
+    a.stop()
+
+
+def test_tls_cloud(tmp):
+    at = certificates(tmp)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(at("server.crt"), at("server.key"))
+    ctx.load_verify_locations(at("ca.crt"))
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    cloud = MqttCloud(free_port(), wrap=lambda c: ctx.wrap_socket(c, server_side=True))
+    files = f'ca = "{at("ca.crt")}"\ncert = "{at("client.crt")}"\nkey = "{at("client.key")}"\nbatch = 100'
+    a = Aorta(tmp, uplink(f"mqtts://localhost:{cloud.port}", files))
+    c = Client(a.port, "dev")
+    for i in range(5000):
+        c.publish("devices/d/telemetry", json.dumps({"seq": i}), 1)
+    assert until(lambda: len(cloud.seqs()) == 5000), len(cloud.seqs())
+    assert cloud.seqs() == list(range(5000))
+    a.stop()
+    # Without our CA the certificate means nothing, and the operator is told.
+    b = Aorta(tmp, uplink(f"mqtts://localhost:{cloud.port}"))
+    log = Path(tmp) / "log"
+    assert until(lambda: "certificate problem" in log.read_text()), log.read_text()
+    b.stop()
+
+
+class WebSocket:
+    """Enough of a socket for Client, spoken in WebSocket frames."""
+
+    def __init__(self, s, port, origin=None):
+        self.s, self.buf = s, b""
+        s.sendall((f"GET /mqtt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   f"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: mqtt\r\n"
+                   + (f"Origin: {origin}\r\n" if origin else "") + "\r\n").encode())
+        self.f = s.makefile("rb")
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            line = self.f.readline()
+            head += line
+            if not line:
+                break
+        self.head = head.decode()
+
+    def settimeout(self, _):
+        self.s.settimeout(None)
+
+    def sendall(self, b):
+        key = os.urandom(4)
+        # One byte per frame at first, which is legal and unkind.
+        parts = [b[:1], b[1:]] if len(b) > 1 else [b]
+        for p in parts:
+            head = bytes([0x82, 0x80 | len(p)]) if len(p) < 126 else bytes([0x82, 0xFE]) + struct.pack(">H", len(p))
+            self.s.sendall(head + key + bytes(c ^ key[i % 4] for i, c in enumerate(p)))
+
+    def makefile(self, _):
+        return self
+
+    def read(self, n):
+        while len(self.buf) < n:
+            h = self.f.read(2)
+            if len(h) < 2 or h[0] & 15 == 8:
+                return b""
+            size = h[1] if h[1] < 126 else struct.unpack(">H", self.f.read(2))[0] if h[1] == 126 else struct.unpack(">Q", self.f.read(8))[0]
+            self.buf += self.f.read(size)
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+
+def test_websocket(tmp):
+    web = free_port()
+    a = Aorta(tmp, f'[http]\nlisten = "127.0.0.1:{web}"\n')
+    c = Client(web, "browser", wrap=lambda s: WebSocket(s, web, f"http://127.0.0.1:{web}"))
+    d = Client(a.port, "device")
+    c.subscribe("t")
+    d.publish("t", b"x" * 70_000, 1)
+    d.publish("t", b"small", 1)
+    assert until(lambda: [len(b) for _, b in c.heard] == [70_000, 5]), len(c.heard)
+    s = WebSocket(socket.create_connection(("127.0.0.1", web)), web, "https://evil.example")
+    assert s.head.startswith("HTTP/1.1 403 ")
+    assert http(web, "POST", "/t", b"1", {"Origin": "https://evil.example"})[0] == 403
     a.stop()
 
 

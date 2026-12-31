@@ -9,6 +9,7 @@ Check a file without starting anything: `aorta --check aorta.toml`.
 | Setting | Default | |
 |---|---|---|
 | `listen` | `"0.0.0.0:1883"` | Address and port, or `"off"` |
+| `listen_tls` | off | The same with TLS, usually `"0.0.0.0:8883"`. Needs `[tls]` |
 | `anonymous` | `true` without users | Whether clients may connect without a login |
 | `max_connections` | `65536` | |
 | `max_packet_kb` | `1024` | Larger packets are refused |
@@ -24,9 +25,23 @@ Check a file without starting anything: `aorta --check aorta.toml`.
 | Setting | Default | |
 |---|---|---|
 | `listen` | off | Address and port, such as `"0.0.0.0:8080"` or `"0.0.0.0:5683"` |
+| `listen_tls` | off | HTTP only: the same with TLS. Needs `[tls]` |
 | `prefix` | `""` | Put in front of the path to make the topic |
+| `origins` | `[]` | HTTP only: other web sites whose pages may use this gateway, such as `"https://app.example.com"`, or `"*"` |
 
-`POST /plant/1` publishes the body on `plant/1`. HTTP also answers `GET /health` and `GET /metrics`, without a login. CoAP has no logins, so it cannot be combined with `anonymous = false`.
+`POST /plant/1` publishes the body on `plant/1`. HTTP also answers `GET /health` and `GET /metrics`, without a login. Browsers can speak MQTT over a WebSocket at `/mqtt`. Pages from other sites are refused unless they are in `origins`, so that a web page cannot use a visitor's browser to reach the gateway on their network.
+
+CoAP has no logins, so it cannot be combined with `anonymous = false`.
+
+## `[tls]`: aorta's own certificate
+
+| Setting | |
+|---|---|
+| `cert` | PEM file with the certificate, followed by its chain |
+| `key` | PEM file with its private key, without a passphrase |
+| `client_ca` | Optional. Clients must then present a certificate signed by one of the authorities in this file |
+
+TLS 1.2 and 1.3 are accepted.
 
 ## `[[modbus]]`: devices to poll
 
@@ -65,7 +80,9 @@ Each value is a `[[modbus.read]]`:
 | Setting | Default | |
 |---|---|---|
 | `name` | required | |
-| `url` | required | `mqtt://host[:port]` or `http://host[:port]/path` |
+| `url` | required | `mqtt://host[:port]` or `http://host[:port]/path`. With TLS: `mqtts://` or `https://` |
+| `ca` | the system's | TLS: PEM file with the authorities to trust instead |
+| `cert`, `key` | | TLS: PEM files with a client certificate, as AWS IoT wants |
 | `format` | `"json"` | `json`, `thingsboard`, `influx` or `raw` |
 | `batch` | 1 for JSON over MQTT, else 500 | Most readings per message. Above 1, JSON messages are arrays |
 | `user`, `password` | | MQTT login or HTTP basic auth |
