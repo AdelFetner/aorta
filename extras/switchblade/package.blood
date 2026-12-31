@@ -1,0 +1,6 @@
+/// aorta plugin for Switchblade.
+Package {
+    name: "aorta"
+    caps: []
+    deps: [Dep { name: "plugin" }]
+}

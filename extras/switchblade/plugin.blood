@@ -1,0 +1,263 @@
+/// Your IoT gateway in Switchblade: what is connected, what every topic said last, and commands for
+/// machines. It reads the same `/live` as the dashboard.
+namespace aorta
+
+/// Where the gateway's dashboard is. `switchblade.toml` has to allow the same address.
+priv const GATEWAY: str = "http://127.0.0.1:8080"
+priv const LOGIN: str = "login"
+
+/// A cloud or a machine.
+pub struct Link {
+    pub name: str
+    pub up: bool
+    pub cloud: bool
+    pub place: str
+    pub topic: str
+    pub error: str
+    pub facts: Vec<(str, str)>
+}
+
+pub struct Topic {
+    pub name: str
+    pub payload: str
+    pub age_ms: u64
+}
+
+/// What an answer is for.
+@derive(Eq, Copy)
+pub enum Asked {
+    Live
+    Command
+}
+
+pub struct State {
+    pub widget: bool = false
+    pub links: Vec<Link> = []
+    pub topics: Vec<Topic> = []
+    pub query: str = ""
+    pub waiting: Option<(plugin.ReqId, Asked)> = .None
+    pub timer: Option<plugin.TimerId> = .None
+    /// The machine a command is being written for, by its topic, and what is in the field.
+    pub target: str = ""
+    pub draft: str = ""
+    pub login: bool = false
+    /// Whether a login was saved.
+    pub known: bool = false
+    pub seen: bool = false
+    pub error: str = ""
+}
+
+priv fn get(v: std.json.Value, key: str) -> Option<std.json.Value> { (try v.get(key)).ok() }
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    match get(v, key) {
+        .Some(std.json.Value.Str { value }) => value.clone()
+        .Some(std.json.Value.Number { value }) => value.text.clone()
+        _ => ""
+    }
+}
+
+priv fn yes(v: std.json.Value, key: str) -> bool { get(v, key) is .Some(std.json.Value.Bool { value }) && value }
+
+priv fn each(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if get(v, key) is .Some(std.json.Value.List { items }) { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+/// Takes in what `/live` said.
+pub fn State.learn(mut s: State, body: [u8]) -> bool {
+    let root = match (try std.json.decode_value_bytes(body, 16)) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    if get(root, "uplinks") is .None { return false }
+    s.links.clear()
+    s.topics.clear()
+    for u in each(root, "uplinks") {
+        s.links.push(Link {
+            name: text(u, "name"), up: yes(u, "up") || yes(u, "idle"), cloud: true, place: text(u, "to"), topic: "", error: text(u, "error")
+            facts: [("Delivered", text(u, "delivered")), ("Waiting", text(u, "pending")), ("Refused", text(u, "rejected")), ("Dropped", text(u, "dropped"))]
+        })
+    }
+    for m in each(root, "machines") {
+        s.links.push(Link {
+            name: text(m, "name"), up: yes(m, "up"), cloud: false, place: "${text(m, "kind")} at ${text(m, "address")}", topic: text(m, "topic"), error: text(m, "error")
+            facts: [("Readings", text(m, "readings")), ("Written", text(m, "writes")), ("Errors", text(m, "errors"))]
+        })
+    }
+    for t in each(root, "topics") {
+        s.topics.push(Topic { name: text(t, "topic"), payload: text(t, "payload"), age_ms: std.num.parse_u64(text(t, "age_ms")) ?? 0 })
+    }
+    s.topics.sort_by { a, b => a.name.cmp(b.name) }
+    s.seen = true
+    true
+}
+
+priv fn ask(mut s: State, move r: plugin.HttpRequest, what: Asked) needs { plugin.Http } {
+    if s.known {
+        // Switchblade adds the login by itself, so it never passes through here.
+        r.secret_header = "Authorization"
+        r.secret_key = LOGIN
+        r.secret_prefix = "Basic "
+    }
+    match (try plugin.Http.send(r)) {
+        .Ok(id) => { s.waiting = .Some((id, what)) }
+        .Err(e) => { s.error = e.message("Cannot ask the gateway") }
+    }
+}
+
+priv fn look(mut s: State) needs { plugin.Http } {
+    if s.waiting is .None { ask(mut s, plugin.HttpRequest { url: "$GATEWAY/live", timeout_ms: 5000 }, .Live) }
+}
+
+/// Whether what was typed is a whole JSON object. aorta checks again, but here it can be fixed.
+pub fn is_command(typed: str) -> bool {
+    match (try std.json.decode_value_bytes(std.bytes.of_str(typed), 16)) {
+        .Ok(std.json.Value.Object { .. }) => true
+        _ => false
+    }
+}
+
+priv fn field(fields: Vec<plugin.FieldEntry>, id: str) -> str {
+    for f in fields { if f.id == id { if f.value is .Text(t) { return t.clone() } } }
+    ""
+}
+
+pub fn on(mut s: State, ev: plugin.Event) needs { plugin.Http, plugin.Timer, plugin.Clipboard, plugin.Secrets, plugin.Notify, plugin.Shell } {
+    match ev {
+        .Launch { trigger, .. } => {
+            s.widget = trigger is .Widget { .. }
+            s.known = match (try plugin.Secrets.get(LOGIN)) { .Ok(x) => x is .Some(_), .Err(_) => false }
+            look(mut s)
+            if !s.widget { s.timer = (try plugin.Timer.every(2000)).ok() }
+        }
+        .Tick { .. } | .Refresh { .. } => if s.target.is_empty() && !s.login { look(mut s) }
+        .Query { text, .. } => { s.query = text.clone() }
+        .HttpDone { id, result } => {
+            let .Some((mine, what)) = s.waiting else { return }
+            if mine != id { return }
+            s.waiting = .None
+            match result {
+                .Err(_) => { s.error = "No gateway answers at $GATEWAY" }
+                .Ok(r) => match what {
+                    .Command => {
+                        if r.status == 204 {
+                            plugin.Notify.toast("Sent to ${s.target}")
+                            s.target = ""
+                            s.error = ""
+                            look(mut s)
+                        } else {
+                            s.error = if r.status == 401 || r.status == 403 { "This login may not command machines" } else { "The gateway answered ${r.status}" }
+                        }
+                    }
+                    .Live => {
+                        s.error = ""
+                        if r.status == 401 || r.status == 403 {
+                            s.login = true
+                            if r.status == 403 { s.error = "This login may not see every topic" }
+                        } else if r.status != 200 || !s.learn(r.body) {
+                            s.error = "That is not an aorta gateway"
+                        }
+                    }
+                }
+            }
+        }
+        .Action { id, item_id } => match id {
+            "copy" => {
+                for t in s.topics {
+                    if item_id == "t:${t.name}" && (try plugin.Clipboard.copy(t.payload)) is .Ok(_) { plugin.Notify.toast("Copied") }
+                }
+            }
+            "command" => {
+                s.target = item_id[2..].clone()
+                s.draft = "{}"
+                s.error = ""
+            }
+            "dashboard" => if (try plugin.Shell.open("$GATEWAY/")) is .Ok(_) { plugin.Shell.close() }
+            _ => ()
+        }
+        .FieldChange { id, value } => if id == "command" { if value is .Text(t) { s.draft = t.clone() } }
+        .Submit { fields } => {
+            if s.login {
+                let word = std.enc.base64_str("${field(fields, "user")}:${field(fields, "password")}", .Standard)
+                if (try plugin.Secrets.set(LOGIN, word)) is .Err(_) { s.error = "Cannot keep the login"; return }
+                s.login = false
+                s.known = true
+                look(mut s)
+                return
+            }
+            s.draft = field(fields, "command")
+            if !is_command(s.draft) { s.error = "That is not a JSON object, such as {\"setpoint\": 21.5}"; return }
+            // An answer about readings is of no interest now.
+            if s.waiting is .Some((old, _)) { plugin.Http.cancel(old) }
+            s.waiting = .None
+            ask(mut s, plugin.HttpRequest { method: "POST", url: "$GATEWAY/${s.target}/set", body: std.bytes.of_str(s.draft) }, .Command)
+        }
+        .Back => {
+            s.target = ""
+            s.login = false
+            s.error = ""
+        }
+        _ => ()
+    }
+}
+
+priv fn ago(ms: u64) -> str {
+    if ms < 1000 { "now" } else if ms < 60_000 { "${ms / 1000} s" } else if ms < 3_600_000 { "${ms / 60_000} min" } else { "${ms / 3_600_000} h" }
+}
+
+priv fn short(s: str) -> str { if s.len() <= 90 { s.clone() } else { "${std.text.from_utf8_lossy(std.bytes.of_str(s)[..88])}…" } }
+
+priv fn link_item(l: Link) -> plugin.ListItem {
+    let rows: Vec<plugin.MetaRow> = [plugin.meta(if l.cloud { "Cloud" } else { "Machine" }, l.place)]
+    for (name, value) in l.facts { if !value.is_empty() && value != "0" { rows.push(plugin.meta(name, value)) } }
+    if !l.topic.is_empty() { rows.push(plugin.meta("Topic", l.topic)) }
+    let open = plugin.action("dashboard", "Open dashboard", icon: "globe")
+    let bad = !l.up || !l.error.is_empty()
+    plugin.item(if l.cloud { "c:${l.name}" } else { "m:${l.topic}" }, l.name
+        subtitle: if l.error.is_empty() { l.place.clone() } else { l.error.clone() }
+        icon: if bad { "exclamationmark.triangle.fill" } else if l.cloud { "cloud.fill" } else { "gearshape.fill" }
+        tint: if bad { "red" } else { "green" }, accessory: if !l.up { "down" } else if bad { "trouble" } else { "" }
+        keywords: [l.topic.clone()], detail: l.error.clone(), metadata: rows
+        // A topic that splits by unit names no single machine.
+        actions: if l.cloud || l.topic.contains("{") { [open] } else { [plugin.action("command", "Send a command", icon: "slider.horizontal.3"), open] })
+}
+
+pub fn draw(s: State) -> plugin.View {
+    let bad: Vec<str> = [l.name.clone() for l in s.links if !l.up || !l.error.is_empty()]
+    if s.widget {
+        return plugin.widget("aorta"
+            value: if !s.seen { "" } else if bad.is_empty() { "All good" } else { "${std.text.join(bad, ", ")} ${if bad.len() == 1 { "needs" } else { "need" }} a look" }
+            detail: if s.seen { "${s.links.len()} connections, ${s.topics.len()} topics" } else { "" }
+            icon: "heart.fill", loading: s.waiting is .Some(_) && !s.seen, error: s.error.clone(), command: "gateway")
+    }
+    if s.login {
+        return .Form(plugin.FormView {
+            title: "Log in to the gateway", submit_label: "Log in", error: s.error.clone(), can_go_back: true
+            fields: [
+                .Text { id: "user", label: "User", placeholder: "", value: "", error: "" }
+                .Secret { id: "password", label: "Password", placeholder: "", error: "" }
+            ]
+        })
+    }
+    if !s.target.is_empty() {
+        return .Form(plugin.FormView {
+            title: "Command for ${s.target}", submit_label: "Send", loading: s.waiting is .Some(_), error: s.error.clone(), can_go_back: true
+            fields: [.TextArea { id: "command", label: "Values to write, as JSON", placeholder: "{\"setpoint\": 21.5}", value: s.draft.clone(), error: "" }]
+        })
+    }
+    let links: Vec<plugin.ListItem> = [link_item(l) for l in s.links]
+    let topics: Vec<plugin.ListItem> = []
+    for t in s.topics {
+        topics.push(plugin.item("t:${t.name}", t.name
+            subtitle: short(t.payload), icon: "waveform.path.ecg", tint: "red", accessory: ago(t.age_ms), detail: "```\n${t.payload}\n```"
+            actions: [plugin.action("copy", "Copy reading", icon: "doc.on.doc"), plugin.action("dashboard", "Open dashboard", icon: "globe")]))
+    }
+    let sections: Vec<plugin.Section> = []
+    if !links.is_empty() { sections.push(plugin.section("Connections", links)) }
+    if !topics.is_empty() { sections.push(plugin.section("Live readings", topics)) }
+    plugin.list(placeholder: "Find a machine, a cloud or a topic…", filter: .Host, sections: sections, detail: true
+        loading: s.waiting is .Some(_) && !s.seen, error: s.error.clone()
+        empty: .Some(plugin.empty(if s.seen { "Nothing here yet" } else { "Looking for the gateway" }, icon: "heart", message: GATEWAY)))
+}

@@ -1,0 +1,27 @@
+schema = 2
+abi = 1
+slug = "aorta"
+title = "aorta"
+version = "0.1.0"
+icon = "heart.fill"
+tint = "red"
+wasm = "plugin.wasm"
+
+[capabilities]
+# The address of your gateway's dashboard. It has to be the same as GATEWAY in plugin.blood.
+http = ["http://127.0.0.1:8080"]
+secrets = true
+clipboard = "write"
+notify = true
+open = ["http://"]
+
+[[commands]]
+name = "gateway"
+title = "aorta gateway"
+mode = "view"
+keywords = ["iot", "mqtt", "modbus", "machines", "sensors", "gateway"]
+
+[[widgets]]
+name = "state"
+title = "aorta"
+refresh_s = 60
