@@ -450,8 +450,7 @@ pub fn Client.new(move cfg: Config) -> Client {
 }
 
 pub fn Client.command_topics(c: Client) -> Vec<str> {
-    for n in c.cfg.nodes { if n.write { return ["${c.cfg.topic}/set"] } }
-    []
+    ["${c.cfg.topic}/set"]
 }
 
 pub fn Client.wants_dial(c: Client, now: u64) -> bool { c.state is .Down && now >= c.retry_at }
@@ -1013,7 +1012,7 @@ priv fn recognize(c: Client, cert: [u8]) needs { aorta.uacrypt.Native } fails { 
     let text = std.enc.hex_str(print)
     fail aorta.modbus.Broken { why: if c.cfg.fingerprint.is_empty() {
         "is this the right server? Compare the SHA-256 of its certificate, and if it matches, set server_fingerprint = \"$text\""
-    } else { "the server's certificate has changed, or this is another server: its fingerprint is $text" } }
+    } else { "this is another server, or its certificate changed. If you changed it, set server_fingerprint = \"$text\"" } }
 }
 
 /// Finds the endpoint with the security we want, and the way to log in there.
@@ -1162,7 +1161,7 @@ pub fn Client.command(mut c: Client, payload: [u8]) needs { aorta.uacrypt.Native
             if !(c.state is .Up) || c.pending.len() >= 256 { report(mut c, name, .Some("the server is away or busy")); continue }
             let value = std.bytes.Bytes.new()
             if c.types[at] == 0 { report(mut c, name, .Some("its type is not known until it has been read once")); continue }
-            if !encode(c.types[at], f.value, mut value) { report(mut c, name, .Some("the value does not fit")); continue }
+            if !encode(c.types[at], f.value, mut value) { report(mut c, name, .Some("the value does not fit its type")); continue }
             let from = c.tx.len()
             if (try send_write(mut c, at, value)) is .Err(_) {
                 c.tx.truncate(from)

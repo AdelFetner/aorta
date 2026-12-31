@@ -207,7 +207,7 @@ test "a command is answered once everything is written" {
     assert d.tx.view_range(7, 12).eq(b"\x06\x00\x09\x00\x02")
     d.rx.push_bytes(b"\x00\x02\x00\x00\x00\x03\x01\x86\x03")
     d.input(1)?
-    assert heard(mut d) == "t/set/result {\"ok\":false,\"written\":{\"a\":true},\"failed\":{\"c\":\"there is nothing to write by that name\",\"d\":\"there is nothing to write by that name\",\"a\":\"the value does not fit\",\"b\":\"it does not take that value\"}}"
+    assert heard(mut d) == "t/set/result {\"ok\":false,\"written\":{\"a\":true},\"failed\":{\"c\":\"there is nothing to write by that name\",\"d\":\"there is nothing to write by that name\",\"a\":\"it is outside what the register can hold\",\"b\":\"it does not take that value\"}}"
 }
 
 test "commands do not wait for a machine that is away" {

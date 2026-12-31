@@ -65,6 +65,7 @@ priv fn Section.known(s: Section, keys: [str]) fails { BadConfig } {
         for e in entries {
             let ok = false
             for k in keys { if e.key == k { ok = true } }
+            if !ok && s.name == "the file" { bad<()>("unknown section \"${e.key}\"; there are ${std.text.join(keys.to_vec(), ", ")}")? }
             if !ok { bad<()>("${s.name}: unknown setting \"${e.key}\"; it knows ${std.text.join(keys.to_vec(), ", ")}")? }
         }
     }
@@ -138,17 +139,20 @@ priv fn one(doc: toml.Value, name: str) -> Section fails { BadConfig } {
     }
 }
 
-priv fn many(doc: toml.Value, name: str) -> Vec<Section> fails { BadConfig } {
+priv fn many(doc: toml.Value, name: str) -> Vec<Section> fails { BadConfig } { many_of(doc, name, name, "")? }
+
+/// `shown` is how the file spells it, and `whose` says inside what.
+priv fn many_of(doc: toml.Value, name: str, shown: str, whose: str) -> Vec<Section> fails { BadConfig } {
     let out: Vec<Section> = []
     let .Some(v) = doc.get(name) else { return out }
     if v is .Array(items) {
         for i in 0..items.len() {
-            if !(items[i] is .Table(_)) { bad<()>("$name must be tables: write [[$name]]")? }
-            out.push(Section { name: "[[$name]] number ${i + 1}", table: items[i].clone() })
+            if !(items[i] is .Table(_)) { bad<()>("$shown needs two brackets, as in [[$shown]], since there can be several")? }
+            out.push(Section { name: "[[$shown]] number ${i + 1}$whose", table: items[i].clone() })
         }
         return out
     }
-    bad("$name must be tables: write [[$name]]")?
+    bad("$shown needs two brackets, as in [[$shown]], since there can be several")?
 }
 
 priv fn address(s: Section, key: str, or: str) -> Option<std.sys.SocketAddr> needs { std.sys.Env } fails { BadConfig } {
@@ -171,7 +175,7 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env, aorta.serial.Port } fai
     let cfg = Settings { limits: aorta.broker.Limits {} }
     let m = one(doc, "mqtt")?
     m.known(["listen", "listen_tls", "anonymous", "max_connections", "max_packet_kb", "max_queued", "max_queued_kb", "session_hours", "max_keep_alive", "publish", "subscribe"])?
-    cfg.mqtt = address(m, "listen", "0.0.0.0:1883")?
+    cfg.mqtt = address(m, "listen", "127.0.0.1:1883")?
     cfg.mqtt_tls = address(m, "listen_tls", "")?
     cfg.max_conns = m.number("max_connections", 65_536, 1, 1_000_000)?
     cfg.limits.max_packet = m.number("max_packet_kb", 1024, 1, 262_144)? * 1024
@@ -279,6 +283,12 @@ priv fn uplink(s: Section) -> aorta.uplink.Config needs { std.sys.Env } fails { 
         "thingsboard" => .ThingsBoard
         "influx" => .Influx
         _ => bad("${s.name}: format must be json, raw, thingsboard or influx, not \"$format\"")?
+    }
+    // The times we write are in nanoseconds. Told otherwise, InfluxDB refuses or misplaces everything.
+    if u.format is .Influx && u.path.contains("precision=") {
+        let rest = u.path[(u.path.find("precision=") ?? 0) + 10..].clone()
+        let p = rest[..rest.find("&") ?? rest.len()].clone()
+        if p != "ns" && p != "n" && p != "nanosecond" { bad<()>("${s.name}: aorta writes times in nanoseconds, so the url needs precision=ns, not precision=$p")? }
     }
     let default_batch: u64 = if u.format is .Raw || (u.proto is .Mqtt && u.format is .Json) { 1 } else { 500 }
     u.batch = s.number("batch", default_batch, 1, 100_000)?
@@ -435,12 +445,12 @@ priv fn opcua(s: Section) -> aorta.opcua.Config needs { std.sys.Env } fails { Ba
     o.key_file = s.text("key", "")?
     if o.cert_file.is_empty() != o.key_file.is_empty() { bad<()>("${s.name}: cert and key go together")? }
     if o.mode is .Clear && !o.cert_file.is_empty() { bad<()>("${s.name}: cert and key are only for security = \"sign\" or \"encrypt\"")? }
-    for r in many(s.table, "read")? {
+    for r in many_of(s.table, "read", "opcua.read", " of ${o.name}")? {
         r.known(["name", "node", "write"])?
         let label = r.required("name")?
         plain(r, "name", label)?
         let text = r.required("node")?
-        let .Some(id) = aorta.opcua.NodeId.parse(text) else { return bad("${r.name} of ${o.name}: \"$text\" is not a node id; it should look like ns=2;s=Oven.Temperature or ns=2;i=1001")? }
+        let .Some(id) = aorta.opcua.NodeId.parse(text) else { return bad("${r.name}: \"$text\" is not a node id; it should look like ns=2;s=Oven.Temperature or ns=2;i=1001")? }
         o.nodes.push(aorta.opcua.Node { name: move label, id: move id, write: r.flag("write", false)? })
     }
     if o.nodes.is_empty() { bad<()>("${s.name}: there is nothing to read; add [[opcua.read]]")? }
@@ -485,17 +495,17 @@ priv fn modbus(s: Section) -> aorta.modbus.Config needs { std.sys.Env, aorta.ser
         m.rtu = true
     }
     let unit = s.number("unit", 1, 0, 255)?
-    for r in many(s.table, "read")? {
+    for r in many_of(s.table, "read", "modbus.read", " of ${m.name}")? {
         r.known(["name", "unit", "table", "address", "type", "scale", "offset", "word_order", "bit", "write"])?
         let p = aorta.modbus.Point { name: r.required("name")?, address: r.number("address", 0, 0, 65_535)?.to_u16(), unit: r.number("unit", unit, 0, 255)?.to_u8() }
         plain(r, "name", p.name)?
-        if !r.has("address") { bad<()>("${r.name} of ${m.name}: address is missing")? }
+        if !r.has("address") { bad<()>("${r.name}: address is missing")? }
         p.table = match r.text("table", "holding")? {
             "holding" => .Holding
             "input" => .Input
             "coil" => .Coil
             "discrete" => .Discrete
-            _ => bad("${r.name} of ${m.name}: table must be holding, input, coil or discrete")?
+            _ => bad("${r.name}: table must be holding, input, coil or discrete")?
         }
         p.kind = match r.text("type", if p.table is .Coil | .Discrete { "bool" } else { "u16" })? {
             "bool" => .Bool
@@ -507,23 +517,23 @@ priv fn modbus(s: Section) -> aorta.modbus.Config needs { std.sys.Env, aorta.ser
             "i64" => .I64
             "f32" => .F32
             "f64" => .F64
-            _ => bad("${r.name} of ${m.name}: type must be bool, u16, i16, u32, i32, u64, i64, f32 or f64")?
+            _ => bad("${r.name}: type must be bool, u16, i16, u32, i32, u64, i64, f32 or f64")?
         }
-        if p.table is .Coil | .Discrete && !(p.kind is .Bool) { bad<()>("${r.name} of ${m.name}: coils and discrete inputs are bool")? }
+        if p.table is .Coil | .Discrete && !(p.kind is .Bool) { bad<()>("${r.name}: coils and discrete inputs are bool")? }
         p.scale = r.real("scale", 1.0)?
         p.offset = r.real("offset", 0.0)?
-        if p.scale == 0.0 { bad<()>("${r.name} of ${m.name}: scale cannot be 0")? }
+        if p.scale == 0.0 { bad<()>("${r.name}: scale cannot be 0")? }
         p.swapped = match r.text("word_order", "big")? {
             "big" => false
             "little" => true
-            _ => bad("${r.name} of ${m.name}: word_order must be big or little")?
+            _ => bad("${r.name}: word_order must be big or little")?
         }
         p.bit = r.number("bit", 0, 0, 15)?.to_u8()
         p.write = r.flag("write", false)?
         if p.write && (p.table is .Input | .Discrete || (p.table is .Holding && p.kind is .Bool)) {
-            bad<()>("${r.name} of ${m.name}: only coils and whole holding registers can be written")?
+            bad<()>("${r.name}: only coils and whole holding registers can be written")?
         }
-        if p.address.to_u64() + p.kind.words() > 65_536 { bad<()>("${r.name} of ${m.name}: address is past the end")? }
+        if p.address.to_u64() + p.kind.words() > 65_536 { bad<()>("${r.name}: address is past the end")? }
         m.points.push(move p)
     }
     if m.points.is_empty() { bad<()>("${s.name}: there is nothing to read; add [[modbus.read]]")? }

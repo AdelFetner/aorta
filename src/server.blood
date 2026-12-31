@@ -200,7 +200,7 @@ priv fn help(questions: std.sync.Channel<Question>, answers: std.sync.Channel<An
     }
 }
 
-priv fn open_doors(cfg: Config, mut d: Desk, mut net: aorta.wire.Wires) needs { Io } fails { std.sys.IoError } {
+priv fn open_doors(cfg: Config, open: bool, mut d: Desk, mut net: aorta.wire.Wires) needs { Io } fails { std.sys.IoError } {
     let doors: [(Option<std.sys.SocketAddr>, aorta.wire.Kind, bool, str); 4] = [
         (cfg.mqtt, .MqttListener, false, "MQTT"), (cfg.mqtt_tls, .MqttListener, true, "MQTT with TLS")
         (cfg.http, .HttpListener, false, "HTTP"), (cfg.http_tls, .HttpListener, true, "HTTP with TLS")
@@ -209,6 +209,8 @@ priv fn open_doors(cfg: Config, mut d: Desk, mut net: aorta.wire.Wires) needs { 
         if addr is .Some(a) {
             net.listen(a, aorta.wire.Role { kind, peer: 0, secure })?
             say("$name on ${a.text()}")
+            let near = a.text().starts_with("127.") || a.text().starts_with("[::1]")
+            if open && !near { say("anyone who reaches ${a.text()} may publish on every topic; [[user]] and publish rules change that") }
         }
     }
     if cfg.coap is .Some(a) {
@@ -226,7 +228,7 @@ priv fn turn(
     if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
         std.sys.Poll.register_fd(mut net.poller, fd, signal_token, std.sys.Interest.of(.Readable))?
     }
-    open_doors(cfg, mut d, mut net)?
+    open_doors(cfg, w.b.is_open(), mut d, mut net)?
     w.started_ms = now_ms()
 
     // Files and uplinks need descriptors too, and must not lose them to a crowd of clients.
@@ -313,6 +315,7 @@ priv fn turn(
             for c in w.http.idle(now, HTTP_IDLE_MS) { drop_http(d, mut net, mut w, c) }
             net.tidy(now)
         }
+        for x in std.mem.take(mut w.b.flows.news) { say(x) }
         for t in std.mem.take(mut w.b.flows.sparkplug.wanted) { w.b.publish(t, aorta.sparkplug.rebirth(w.b.flows.wall_ms), false, now) }
         deliver_commands(mut d, mut w, now)
         if w.devices.len() > 0 && now >= d.devices_due { run_devices(mut d, mut net, mut w, questions, now) }
@@ -583,7 +586,9 @@ priv fn read_http(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aor
 
 priv fn serve_http(mut w: World, c: u32, cfg: Config, now: u64) {
     // The status page looks at all of `w`, so the server steps aside while it answers.
-    let http = std.mem.replace(mut w.http, aorta.http.Server.new(0))
+    let stand_in = aorta.http.Server.new(0)
+    stand_in.requests = w.http.requests
+    let http = std.mem.replace(mut w.http, move stand_in)
     http.input(c, now) { r =>
         let reply = respond(mut w, r, cfg, now)
         if reply.status == 0 { w.http_asked.push((c, r.auth.clone())) }

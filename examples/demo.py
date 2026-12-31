@@ -4,11 +4,13 @@ clouds, one of which goes away for a while every minute. Nothing leaves this com
 
     python3 examples/demo.py [path/to/aorta]      then open http://127.0.0.1:8080
 """
-import json, math, random, socket, struct, subprocess, sys, tempfile, threading, time
+import json, math, random, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "build/aorta")
+BIN = sys.argv[1] if len(sys.argv) > 1 else next((str(p) for p in (ROOT / "aorta", ROOT / "build/aorta") if p.is_file()), None) or shutil.which("aorta")
+if not BIN:
+    sys.exit("There is no aorta here yet. Build it with: blood build aorta.main -o aorta")
 MQTT, WEB, COAP, PLC, CLOUD_A, CLOUD_B = 18830, 8080, 15683, 15020, 18831, 18832
 SPEED = float(sys.argv[2]) if len(sys.argv) > 2 else 1.0
 

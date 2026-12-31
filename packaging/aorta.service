@@ -7,6 +7,8 @@ Wants=network-online.target
 [Service]
 ExecStartPre=/usr/local/bin/aorta --check /etc/aorta/aorta.toml
 ExecStart=/usr/local/bin/aorta /etc/aorta/aorta.toml
+# So that a mistake in the file makes the reload fail where you can see it.
+ExecReload=/usr/local/bin/aorta --check /etc/aorta/aorta.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=1
@@ -14,7 +16,7 @@ User=aorta
 # For serial lines.
 SupplementaryGroups=dialout
 StateDirectory=aorta
-# Secrets for ${NAMES} in the configuration.
+# Secrets for ${NAMES} in the configuration. After changing them, restart instead of reloading.
 EnvironmentFile=-/etc/aorta/env
 LimitNOFILE=65536
 

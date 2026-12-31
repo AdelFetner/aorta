@@ -174,11 +174,10 @@ pub fn Device.new(move cfg: Config) -> Device {
 /// Where the commands of `unit` arrive, and its readings go.
 priv fn topic_of(cfg: Config, unit: u8) -> str { cfg.topic.replace("{unit}", "$unit") }
 
-/// The topics to listen on for commands: one per unit that has something to write.
+/// The topics to listen on for commands: one per unit. Those with nothing to write are told so.
 pub fn Device.command_topics(d: Device) -> Vec<str> {
     let out: Vec<str> = []
     for p in d.cfg.points {
-        if !p.write { continue }
         let t = "${topic_of(d.cfg, p.unit)}/set"
         if !out.contains(t) { out.push(move t) }
     }
@@ -515,7 +514,7 @@ pub fn Device.command(mut d: Device, topic: [u8], payload: [u8]) {
                             d.queue.push_back(Write { name: p.name.clone(), unit: p.unit, pdu: move pdu, batch: o.batch })
                             o.left += 1
                         }
-                        .None => note(mut o.failed, f.key_raw, "\"the value does not fit\"")
+                        .None => note(mut o.failed, f.key_raw, misfit(p, f.value))
                     }
                 } else {
                     note(mut o.failed, f.key_raw, "\"the device is away or busy\"")
@@ -573,6 +572,17 @@ priv fn finish_write(mut d: Device) {
 priv fn fail_write(mut d: Device, why: str) {
     d.errors += 1
     settle_write(mut d, .Some(why.clone()))
+}
+
+/// Why [[encode]] gave up, as JSON text.
+priv fn misfit(p: Point, v: std.json.Cursor) -> str {
+    if p.table is .Coil { return "\"it has to be true or false\"" }
+    let x: Option<f64> = try v.as_f64()
+    let .Some(n) = x else { return "\"it has to be a number\"" }
+    let raw = unscaled(n, p)
+    let off = raw - raw.round()
+    if !(p.kind is .F32 | .F64) && (off > 1.0e-6 || off < -1.0e-6) { return "\"it is finer than the register can hold\"" }
+    "\"it is outside what the register can hold\""
 }
 
 /// The request that writes a JSON value, or `None` when it cannot be stored as it is.

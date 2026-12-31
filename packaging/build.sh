@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds what a release consists of, into dist/. Needs Blood, and for arm64 a cross compiler:
 #   apt install gcc-aarch64-linux-gnu
-# To publish them, which is up to whoever owns the repository: gh release create v$VERSION dist/*
+# packaging/release.sh publishes them.
 set -eu
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood)

@@ -13,6 +13,11 @@ pub struct Flows {
     pub unreadable: u64 = 0
     /// Readings that were not sent because they said nothing new.
     pub unchanged: u64 = 0
+    /// Readings that had none of the fields their route asks for.
+    pub blank: u64 = 0
+    /// Routes that this happened to. Each is worth saying once.
+    priv told: Vec<bool> = []
+    pub news: Vec<str> = []
     priv scratch: aorta.route.Reading
     pub sparkplug: aorta.sparkplug.Nodes
     /// The message being published, if it was Sparkplug: as JSON, and when it was taken.
@@ -43,6 +48,7 @@ pub fn Flows.new(key: std.crypto.SipKey, move uplinks: Vec<aorta.uplink.Uplink>)
 /// Replaces every route. What the filters knew starts over.
 pub fn Flows.set_routes(mut f: Flows, move routes: Vec<aorta.route.Route>, key: std.crypto.SipKey) {
     f.filters = [aorta.filter.Filter.new(r.rules, key) for r in routes]
+    f.told = [false for _ in routes]
     f.routes = move routes
 }
 
@@ -69,6 +75,15 @@ priv fn run(mut f: Flows, i: u64, u: u64, topic: [u8], payload: [u8], ts: u64) {
             f.unreadable += bad
         }
         .Err(_) => { f.unreadable += 1 }
+    }
+    if f.scratch.blank > 0 {
+        f.blank += f.scratch.blank
+        f.scratch.blank = 0
+        if !f.told[i] {
+            f.told[i] = true
+            let names: Vec<str> = [std.text.join(x.path, ".") for x in f.routes[i].fields]
+            f.news.push("route ${f.routes[i].name}: a reading on ${std.text.from_utf8_lossy(topic)} has none of its fields (${std.text.join(names, ", ")})")
+        }
     }
 }
 

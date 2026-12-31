@@ -10,7 +10,7 @@ Send `SIGHUP` to apply a changed file to a running gateway. Uplinks and devices 
 
 | Setting | Default | |
 |---|---|---|
-| `listen` | `"0.0.0.0:1883"` | Address and port, or `"off"` |
+| `listen` | `"127.0.0.1:1883"` | Address and port, or `"off"`. Only this computer can reach the default; `"0.0.0.0:1883"` lets devices in |
 | `listen_tls` | off | The same with TLS, usually `"0.0.0.0:8883"`. Needs `[tls]` |
 | `anonymous` | `true` without users | Whether clients may connect without a login |
 | `max_connections` | `65536` | |
@@ -25,19 +25,21 @@ Send `SIGHUP` to apply a changed file to a running gateway. Uplinks and devices 
 | Setting | |
 |---|---|
 | `name` | |
-| `password` | Plain text, `"${FROM_THE_ENVIRONMENT}"`, or a hash made with `aorta passwd` |
+| `password` | Plain text, `"${FROM_THE_ENVIRONMENT}"`, or a hash: `printf %s "the password" \| aorta passwd` |
 | `publish` | Topic filters this user may publish to. Left out, it may publish anywhere |
 | `subscribe` | Topic filters this user may subscribe to, or to parts of |
 
-In rules, `{user}` and `{client}` stand for the client's own names, so one user can serve a whole fleet and each device still only reaches its own topics:
+In rules, `{user}` stands for the name in the login and `{client}` for the client id. Give each device a login of its own, and it reaches only its own topics, even if someone steals that login:
 
 ```toml
 [[user]]
-name = "fleet"
+name = "pump"
 password = "pbkdf2:100000:..."
-publish = ["devices/{client}/#"]
-subscribe = ["devices/{client}/set"]
+publish = ["devices/{user}/#"]
+subscribe = ["devices/{user}/set"]
 ```
+
+A whole fleet can share one login, with `{client}` in the rules. That keeps devices from getting in each other's way by mistake, but not a thief out: whoever has the login can connect as any client.
 
 A client whose name contains `/`, `+` or `#` gets nothing from such a rule. As soon as there is one user, strangers are kept out, over MQTT and HTTP alike.
 
@@ -53,9 +55,10 @@ A client whose name contains `/`, `+` or `#` gets nothing from such a rule. As s
 `POST /plant/1` publishes the body on `plant/1`. HTTP also answers:
 
 - `GET /`: the dashboard. When there are users, it asks for the login of one who may subscribe to everything.
-- `GET /health`: `ok` or `degraded`, and which uplink or device is away and why. No login.
+- `GET /health`: `ok` or `degraded`, and which uplink or device is away or in trouble, and why. No login.
 - `GET /metrics`: counters for Prometheus. No login.
- Browsers can speak MQTT over a WebSocket at `/mqtt`. Pages from other sites are refused unless they are in `origins`, so that a web page cannot use a visitor's browser to reach the gateway on their network.
+
+Browsers can speak MQTT over a WebSocket at `/mqtt`. Pages from other sites are refused unless they are in `origins`, so that a web page cannot use a visitor's browser to reach the gateway on their network.
 
 CoAP has no logins, so it cannot be combined with `anonymous = false`.
 
@@ -178,7 +181,7 @@ If the disk stops taking readings, because it is full for example, aorta keeps w
 | `url` | required | `mqtt://host[:port]` or `http://host[:port]/path`. With TLS: `mqtts://` or `https://` |
 | `ca` | the system's | TLS: PEM file with the authorities to trust instead |
 | `cert`, `key` | | TLS: PEM files with a client certificate, as AWS IoT wants |
-| `format` | `"json"` | `json`, `thingsboard`, `influx` or `raw` |
+| `format` | `"json"` | `json`, `thingsboard`, `influx` or `raw`. For `influx`, end the url with `precision=ns` |
 | `batch` | 1 for JSON over MQTT, else 500 | Most readings per message. Above 1, JSON messages are arrays |
 | `user`, `password` | | MQTT login or HTTP basic auth |
 | `timeout` | `15` | Seconds without an answer before reconnecting |
@@ -197,6 +200,7 @@ There is no batching delay to set. Whatever piled up while the last message was 
 | | |
 |---|---|
 | HTTP 400, 413, 414 and 422 | The batch is halved until the bad reading stands alone. That one is left out |
+| The same for every reading | Then the readings are not the problem, but the route or the cloud. They all wait, and the log repeats what the cloud said |
 | Any other HTTP error or a redirect | Nothing is lost. aorta waits, longer each time or as long as `Retry-After` says, and tries again |
 | MQTT 5 "bad topic" and "bad payload format" | The message is left out |
 | Any other MQTT 5 refusal, such as "over the quota" | aorta connects again after a while and repeats it |
@@ -214,7 +218,7 @@ The log says when a reading is left out, and `/metrics` counts them in `aorta_up
 | `device` | the first `+` | Device name, such as `"{2}"` |
 | `device_field` | | Take the device name from this field instead |
 | `time_field` | | Take the time from this field: seconds, ms, µs or ns since 1970 |
-| `fields` | all | Fields to keep: `"a"`, `"a.b"` or `"a.b as c"` |
+| `fields` | all | Fields to keep: `"a"`, `"a.b"` or `"a.b as c"`. A reading that has none of them is not sent; the log says so once per route, and `/metrics` counts them |
 | `value_name` | `"value"` | What to call a payload that is a bare value, such as `21.5` |
 | `measurement` | `"readings"` | InfluxDB measurement |
 | `on_change` | `false` | Send a reading only when one of its fields changed since the last one sent for that device |
