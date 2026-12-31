@@ -45,6 +45,26 @@ blood build aorta.main -o aorta
 ./aorta
 ```
 
+<details>
+<summary>As a service, in Docker, or on a Raspberry Pi</summary>
+
+`packaging/build.sh` makes the same files a release has, for x86-64 and for 64-bit ARM from a Raspberry Pi 3 up. Copy `dist/` to the machine, and:
+
+```sh
+sudo AORTA_FROM=dist sh dist/install.sh     # a systemd service, configured in /etc/aorta/aorta.toml
+```
+
+It needs glibc 2.34 or newer: Debian 12, Ubuntu 22.04, Raspberry Pi OS Bookworm. The service runs as a user of its own that can write to `/var/lib/aorta` and nowhere else. After changing the configuration, `sudo systemctl reload aorta`.
+
+For Docker, there is an image without so much as a shell in it, which idles at 1.2 MB of RAM:
+
+```sh
+docker build -f packaging/Dockerfile -t aorta .
+docker run -p 1883:1883 -p 127.0.0.1:8080:8080 -v aorta:/data -v ./aorta.toml:/etc/aorta/aorta.toml aorta
+```
+
+</details>
+
 With no config file, that is an MQTT broker on `127.0.0.1:1883`. To make it a gateway, save this as `aorta.toml` and run `./aorta aorta.toml`:
 
 ```toml

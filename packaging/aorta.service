@@ -1,0 +1,38 @@
+[Unit]
+Description=aorta, an IoT gateway
+Documentation=https://github.com/AdelFetner/aorta
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStartPre=/usr/local/bin/aorta --check /etc/aorta/aorta.toml
+ExecStart=/usr/local/bin/aorta /etc/aorta/aorta.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1
+User=aorta
+# For serial lines.
+SupplementaryGroups=dialout
+StateDirectory=aorta
+# Secrets for ${NAMES} in the configuration.
+EnvironmentFile=-/etc/aorta/env
+LimitNOFILE=65536
+
+# It needs the network, its configuration and /var/lib/aorta, and nothing else.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

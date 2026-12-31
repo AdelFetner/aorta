@@ -3,7 +3,7 @@
 
 Needs only Python 3 and a built aorta: python3 tests/e2e.py [build/aorta] [name...]
 """
-import asyncio, base64, importlib.util, json, os, random, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
+import asyncio, base64, importlib.util, json, os, random, re, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -191,15 +191,14 @@ class Aorta:
         self.start()
 
     def start(self):
+        self.heard_from = Path(self.log.name).stat().st_size
         self.p = subprocess.Popen([BIN, str(self.file)], stderr=self.log)
         assert until(lambda: self.ready() or self.p.poll() is not None) and self.p.poll() is None, "aorta did not start"
 
     def ready(self):
-        try:
-            socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
-            return True
-        except OSError:
-            return False
+        """Whether it has said that it listens on everything it was told to."""
+        said = Path(self.log.name).read_bytes()[self.heard_from:]
+        return said.count(b" on 127.0.0.1:") >= len(re.findall(r"^listen", self.file.read_text(), re.M))
 
     def stop(self, sig=signal.SIGTERM):
         if self.p.poll() is None:

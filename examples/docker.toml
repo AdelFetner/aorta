@@ -1,0 +1,10 @@
+# What the Docker image runs unless you mount your own over /etc/aorta/aorta.toml.
+# Inside a container, ports have to be open to every address; what the world sees is up to `docker run -p`.
+[mqtt]
+listen = "0.0.0.0:1883"
+
+[http]
+listen = "0.0.0.0:8080"
+
+[spool]
+dir = "/data"
