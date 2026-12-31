@@ -1,0 +1,116 @@
+namespace aorta.modbus
+
+priv fn point(name: str, address: u16, kind: Type) -> Point { Point { name: name.clone(), address, kind } }
+
+priv fn device(move points: Vec<Point>, max_gap: u64) -> Device {
+    let d = Device.new(Config { name: "plc", host: "h", topic: "t", points: move points, max_gap })
+    d.dialing(0)
+    d.connected(0)
+    d
+}
+
+/// Answers the request in `tx` with `data`.
+priv fn reply(mut d: Device, data: [u8]) fails { Broken } {
+    let id = std.bytes.load_u16_be(d.tx, 0)
+    let function = d.tx.byte(7)
+    d.tx.clear()
+    d.rx.push_u16_be(id)
+    d.rx.push_u16_be(0)
+    d.rx.push_u16_be(data.len().to_u16() + 3)
+    d.rx.push_byte(1)
+    d.rx.push_byte(function)
+    d.rx.push_byte(data.len().to_u8())
+    d.rx.push_bytes(data)
+    d.input(5)?
+}
+
+test "asks for neighbours together and for strangers apart" {
+    let ps: Vec<Point> = [point("b", 2, .F32), point("a", 0, .U32), point("far", 10, .U16), Point { name: "in", table: .Input, address: 4 }]
+    let runs: Vec<(u64, u64)> = [(b.from, b.count) for b in plan(ps, 0)]
+    assert runs == [(0, 4), (10, 1), (4, 1)]
+    let wide: Vec<(u64, u64)> = [(b.from, b.count) for b in plan(ps, 6)]
+    assert wide == [(0, 11), (4, 1)]
+    // 125 registers is the protocol's limit.
+    let many: Vec<Point> = [point("p", i.to_u16(), .U16) for i in 0..300]
+    let sizes: Vec<u64> = [b.count for b in plan(many, 0)]
+    assert sizes == [125, 125, 50]
+}
+
+test "every type, both word orders" {
+    let cases: [(Type, bool, f64, [u8; 8], str); 13] = [
+        (.U16, false, 1.0, b"\xff\xfe\x00\x00\x00\x00\x00\x00", "65534")
+        (.I16, false, 1.0, b"\xff\xfe\x00\x00\x00\x00\x00\x00", "-2")
+        (.I16, false, 0.1, b"\x00\x03\x00\x00\x00\x00\x00\x00", "0.3")
+        (.I16, false, 0.01, b"\xff\x85\x00\x00\x00\x00\x00\x00", "-1.23")
+        (.U32, false, 1.0, b"\x00\x01\x00\x02\x00\x00\x00\x00", "65538")
+        (.U32, true, 1.0, b"\x00\x02\x00\x01\x00\x00\x00\x00", "65538")
+        (.I32, false, 1.0, b"\xff\xff\xff\xff\x00\x00\x00\x00", "-1")
+        (.F32, false, 1.0, b"\x41\xaa\x66\x66\x00\x00\x00\x00", "21.3")
+        (.F32, true, 1.0, b"\x66\x66\x41\xaa\x00\x00\x00\x00", "21.3")
+        (.U64, false, 1.0, b"\xff\xff\xff\xff\xff\xff\xff\xff", "18446744073709551615")
+        (.I64, false, 1.0, b"\xff\xff\xff\xff\xff\xff\xff\xff", "-1")
+        (.F64, false, 1.0, b"\x40\x35\x80\x00\x00\x00\x00\x00", "21.5")
+        (.U16, false, 2.5, b"\x00\x04\x00\x00\x00\x00\x00\x00", "10")
+    ]
+    for (kind, swapped, scale, data, want) in cases {
+        let out = std.bytes.Bytes.new()
+        assert push_value(Point { name: "x", address: 0, kind, swapped, scale }, data, mut out)
+        // "10" and "10.0" are the same number to JSON.
+        let got = out.to_str()?
+        assert got == want || got == "$want.0"
+    }
+    let out = std.bytes.Bytes.new()
+    assert !push_value(point("x", 0, .F32), b"\x7f\xc0\x00\x00", mut out)
+}
+
+test "a poll reads every block and makes one reading" {
+    let ps: Vec<Point> = [point("t", 0, .U16), Point { name: "run", table: .Coil, address: 9 }, Point { name: "alarm", address: 1, kind: .Bool, bit: 2 }]
+    let d = device(move ps, 0)
+    d.step(0)?
+    assert d.tx.view_of().eq(b"\x00\x01\x00\x00\x00\x06\x01\x01\x00\x09\x00\x01")
+    reply(mut d, b"\x01")?
+    assert !d.ready && d.tx.view_of().eq(b"\x00\x02\x00\x00\x00\x06\x01\x03\x00\x00\x00\x02")
+    reply(mut d, b"\x00\x2a\x00\x04")?
+    assert d.ready && d.body.to_str()? == "{\"run\":true,\"t\":42,\"alarm\":true}"
+    // The next one waits its turn.
+    d.step(999)?
+    assert d.tx.is_empty()
+    d.step(1000)?
+    assert !d.tx.is_empty()
+}
+
+test "a refused block costs only its own values" {
+    let d = device([point("a", 0, .U16), point("b", 50, .U16)], 0)
+    d.step(0)?
+    d.tx.clear()
+    d.rx.push_bytes(b"\x00\x01\x00\x00\x00\x03\x01\x83\x02")
+    d.input(1)?
+    reply(mut d, b"\x00\x07")?
+    assert d.ready && d.body.to_str()? == "{\"b\":7}" && d.error.contains("no such address")
+}
+
+test "silence, nonsense and stale answers" {
+    let d = device([point("a", 0, .U16)], 0)
+    d.step(0)?
+    assert (try d.step(1999)) is .Ok(_) && (try d.step(2000)) is .Err(_)
+    // An answer to an earlier transaction is skipped.
+    d.rx.push_bytes(b"\x00\x09\x00\x00\x00\x05\x01\x03\x02\x00\x01")
+    assert (try d.input(1)) is .Ok(_)
+    assert !d.ready
+    d.rx.push_bytes(b"HTTP/1.1 400")
+    assert (try d.input(1)) is .Err(_)
+}
+
+test "random answers never trap" (seed: u64, mut t: std.Tape) {
+    let d = device([point("a", 0, .F32), Point { name: "c", table: .Coil, address: 3 }], 0)
+    for i in 0..20 {
+        let _ = try d.step(i * 1000)
+        d.rx.push_u16_be(d.id)
+        d.rx.push_u16_be(0)
+        let n = t.pick(9)
+        d.rx.push_u16_be(n.to_u16())
+        for _ in 0..n { d.rx.push_byte(t.pick(6).to_u8()) }
+        if (try d.input(i * 1000)) is .Err(_) { d.connected(i * 1000) }
+    }
+    assert d.rx.len() < 300
+}

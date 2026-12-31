@@ -1,0 +1,138 @@
+/// CoAP over UDP (RFC 7252), as much as a sensor needs: POST or PUT a reading to a path, and get
+/// an acknowledgement.
+namespace aorta.coap
+
+pub const CHANGED: u8 = 0x44
+pub const BAD_REQUEST: u8 = 0x80
+pub const BAD_OPTION: u8 = 0x82
+pub const NOT_ALLOWED: u8 = 0x85
+
+priv const CONFIRMABLE: u8 = 0
+priv const NON_CONFIRMABLE: u8 = 1
+priv const ACK: u8 = 2
+priv const RESET: u8 = 3
+
+priv const POST: u8 = 2
+priv const PUT: u8 = 3
+
+/// What to do about one datagram.
+pub enum Answer {
+    /// Not CoAP, or not addressed to a server.
+    Ignore
+    /// Send this and forget it.
+    Reply(Vec<u8>)
+    /// Publish `payload` on `topic`, then send `reply`.
+    Publish { topic: Vec<u8>, payload: aorta.mqtt.Span, reply: Vec<u8>, id: u16 }
+}
+
+priv fn respond(kind: u8, code: u8, id: u16, token: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let t = if kind == CONFIRMABLE { ACK } else { NON_CONFIRMABLE }
+    v.push(0x40 | (t << 4) | token.len().to_u8())
+    v.push(code)
+    v.push_u16_be(id)
+    v.push_bytes(token)
+    v
+}
+
+/// Reads one datagram. The path becomes the topic, below `prefix`.
+pub fn answer(d: [u8], prefix: str) -> Answer {
+    if d.len() < 4 || d[0] >> 6 != 1 { return .Ignore }
+    let kind = (d[0] >> 4) & 3
+    let tkl = (d[0] & 15).to_u64()
+    let code = d[1]
+    let id = std.bytes.load_u16_be(d, 2)
+    if kind == ACK || kind == RESET { return .Ignore }
+    if code == 0 {
+        // An empty confirmable message is a ping, and a reset is its pong.
+        if kind != CONFIRMABLE { return .Ignore }
+        let v: Vec<u8> = [0x40 | (RESET << 4), 0]
+        v.push_u16_be(id)
+        return .Reply(move v)
+    }
+    if tkl > 8 || d.len() < 4 + tkl || code >> 5 != 0 { return .Ignore }
+    let token = d[4..4 + tkl]
+    if code != POST && code != PUT { return .Reply(respond(kind, NOT_ALLOWED, id, token)) }
+
+    let topic: Vec<u8> = []
+    topic.push_str(prefix)
+    let first = true
+    let at = 4 + tkl
+    let number: u64 = 0
+    let payload = aorta.mqtt.Span { from: d.len(), to: d.len() }
+    while at < d.len() {
+        if d[at] == 0xff {
+            // A marker with nothing after it is an error.
+            if at + 1 == d.len() { return .Reply(respond(kind, BAD_REQUEST, id, token)) }
+            payload = aorta.mqtt.Span { from: at + 1, to: d.len() }
+            break
+        }
+        let head = d[at]
+        at += 1
+        let (delta, after) = extended(d, at, (head >> 4).to_u64()) ?? return .Reply(respond(kind, BAD_REQUEST, id, token))
+        let (len, start) = extended(d, after, (head & 15).to_u64()) ?? return .Reply(respond(kind, BAD_REQUEST, id, token))
+        number += delta
+        if start + len > d.len() { return .Reply(respond(kind, BAD_REQUEST, id, token)) }
+        let value = d[start..start + len]
+        at = start + len
+        match number {
+            11 => {
+                // Uri-Path, one level at a time. A slash inside one would change the topic's shape.
+                if value.find_byte(0, len, '/') != len { return .Reply(respond(kind, BAD_REQUEST, id, token)) }
+                if !first { topic.push('/') }
+                topic.push_bytes(value)
+                first = false
+            }
+            // Uri-Host, Uri-Port, Content-Format, Uri-Query and Accept change nothing here.
+            3 | 7 | 12 | 15 | 17 => ()
+            // Odd numbers must be understood or refused. That includes Block1, so a device that
+            // splits its payload hears about it.
+            _ => { if number & 1 == 1 { return .Reply(respond(kind, BAD_OPTION, id, token)) } }
+        }
+    }
+    if first || !aorta.mqtt.valid_topic(topic) || !std.bytes.is_valid_utf8(topic) || topic.view_of().find_byte(0, topic.len(), 0) != topic.len() {
+        return .Reply(respond(kind, BAD_REQUEST, id, token))
+    }
+    .Publish { topic: move topic, payload, reply: respond(kind, CHANGED, id, token), id }
+}
+
+/// Option deltas and lengths of 13 and 14 continue in the next one or two bytes.
+priv fn extended(d: [u8], at: u64, nibble: u64) -> Option<(u64, u64)> {
+    if nibble < 13 { return .Some((nibble, at)) }
+    if nibble == 13 && at < d.len() { return .Some((d[at].to_u64() + 13, at + 1)) }
+    if nibble == 14 && at + 2 <= d.len() { return .Some((std.bytes.load_u16_be(d, at).to_u64() + 269, at + 2)) }
+    .None
+}
+
+/// Remembers recent messages, because a device whose acknowledgement got lost sends again, and its
+/// reading must not count twice.
+pub struct Recent {
+    priv keys: std.SecureMap<Vec<u8>, u64>
+    priv ring: std.VecDeque<Vec<u8>>
+}
+
+priv const REMEMBER: u64 = 4096
+/// EXCHANGE_LIFETIME of the RFC: how long a message id may not be reused.
+priv const LIFETIME_MS: u64 = 247_000
+
+pub fn Recent.new(key: std.crypto.SipKey) -> Recent {
+    Recent { keys: std.SecureMap.with_key<Vec<u8>, u64>(key), ring: std.VecDeque.new() }
+}
+
+/// Whether this sender used this id lately. Asking also notes it.
+pub fn Recent.seen(mut r: Recent, from: str, id: u16, now: u64) -> bool {
+    let key: Vec<u8> = []
+    key.push_u16_be(id)
+    key.push_str(from)
+    if r.keys.get_cloned(key) is .Some(at) {
+        if now < at + LIFETIME_MS { return true }
+        r.keys.insert(move key, now)
+        return false
+    }
+    if r.ring.len() >= REMEMBER {
+        if r.ring.pop_front() is .Some(old) { let _ = r.keys.remove(old) }
+    }
+    r.ring.push_back(key.clone())
+    r.keys.insert(move key, now)
+    false
+}

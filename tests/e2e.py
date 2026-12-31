@@ -330,6 +330,147 @@ def test_unresolvable_host_does_not_stall_devices(tmp):
     a.stop()
 
 
+class Plc:
+    """A Modbus TCP server with 200 holding registers, and coils that alternate."""
+
+    def __init__(self):
+        self.regs, self.asked = [0] * 200, []
+        self.l = socket.create_server(("127.0.0.1", 0))
+        self.port = self.l.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            c, _ = self.l.accept()
+            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+
+    def serve(self, c):
+        f = c.makefile("rb")
+        while len(q := f.read(12)) == 12:
+            tid, _, _, unit, fn, at, n = struct.unpack(">HHHBBHH", q)
+            self.asked.append((unit, fn, at, n))
+            if fn == 1:
+                bits = [(at + i) % 2 for i in range(n)]
+                data = bytes(sum(b << j for j, b in enumerate(bits[i:i + 8])) for i in range(0, n, 8))
+            elif at + n > 200:
+                c.sendall(struct.pack(">HHHBBB", tid, 0, 3, unit, fn | 0x80, 2))
+                continue
+            else:
+                data = struct.pack(f">{n}H", *self.regs[at:at + n])
+            out = struct.pack(">HHHBBB", tid, 0, len(data) + 3, unit, fn, len(data)) + data
+            # Real devices answer in dribs and drabs.
+            c.sendall(out[:5])
+            time.sleep(0.005)
+            c.sendall(out[5:])
+
+
+def test_modbus(tmp):
+    plc, cloud = Plc(), MqttCloud(free_port())
+    plc.regs[10:12] = struct.unpack(">2H", struct.pack(">f", 21.3))
+    plc.regs[12] = 65535 - 14
+    a = Aorta(tmp, f'''
+[[modbus]]
+name = "boiler"
+address = "127.0.0.1:{plc.port}"
+unit = 7
+every_ms = 100
+[[modbus.read]]
+name = "temperature"
+address = 10
+type = "f32"
+[[modbus.read]]
+name = "pressure"
+address = 12
+type = "i16"
+scale = 0.1
+[[modbus.read]]
+name = "pump"
+table = "coil"
+address = 3
+[[modbus.read]]
+name = "missing"
+address = 500
+[[uplink]]
+name = "cloud"
+url = "mqtt://127.0.0.1:{cloud.port}"
+[[route]]
+from = "modbus/+"
+to = "cloud"
+''')
+    c = Client(a.port, "local")
+    c.subscribe("modbus/boiler")
+    assert until(lambda: len(c.heard) > 5 and len(cloud.got) > 5)
+    assert json.loads(c.heard[-1][1]) == {"temperature": 21.3, "pressure": -1.5, "pump": True}
+    assert json.loads(cloud.got[-1][1])["device"] == "boiler"
+    assert set(plc.asked) == {(7, 1, 3, 1), (7, 3, 10, 3), (7, 3, 500, 1)}
+    n = len(c.heard)
+    time.sleep(1)
+    assert 8 <= len(c.heard) - n <= 11, len(c.heard) - n
+    a.stop()
+
+
+def http(port, method, path, body=None, headers={}):
+    import http.client
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c.request(method, path, body, headers)
+    r = c.getresponse()
+    return r.status, r.read().decode()
+
+
+def test_http_and_coap_ingest(tmp):
+    web, udp = free_port(), free_port()
+    a = Aorta(tmp, f'[http]\nlisten = "127.0.0.1:{web}"\nprefix = "web/"\n[coap]\nlisten = "127.0.0.1:{udp}"\n')
+    c = Client(a.port, "local")
+    c.subscribe("#")
+    assert http(web, "POST", "/plant/1", b"21") == (204, "")
+    assert http(web, "PUT", "/a%20b", b"x")[0] == 204
+    assert http(web, "POST", "/a/%23", b"x")[0] == 400
+    assert http(web, "GET", "/nope")[0] == 404 and http(web, "DELETE", "/x")[0] == 405
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(3)
+    s.connect(("127.0.0.1", udp))
+    for _ in range(2):  # the second is a retransmission
+        s.send(b"\x41\x02\x00\x07T\xb1t\xff5")
+        assert s.recv(100) == b"\x61\x44\x00\x07T"
+    assert until(lambda: len(c.heard) >= 3)
+    time.sleep(0.1)
+    assert c.heard == [("web/plant/1", b"21"), ("web/a b", b"x"), ("t", b"5")], c.heard
+    status, body = http(web, "GET", "/health")
+    assert status == 200 and json.loads(body) == {"status": "ok", "uplinks": [], "modbus": []}
+    status, body = http(web, "GET", "/metrics")
+    m = dict(l.rsplit(" ", 1) for l in body.splitlines() if not l.startswith("#"))
+    assert m["aorta_messages_received_total"] == "3" and m["aorta_connections"] == "1" and m["aorta_coap_messages_total"] == "2"
+    a.stop()
+
+
+def test_logins(tmp):
+    web = free_port()
+    a = Aorta(tmp, f'[http]\nlisten = "127.0.0.1:{web}"\n[[user]]\nname = "u"\npassword = "p:w"\n')
+    import base64
+    basic = lambda x: {"Authorization": "Basic " + base64.b64encode(x.encode()).decode()}
+    assert http(web, "POST", "/t", b"1")[0] == 401
+    assert http(web, "POST", "/t", b"1", basic("u:nope"))[0] == 401
+    assert http(web, "POST", "/t", b"1", basic("u:p:w"))[0] == 204
+    try:
+        Client(a.port, "x")
+        assert False, "let a stranger in"
+    except AssertionError as e:
+        assert "stranger" not in str(e)
+    a.stop()
+
+
+def test_health_says_what_is_wrong(tmp):
+    web = free_port()
+    a = Aorta(tmp, uplink("mqtt://127.0.0.1:1") + f'[http]\nlisten = "127.0.0.1:{web}"\n')
+    Client(a.port, "d").publish("devices/d/telemetry", "1", 1)
+    bad = lambda: json.loads(http(web, "GET", "/health")[1])
+    assert until(lambda: bad()["uplinks"][0]["pending"] == 1)
+    h = bad()
+    assert h["status"] == "degraded" and "refused" in h["uplinks"][0]["error"], h
+    assert 'aorta_uplink_pending{uplink="cloud"} 1' in http(web, "GET", "/metrics")[1]
+    a.stop()
+
+
 if __name__ == "__main__":
     want = sys.argv[2:]
     tests = {k[5:]: v for k, v in list(globals().items()) if k.startswith("test_") and (not want or any(w in k for w in want))}
