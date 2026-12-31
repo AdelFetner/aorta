@@ -55,6 +55,8 @@ priv struct Link {
     turn: u64 = 0
     /// Whether the last thing said about it was good news.
     was_up: bool = false
+    /// Where the log ended when this uplink last had a turn to send.
+    fed: u64 = 0
     said: str = ""
 }
 
@@ -246,6 +248,7 @@ priv fn turn(
                 .Mqtt => {
                     if reads { read_mqtt(d, mut net, mut w, key, role.peer, now) }
                     if e.writable && net.find(e.token) is .Some(_) { write_mqtt(d, mut net, mut w, role.peer, now) }
+                    relieve(mut d, mut net, mut w, now)
                 }
                 .Http => {
                     if reads { read_http(mut d, mut net, mut w, key, role.peer, cfg, now) }
@@ -879,8 +882,22 @@ priv fn run_devices(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, questi
     d.devices_due = due
 }
 
+/// How much may come in before the uplinks get a turn to send.
+priv const TURN_BYTES: u64 = 524_288
+
+/// Lets uplinks send while there is still input to read. A socket takes only so much at once, so
+/// with one turn per round, the more came in the less would go out.
+priv fn relieve(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, now: u64) needs { Io } {
+    for i in 0..w.b.flows.uplinks.len() {
+        if w.b.flows.uplinks[i].log.end < d.links[i].fed + TURN_BYTES { continue }
+        w.b.flows.uplinks[i].log.sync()
+        let _ = feed(mut d, mut net, mut w, i, now)
+    }
+}
+
 /// Fills an uplink's window and writes it out. Answers whether there is more it could send now.
 priv fn feed(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, now: u64) -> bool needs { Io } {
+    d.links[i].fed = w.b.flows.uplinks[i].log.end
     let .Some(key) = d.links[i].key else { return false }
     if w.b.flows.uplinks[i].state is .Dialing { return false }
     for _ in 0..8 {

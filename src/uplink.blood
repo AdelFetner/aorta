@@ -318,7 +318,8 @@ pub fn Uplink.fill(mut u: Uplink, now: u64) needs { std.sys.Fs } {
             u.delivered += s.count
         }
     }
-    let window = if u.cfg.proto is .Http { 1 } else { u.window }
+    // Without acknowledgements there is nothing to wait for, and only the socket sets the pace.
+    let window = if u.cfg.proto is .Http { 1 } else if u.cfg.qos == 0 { std.u64.MAX } else { u.window }
     while u.inflight.len() < window && u.tx.len() - u.sent < 262_144 {
         let count = gather(mut u)
         if count == 0 { break }

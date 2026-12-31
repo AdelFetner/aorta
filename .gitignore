@@ -2,3 +2,4 @@
 /.blood/
 *.log
 /dist/
+__pycache__/
