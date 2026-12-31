@@ -47,6 +47,8 @@ pub linear struct Wires {
     /// By slot, beside the sockets.
     priv roles: Vec<Role>
     priv writing: Vec<bool>
+    /// Whose sockets are not read for now.
+    priv deaf: Vec<bool>
     priv scratch: std.bytes.Bytes
     /// Listeners that ran out of file descriptors, waiting for the next tick.
     priv paused: Vec<Key>
@@ -62,7 +64,7 @@ priv fn slot(key: Key) -> u64 { key.k.raw() & 0xffff_ffff }
 priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
 pub fn Wires.new(max_frame: u64) -> Wires needs { std.sys.Poll } fails { std.sys.IoError } {
-    Wires { poller: std.sys.Poll.open()?, socks: std.SlotMap.new(), roles: [], writing: [], scratch: std.bytes.Bytes.new(), paused: [], leaving: [], max_frame }
+    Wires { poller: std.sys.Poll.open()?, socks: std.SlotMap.new(), roles: [], writing: [], deaf: [], scratch: std.bytes.Bytes.new(), paused: [], leaving: [], max_frame }
 }
 
 pub fn Wires.close(move w: Wires) needs { std.sys.Poll, std.sys.Net, aorta.tls.Native } {
@@ -110,9 +112,10 @@ priv fn Wires.put(mut w: Wires, move fd: std.os.Fd, line: Option<aorta.serial.Li
     let secured = session is .Some(_)
     let key = Key { k: w.socks.insert(Sock { fd: move fd, line, tls: move session, ws: .None, out: move out, out_sent: 0 }) }
     let i = slot(key)
-    while w.roles.len() <= i { w.roles.push(role); w.writing.push(false) }
+    while w.roles.len() <= i { w.roles.push(role); w.writing.push(false); w.deaf.push(false) }
     w.roles[i] = role
     w.writing[i] = false
+    w.deaf[i] = false
     if tls is .Some(_) && !secured {
         w.drop(key)
         fail std.sys.io(.Invalid, "TLS")
@@ -148,13 +151,24 @@ pub fn Wires.upgrade(mut w: Wires, key: Key, rest: [u8]) {
 }
 
 /// Asks to hear about room to write, or not.
-pub fn Wires.watch(mut w: Wires, key: Key, writing: bool) needs { std.sys.Poll } {
+pub fn Wires.watch(mut w: Wires, key: Key, writing: bool) needs { std.sys.Poll } { w.listen_for(key, w.deaf[slot(key)], writing) }
+
+/// Stops reading from a connection, so that its peer has to wait, or goes on.
+pub fn Wires.hold(mut w: Wires, key: Key, held: bool) needs { std.sys.Poll } { w.listen_for(key, held, w.writing[slot(key)]) }
+
+priv fn Wires.listen_for(mut w: Wires, key: Key, deaf: bool, writing: bool) needs { std.sys.Poll } {
     let i = slot(key)
-    if w.writing[i] == writing { return }
+    if w.writing[i] == writing && w.deaf[i] == deaf { return }
     let .Some(s) = w.socks.get_view(key.k) else { return }
-    let want = if writing { readable().with(.Writable) } else { readable() }
-    if (try std.sys.Poll.modify_fd(mut w.poller, std.os.Fd.borrow(s.fd), std.sys.Token { raw: key.k.raw() }, want)) is .Ok(_) { w.writing[i] = writing }
+    let want = if deaf { std.sys.Interest.empty() } else { readable() }
+    if writing { want = want.with(.Writable) }
+    if (try std.sys.Poll.modify_fd(mut w.poller, std.os.Fd.borrow(s.fd), std.sys.Token { raw: key.k.raw() }, want)) is .Ok(_) {
+        w.writing[i] = writing
+        w.deaf[i] = deaf
+    }
 }
+
+pub fn Wires.is_held(w: Wires, key: Key) -> bool { w.deaf[slot(key)] }
 
 pub fn Wires.is_waiting(w: Wires, key: Key) -> bool { w.writing[slot(key)] }
 

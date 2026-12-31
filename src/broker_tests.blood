@@ -22,6 +22,7 @@ priv fn heard(mut r: Rig, c: u32) -> Vec<u8> {
 priv fn say(mut r: Rig, c: u32, bytes: [u8]) {
     r.b.conns[c.to_u64()].rx.push_bytes(bytes)
     r.b.input(c, r.now)
+    while r.b.replay(r.now) {}
 }
 
 priv fn join_as(mut r: Rig, id: str, clean: bool, version: u8) -> (u32, Vec<u8>) {
@@ -187,7 +188,7 @@ test "retained messages wait for new subscribers until cleared" {
     pub_as(mut r, p, "s/2", "off", 1, true, 1)
     let a = join(mut r, "a")
     let got = sub(mut r, a, "s/+", 1)
-    assert story(got, false)? == "#9 s/1=on/0r s/2=off/1r"
+    assert story(got, false)? == "#9 s/2=off/1r s/1=on/0r"
     // To someone already subscribed it is an ordinary message.
     pub_as(mut r, p, "s/1", "on", 0, true, 0)
     assert story(heard(mut r, a), false)? == "s/1=on/0"
@@ -478,4 +479,108 @@ test "new rules reach clients that are already connected" {
     assert closing == [false, true, true, true, false]
     pub_as(mut r, conns[0], "y", "1", 0, false, 0)
     assert r.b.stats.denied == 1
+}
+
+/// A CONNECT from `user` as `id` that keeps its session.
+priv fn enter(mut r: Rig, user: str, id: str) -> (u32, Vec<u8>) {
+    let c = r.b.open(r.now)
+    let out = std.bytes.Bytes.new()
+    aorta.mqtt.push_connect(mut out, aorta.mqtt.Hello { version: 4, client_id: id.clone(), clean: false, user: user.clone(), password: "p" })
+    say(mut r, c, out)
+    (c, heard(mut r, c))
+}
+
+test "a session belongs to the user who opened it" {
+    let r = rig()
+    let own = Access { subscribe: .Some(["{user}/#"]) }
+    r.b.set_users([User { name: "alice", password: "p", access: own.clone() }, User { name: "eve", password: "p", access: own.clone() }], false, Access {})
+    let (a, _) = enter(mut r, "alice", "phone")
+    let _ = sub(mut r, a, "alice/x", 1)
+    // Nobody gets pushed out by someone else who knows their client id.
+    let (_, no) = enter(mut r, "eve", "phone")
+    assert no == [0x20, 2, 0, 2] && r.b.conns[a.to_u64()].live
+    r.b.closed(a, r.now)
+    r.b.publish("alice/x", "secret", false, r.now)
+    let (_, got) = enter(mut r, "eve", "phone")
+    assert got == [0x20, 2, 0, 0] && r.b.subscriptions() == 0
+}
+
+test "what waits for one client is limited in bytes as well" {
+    let r = rig_with(Limits { max_queued_bytes: 5000 })
+    let (a, _) = join_as(mut r, "a", false, 4)
+    let _ = sub(mut r, a, "t", 1)
+    r.b.closed(a, r.now)
+    let big = std.bytes.Bytes.zeroed(1000)
+    for _ in 0..10 { r.b.publish("t", big, false, r.now) }
+    assert r.b.stats.dropped == 6
+    let (b, back) = join_as(mut r, "a", false, 4)
+    assert back.len() > 4000
+    // Confirming them makes room again.
+    for id in 1..5 { ack(mut r, b, aorta.mqtt.PUBACK, id.to_u16()) }
+    r.b.publish("t", big, false, r.now)
+    assert r.b.stats.dropped == 6 && r.b.sessions[0].held < 1200
+}
+
+test "a queue of zero still delivers to whoever is there" {
+    let r = rig_with(Limits { max_queued: 0 })
+    let a = join(mut r, "a")
+    let _ = sub(mut r, a, "t", 1)
+    r.b.publish("t", "x", false, r.now)
+    assert story(heard(mut r, a), false)? == "t=x/1"
+}
+
+test "who neither reads nor leaves is dropped" {
+    let r = rig()
+    let a = join(mut r, "a")
+    r.b.shutdown()
+    assert r.b.stuck(r.now).is_empty() && r.b.stuck(r.now + 9_000).is_empty()
+    assert r.b.stuck(r.now + 10_000) == [a]
+}
+
+test "old commands from the cloud do not reach machines" {
+    let r = rig()
+    r.b.set_taps([std.bytes.of_str("m/set")])
+    r.b.relay("m/set", "1", true, r.now)
+    assert r.b.tapped.is_empty()
+    r.b.relay("m/set", "2", false, r.now)
+    assert r.b.tapped.len() == 1
+}
+
+/// `held` is the sum of what is held, whatever happens.
+test "the bytes waiting for a client add up" (seed: u64, mut t: std.Tape) {
+    let r = rig_with(Limits { max_queued: 5, max_queued_bytes: 3000, window: 3 })
+    let (c, _) = join_as(mut r, "a", false, 5)
+    let _ = sub(mut r, c, "t/#", 2)
+    let there = true
+    for _ in 0..60 {
+        match t.pick(6) {
+            0 | 1 | 2 => {
+                let body = std.bytes.Bytes.zeroed(t.pick(700))
+                if t.pick(2) == 0 { r.b.publish("t/x", body, false, r.now) } else {
+                    let p = r.b.open(r.now)
+                    let _ = p
+                    r.b.relay("t/y", body, false, r.now)
+                    r.b.closed(p, r.now)
+                }
+            }
+            3 | 4 => {
+                if there {
+                    let kind = [aorta.mqtt.PUBACK, aorta.mqtt.PUBREC, aorta.mqtt.PUBCOMP][t.pick(3)]
+                    ack(mut r, c, kind, (t.pick(12) + 1).to_u16())
+                }
+            }
+            _ => {
+                if there { r.b.closed(c, r.now) } else {
+                    let (d, _) = join_as(mut r, "a", false, 5)
+                    c = d
+                }
+                there = !there
+            }
+        }
+        if there && !r.b.conns[c.to_u64()].live { break }
+        let sum: u64 = 0
+        for m in r.b.sessions[0].inflight { sum += bytes_of(m.msg) }
+        for i in 0..r.b.sessions[0].queue.len() { if r.b.sessions[0].queue.get(i) is .Some(m) { sum += bytes_of(m) } }
+        assert sum == r.b.sessions[0].held && sum <= 3000
+    }
 }

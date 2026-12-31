@@ -58,6 +58,8 @@ priv struct Link {
     /// Where the log ended when this uplink last had a turn to send.
     fed: u64 = 0
     said: str = ""
+    /// What was last said about its queue's disk.
+    disk: str = ""
 }
 
 /// Slow work for the helper thread. Looking a name up can take many seconds when the network is
@@ -75,6 +77,8 @@ priv struct Asker {
     gen: u32
     user: Vec<u8>
     word: Vec<u8>
+    /// What it is compared with. If the configuration changes meanwhile, the answer is void.
+    hash: str
 }
 
 priv enum Answer {
@@ -95,12 +99,22 @@ priv struct Desk {
     datagram: std.bytes.Bytes
     /// HTTP connections with an answer to write.
     http_dirty: Vec<u32> = []
+    /// MQTT connections with room to write again.
+    writable: Vec<u32> = []
+    /// Passwords to check, one at a time, and whether one is being checked.
+    logins: std.VecDeque<Asker>
+    checking: bool = false
     /// When a machine next needs attention.
     devices_due: u64 = 0
 }
 
+/// The C layer in `src/native/sys.c`.
+pub shareable extern service Sys {
+    priv fn files() -> u64 = "aorta_sys_files"
+}
+
 /// All a turn may touch outside the process.
-pub layer Io = { std.sys.Host, aorta.tls.Native, aorta.serial.Port, aorta.uacrypt.Native }
+pub layer Io = { std.sys.Host, aorta.tls.Native, aorta.serial.Port, aorta.uacrypt.Native, Sys }
 
 priv const TICK_MS: u64 = 1000
 /// Seconds of history the dashboard opens with.
@@ -147,15 +161,21 @@ pub fn run(move plan: aorta.setup.Plan, file: str, version: str) needs { Io, std
     defer net.close()
     let waker = net.poller.waker(std.sys.WAKE_TOKEN)?
     defer waker.release()
-    let questions: std.sync.Channel<Question> = std.sync.Channel.new(0)
-    defer std.sync.Channel.release(move questions)
+    let names: std.sync.Channel<Question> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move names)
+    let checks: std.sync.Channel<Question> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move checks)
     let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move answers)
     let done: Result<(), std.sys.IoError> = scope {
-        let helper = fork { help(questions, answers, waker) }
-        let r = try turn(mut cfg, mut w, mut net, watcher, questions, answers)
-        std.sync.Channel.close(questions)
-        helper.cancel()
+        // A name server that takes its time must not keep logins waiting.
+        let resolver = fork { help(names, answers, waker) }
+        let checker = fork { help(checks, answers, waker) }
+        let r = try turn(mut cfg, mut w, mut net, watcher, names, checks, answers)
+        std.sync.Channel.close(names)
+        std.sync.Channel.close(checks)
+        resolver.cancel()
+        checker.cancel()
         r
     }
     done?
@@ -197,9 +217,9 @@ priv fn open_doors(cfg: Config, mut d: Desk, mut net: aorta.wire.Wires) needs { 
 
 priv fn turn(
     mut cfg: Config, mut w: World, mut net: aorta.wire.Wires, watcher: std.sys.SignalWatcher
-    questions: std.sync.Channel<Question>, answers: std.sync.Channel<Answer>
+    questions: std.sync.Channel<Question>, checks: std.sync.Channel<Question>, answers: std.sync.Channel<Answer>
 ) needs { Io } fails { std.sys.IoError } {
-    let d = Desk { links: [Link {} for _ in 0..w.b.flows.uplinks.len() + w.devices.len()], datagram: std.bytes.Bytes.new() }
+    let d = Desk { links: [Link {} for _ in 0..w.b.flows.uplinks.len() + w.devices.len()], datagram: std.bytes.Bytes.new(), logins: std.VecDeque.new() }
     let signal_token = std.sys.Token { raw: 1 }
     if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
         std.sys.Poll.register_fd(mut net.poller, fd, signal_token, std.sys.Interest.of(.Readable))?
@@ -207,6 +227,11 @@ priv fn turn(
     open_doors(cfg, mut d, mut net)?
     w.started_ms = now_ms()
 
+    // Files and uplinks need descriptors too, and must not lose them to a crowd of clients.
+    let allowed = Sys.files()
+    let room = std.num.max<u64>(allowed.saturating_sub(64 + 2 * d.links.len()), allowed / 2)
+    // Without a setting, it is as many as the system allows.
+    if room < cfg.max_conns && (cfg.max_conns != 65_536 || room < 1000) { say("the system allows $allowed open files, so at most $room connections; raise it with ulimit -n or LimitNOFILE") }
     let events: Vec<std.sys.PollEvent> = []
     let dirty: Vec<u32> = []
     let next_tick = now_ms() + TICK_MS
@@ -239,7 +264,7 @@ priv fn turn(
             }
             // The socket may have closed earlier in this same batch.
             let .Some((key, role)) = net.find(e.token) else { continue }
-            let max = if deadline == 0 { cfg.max_conns } else { 0 }
+            let max = if deadline == 0 { std.num.min<u64>(cfg.max_conns, room) } else { 0 }
             let reads = e.readable || e.hangup || e.error
             match role.kind {
                 .MqttListener => accept_mqtt(mut d, mut net, mut w, key, role.secure, max, now)
@@ -247,7 +272,7 @@ priv fn turn(
                 .Coap => read_coap(mut d, net, mut w, key, cfg.coap_prefix, now)
                 .Mqtt => {
                     if reads { read_mqtt(d, mut net, mut w, key, role.peer, now) }
-                    if e.writable && net.find(e.token) is .Some(_) { write_mqtt(d, mut net, mut w, role.peer, now) }
+                    if e.writable && net.find(e.token) is .Some(_) { d.writable.push(role.peer) }
                     relieve(mut d, mut net, mut w, now)
                 }
                 .Http => {
@@ -261,10 +286,10 @@ priv fn turn(
         while answers.try_recv() is .Ok(a) {
             match move a {
                 .Resolved { far, epoch, hosts } => { if epoch == d.epoch { resolved(mut d, mut net, mut w, far.to_u64(), hosts, now) } }
-                .Checked { who, good } => checked(mut d, mut w, who, good, cfg, now)
+                .Checked { who, good } => checked(mut d, mut net, mut w, who, good, cfg, now)
             }
         }
-        ask_logins(mut w, questions)
+        ask_logins(mut d, mut w, checks)
         if now >= next_tick {
             next_tick = now + TICK_MS
             ticks += 1
@@ -275,7 +300,14 @@ priv fn turn(
             for i in 0..w.b.flows.uplinks.len() {
                 if (try w.b.flows.uplinks[i].tick(now)) is .Err(e) { lose(mut d, mut net, mut w, i, e.why, now) }
                 if ticks % 5 == 0 { w.b.flows.uplinks[i].log.checkpoint() }
+                let trouble = w.b.flows.uplinks[i].log.trouble.clone()
+                if trouble != d.links[i].disk {
+                    let name = far_name(w, i)
+                    if trouble.is_empty() { say("$name: the disk works again") } else { say("$name: $trouble; readings are only in memory for now") }
+                    d.links[i].disk = move trouble
+                }
             }
+            for c in w.b.stuck(now) { drop_mqtt(d, mut net, mut w, c, now) }
             for c in w.http.idle(now, HTTP_IDLE_MS) { drop_http(d, mut net, mut w, c) }
             net.tidy(now)
         }
@@ -283,11 +315,14 @@ priv fn turn(
         if w.devices.len() > 0 && now >= d.devices_due { run_devices(mut d, mut net, mut w, questions, now) }
         // Readings reach the disk before their devices hear that they arrived.
         for i in 0..w.b.flows.uplinks.len() { w.b.flows.uplinks[i].log.sync() }
+        for c in std.mem.take(mut d.writable) { w.b.touch(c) }
         // Closing a connection can publish its will, which gives others something to send.
         flush(d, mut net, mut w, mut dirty, now)
         answer_coap(mut d, net)
-        for c in std.mem.take(mut d.http_dirty) { write_http(d, mut net, mut w, c, now) }
-        busy = false
+        while !d.http_dirty.is_empty() {
+            for c in std.mem.take(mut d.http_dirty) { write_http(mut d, mut net, mut w, c, cfg, now) }
+        }
+        busy = w.b.replay(now)
         let waiting: u64 = 0
         let hope = false
         for i in 0..w.b.flows.uplinks.len() {
@@ -331,6 +366,8 @@ priv fn set_routes(mut w: World, move rules: Vec<aorta.config.Rule>) {
 /// Reads the configuration again and applies what changed. A file with a mistake changes nothing.
 /// Uplinks and devices that stayed the same keep their connections.
 priv fn reload(mut cfg: Config, mut d: Desk, mut net: aorta.wire.Wires, mut w: World, now: u64) needs { Io } {
+    // Commands that arrived already are for the machines as they were.
+    deliver_commands(mut d, mut w, now)
     let plan = try { aorta.setup.load(cfg.file, false)? } catch {
         aorta.config.BadConfig { why } => return say("keeping the old configuration: $why")
         std.sys.IoError { path, kind } => return say("keeping the old configuration: $path: ${kind.message()}")
@@ -348,7 +385,8 @@ priv fn reload(mut cfg: Config, mut d: Desk, mut net: aorta.wire.Wires, mut w: W
     cfg.max_conns = next.max_conns
 
     // Renewed certificates serve new connections. Open ones hold on to the old.
-    if std.mem.replace(mut w.tls, tls) is .Some(c) { c.close() }
+    // A door that opened with TLS keeps its certificate until it closes, whatever the file says now.
+    if tls is .Some(_) { if std.mem.replace(mut w.tls, tls) is .Some(c) { c.close() } }
     for c in std.mem.replace(mut w.uplink_tls, move uplink_tls) { if c is .Some(x) { x.close() } }
 
     d.epoch += 1
@@ -412,7 +450,12 @@ priv fn reload(mut cfg: Config, mut d: Desk, mut net: aorta.wire.Wires, mut w: W
         d.links.push(move link)
     }
     for k in 0..old_devices.len() {
-        if old_devices[k] is .Some(_) { if old_links[was + k] is .Some(link) { if link.key is .Some(key) { net.drop(key) } } }
+        if std.mem.replace(mut old_devices[k], .None) is .Some(x) {
+            if old_links[was + k] is .Some(link) { if link.key is .Some(key) { net.drop(key) } }
+            // Whoever sent a command that is still under way hears that it was not carried out.
+            x.lost("the configuration changed", now)
+            for m in x.take_ready() { w.b.publish(std.bytes.of_str(m.topic), m.body, false, now) }
+        }
     }
     d.devices_due = 0
     set_routes(mut w, move routes)
@@ -445,7 +488,7 @@ priv fn flush(d: Desk, mut net: aorta.wire.Wires, mut w: World, mut dirty: Vec<u
 priv fn accept_mqtt(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, listener: aorta.wire.Key, secure: bool, max: u64, now: u64) needs { Io } {
     for _ in 0..256 {
         let .Some(fd) = net.accept(listener) else { return }
-        if w.b.open_conns() >= max { std.sys.Net.close_quiet(move fd); continue }
+        if w.b.open_conns() + w.http.open_conns() >= max || (secure && w.tls is .None) { std.sys.Net.close_quiet(move fd); continue }
         let c = w.b.open(now)
         match (try net.add(move fd, aorta.wire.Role { kind: .Mqtt, peer: c }, if secure { w.tls } else { .None }, "")) {
             .Ok(key) => seat(mut d.mqtt, c, key)
@@ -461,10 +504,23 @@ priv fn seat(mut seats: Vec<aorta.wire.Key>, c: u32, key: aorta.wire.Key) {
 
 priv fn read_mqtt(d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, c: u32, now: u64) needs { Io } {
     match net.receive(key, mut w.b.conns[c.to_u64()].rx) {
-        .Done => w.b.input(c, now)
+        .Done => {
+            w.b.input(c, now)
+            pace(d, mut net, w, c)
+        }
         .Wait => ()
         .Gone(_) => drop_mqtt(d, mut net, mut w, c, now)
     }
+}
+
+/// Reads from an MQTT client only while it keeps up with the answers, so that it cannot fill the
+/// memory.
+priv fn pace(d: Desk, mut net: aorta.wire.Wires, w: World, c: u32) needs { Io } {
+    if w.b.conns[c.to_u64()].live { net.hold(d.mqtt[c.to_u64()], w.b.is_full(c)) }
+}
+
+priv fn pace_http(d: Desk, mut net: aorta.wire.Wires, w: World, c: u32) needs { Io } {
+    if w.http.conns[c.to_u64()].live { net.hold(d.http[c.to_u64()], w.http.is_full(c)) }
 }
 
 priv fn drop_mqtt(d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32, now: u64) needs { Io } {
@@ -476,13 +532,19 @@ priv fn write_mqtt(d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32, now
     let i = c.to_u64()
     if !w.b.conns[i].live { return }
     let key = d.mqtt[i]
+    let before = w.b.conns[i].tx.len() - w.b.conns[i].sent
     match net.send(key, mut w.b.conns[i].tx, mut w.b.conns[i].sent) {
-        .Gone(_) => drop_mqtt(d, mut net, mut w, c, now)
+        .Gone(_) => return drop_mqtt(d, mut net, mut w, c, now)
         .Wait => ()
         .Done => if w.b.conns[i].closing {
             net.goodbye(key, now)
             w.b.closed(c, now)
+            return
         }
+    }
+    if w.b.conns[i].tx.len() - w.b.conns[i].sent < before && net.is_held(key) {
+        w.b.reads(c, now)
+        pace(d, mut net, w, c)
     }
 }
 
@@ -491,7 +553,7 @@ priv fn write_mqtt(d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32, now
 priv fn accept_http(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, listener: aorta.wire.Key, secure: bool, max: u64, now: u64) needs { Io } {
     for _ in 0..64 {
         let .Some(fd) = net.accept(listener) else { return }
-        if w.http.open_conns() >= max { std.sys.Net.close_quiet(move fd); continue }
+        if w.b.open_conns() + w.http.open_conns() >= max || (secure && w.tls is .None) { std.sys.Net.close_quiet(move fd); continue }
         let c = w.http.open(now)
         match (try net.add(move fd, aorta.wire.Role { kind: .Http, peer: c }, if secure { w.tls } else { .None }, "")) {
             .Ok(key) => seat(mut d.http, c, key)
@@ -512,6 +574,7 @@ priv fn read_http(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aor
         .Done => ()
     }
     serve_http(mut w, c, cfg, now)
+    pace_http(d, mut net, w, c)
     if w.http.conns[c.to_u64()].upgraded { become_mqtt(mut d, mut net, mut w, key, c, now) } else { d.http_dirty.push(c) }
 }
 
@@ -539,17 +602,24 @@ priv fn become_mqtt(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: a
     net.upgrade(key, rest)
 }
 
-priv fn write_http(d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32, now: u64) needs { Io } {
+priv fn write_http(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32, cfg: Config, now: u64) needs { Io } {
     let i = c.to_u64()
     if !w.http.conns[i].live { return }
     let key = d.http[i]
     match net.send(key, mut w.http.conns[i].tx, mut w.http.conns[i].sent) {
-        .Gone(_) => drop_http(d, mut net, mut w, c)
+        .Gone(_) => return drop_http(d, mut net, mut w, c)
         .Wait => ()
         .Done => if w.http.conns[i].closing {
             net.goodbye(key, now)
             w.http.closed(c)
+            return
         }
+    }
+    if w.http.go_on(c) {
+        // There is room again for the answers to what it asked earlier.
+        serve_http(mut w, c, cfg, now)
+        pace_http(d, mut net, w, c)
+        d.http_dirty.push(c)
     }
 }
 
@@ -622,28 +692,49 @@ priv fn logged_in(b: aorta.broker.Broker, auth: [u8]) -> aorta.broker.Login {
     b.admits(.Some(user), word)
 }
 
-/// Sends the logins that need it to the helper thread.
-priv fn ask_logins(mut w: World, questions: std.sync.Channel<Question>) {
+/// Sends the next login that needs it to the helper thread. One at a time, so that clients that gave
+/// up waiting cost nothing.
+priv fn ask_logins(mut d: Desk, mut w: World, checks: std.sync.Channel<Question>) {
     for c in std.mem.take(mut w.b.asked) {
         let (user, word) = w.b.login_of(c)
         let hash = w.b.hash_of(user)
-        let who = Asker { http: false, conn: c, gen: w.b.conns[c.to_u64()].gen, user: [], word: [] }
-        let _ = questions.try_send(Question.Check { who: move who, word: move word, hash: move hash })
+        d.logins.push_back(Asker { http: false, conn: c, gen: w.b.conns[c.to_u64()].gen, user: move user, word: move word, hash: move hash })
     }
     for (c, auth) in std.mem.take(mut w.http_asked) {
         let .Some((user, word)) = basic(auth) else { continue }
         let hash = w.b.hash_of(user)
-        let who = Asker { http: true, conn: c, gen: w.http.conns[c.to_u64()].gen, user: move user, word: word.clone() }
-        let _ = questions.try_send(Question.Check { who: move who, word: move word, hash: move hash })
+        d.logins.push_back(Asker { http: true, conn: c, gen: w.http.conns[c.to_u64()].gen, user: move user, word: move word, hash: move hash })
+    }
+    while !d.checking {
+        let .Some(who) = d.logins.pop_front() else { return }
+        if !(if who.http { w.http.waits(who.conn, who.gen) } else { w.b.waits(who.conn, who.gen) }) { continue }
+        let (word, hash) = (who.word.clone(), who.hash.clone())
+        d.checking = checks.try_send(Question.Check { who: move who, word: move word, hash: move hash }) is .Ok(_)
+        if !d.checking { return }
     }
 }
 
-priv fn checked(mut d: Desk, mut w: World, who: Asker, good: bool, cfg: Config, now: u64) {
-    if !who.http { return w.b.checked(who.conn, who.gen, good, now) }
-    if good { w.b.vouch(who.user, who.word) }
-    if w.http.checked(who.conn, who.gen, good) {
-        serve_http(mut w, who.conn, cfg, now)
-        d.http_dirty.push(who.conn)
+priv fn checked(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, who: Asker, good: bool, cfg: Config, now: u64) needs { Io } {
+    d.checking = false
+    // A fleet often shares one login. Everyone who waits for the same answer gets it now.
+    let same: Vec<(bool, u32, u32)> = [(who.http, who.conn, who.gen)]
+    for _ in 0..d.logins.len() {
+        let .Some(x) = d.logins.pop_front() else { break }
+        if x.user == who.user && x.word == who.word && x.hash == who.hash { same.push((x.http, x.conn, x.gen)) } else { d.logins.push_back(move x) }
+    }
+    // The configuration may have changed while this was being checked.
+    let right = good && !who.hash.is_empty() && w.b.hash_of(who.user) == who.hash
+    if right { w.b.vouch(who.user, who.word) }
+    for (http, conn, gen) in same {
+        if !http {
+            if !w.b.waits(conn, gen) { continue }
+            w.b.checked(conn, gen, right, now)
+            pace(d, mut net, w, conn)
+        } else if w.http.checked(conn, gen, right) {
+            serve_http(mut w, conn, cfg, now)
+            pace_http(d, mut net, w, conn)
+            d.http_dirty.push(conn)
+        }
     }
 }
 
@@ -658,7 +749,9 @@ priv fn read_coap(mut d: Desk, net: aorta.wire.Wires, mut w: World, key: aorta.w
             .Ignore => ()
             .Reply(r) => d.coap_out.push((from, move r))
             .Publish { topic, payload, reply, id } => {
-                if !w.recent.seen(from.text(), id, now) {
+                // CoAP has no logins here, so its senders are strangers.
+                let code = if !w.b.takes_strangers() { aorta.coap.UNAUTHORIZED } else if !w.b.lets("", topic) { aorta.coap.FORBIDDEN } else { 0 }
+                if code != 0 { reply[1] = code } else if !w.recent.seen(from.text(), id, now) {
                     w.b.publish(topic, d.datagram.view_range(payload.from, payload.to), false, now)
                 }
                 d.coap_out.push((from, move reply))
@@ -816,7 +909,7 @@ priv fn read_uplink(mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key
         .Wait => ()
         .Gone(why) => { ended = why.clone() }
     }
-    for m in std.mem.take(mut w.b.flows.uplinks[i].inbound) { w.b.publish(m.topic, m.payload, false, now) }
+    for m in std.mem.take(mut w.b.flows.uplinks[i].inbound) { w.b.relay(m.topic, m.payload, m.old, now) }
     ended
 }
 

@@ -165,12 +165,13 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env, aorta.serial.Port } fai
 
     let cfg = Settings { limits: aorta.broker.Limits {} }
     let m = one(doc, "mqtt")?
-    m.known(["listen", "listen_tls", "anonymous", "max_connections", "max_packet_kb", "max_queued", "session_hours", "max_keep_alive", "publish", "subscribe"])?
+    m.known(["listen", "listen_tls", "anonymous", "max_connections", "max_packet_kb", "max_queued", "max_queued_kb", "session_hours", "max_keep_alive", "publish", "subscribe"])?
     cfg.mqtt = address(m, "listen", "0.0.0.0:1883")?
     cfg.mqtt_tls = address(m, "listen_tls", "")?
     cfg.max_conns = m.number("max_connections", 65_536, 1, 1_000_000)?
     cfg.limits.max_packet = m.number("max_packet_kb", 1024, 1, 262_144)? * 1024
     cfg.limits.max_queued = m.number("max_queued", 1000, 0, 10_000_000)?
+    cfg.limits.max_queued_bytes = m.number("max_queued_kb", 16_384, 1, 100_000_000)? * 1024
     cfg.limits.session_expiry_s = m.number("session_hours", 24, 0, 100_000)? * 3600
 
     cfg.limits.max_keep_alive = m.number("max_keep_alive", 0, 0, 65_535)?.to_u16()

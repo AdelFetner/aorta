@@ -153,13 +153,16 @@ test "RTU: units share a line, noise is skipped, and a dead unit costs only itse
     d.step(16)?
     assert d.tx.byte(0) == 2
     d.tx.clear()
+    // After a timeout the line rests, in case the answer is only late.
     d.step(2016)?
     d.step(2019)?
+    assert d.tx.is_empty()
+    d.step(3016)?
     assert d.tx.byte(0) == 3 && d.error.contains("unit 2")
     let answer: Vec<u8> = b"\x03\x03\x02\x00\x07"
     answer.push_u16_le(crc16(answer))
     d.rx.push_bytes(answer)
-    d.input(2020)?
+    d.input(3020)?
     assert heard(mut d) == "m/1 {\"a\":42}\nm/3 {\"c\":7}"
 }
 
@@ -194,6 +197,8 @@ test "a command is answered once everything is written" {
     let d = device([writable("a", 0, .U16), writable("b", 9, .U16), point("c", 20, .U16)], 0)
     d.command("t/set", "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"a\":-1}")
     assert d.ready.is_empty()
+    // Without reads in between.
+    d.next_poll = 1_000_000
     d.step(0)?
     assert d.tx.view_range(7, 12).eq(b"\x06\x00\x00\x00\x01")
     d.tx.clear()
@@ -215,4 +220,65 @@ test "commands do not wait for a machine that is away" {
     assert heard(mut d).contains("away")
     d.command("t/set", "nonsense")
     assert heard(mut d).contains("not a JSON object")
+}
+
+/// An RTU answer with its checksum.
+priv fn frame(b: [u8]) -> Vec<u8> {
+    let v = b.to_vec()
+    v.push_u16_le(crc16(v))
+    v
+}
+
+test "RTU: a late answer is not taken for the next one" {
+    let ps: Vec<Point> = [Point { name: "a", address: 0 }, Point { name: "b", address: 100 }]
+    let d = ready_device(Config { name: "bus", host: "", topic: "t", points: move ps, rtu: true, timeout_ms: 500 })
+    d.step(10)?
+    d.step(510)?
+    // The answer to the first question comes while the line rests.
+    d.rx.push_bytes(frame(b"\x01\x03\x02\x00\x01"))
+    d.input(600)?
+    d.tx.clear()
+    d.step(1010)?
+    d.step(1020)?
+    assert d.tx.len() == 8 && d.rx.is_empty() && heard(mut d) == ""
+}
+
+test "RTU: an answer about another write does not count" {
+    let d = ready_device(Config { name: "bus", host: "", topic: "t", points: [writable("a", 0, .U16)], rtu: true })
+    d.command("t/set", "{\"a\":2}")
+    d.step(10)?
+    d.rx.push_bytes(frame(b"\x01\x06\x00\x00\x00\x01"))
+    d.input(20)?
+    assert heard(mut d).contains("\"ok\":false")
+}
+
+test "commands and reads take turns, and half a command is none" {
+    let d = device([writable("a", 0, .U16)], 0)
+    d.command("t/set", "{\"a\":41,")
+    d.command("t/set", "{\"a\":42} x")
+    assert d.queue.is_empty()
+    d.command("t/set", "{\"a\":1}")
+    d.command("t/set", "{\"a\":2}")
+    d.step(0)?
+    assert d.tx.byte(7) == 6
+    d.tx.clear()
+    d.rx.push_bytes(b"\x00\x01\x00\x00\x00\x06\x01\x06\x00\x00\x00\x01")
+    d.input(1)?
+    assert d.tx.byte(7) == 3
+}
+
+test "TCP: one silent unit does not take the others down" {
+    let ps: Vec<Point> = [Point { name: "a", address: 0, unit: 1 }, Point { name: "b", address: 0, unit: 2 }]
+    let d = ready_device(Config { name: "plc", host: "h", topic: "t", points: move ps })
+    d.step(0)?
+    d.tx.clear()
+    d.step(2000)?
+    assert d.tx.byte(6) == 2 && !d.answers()
+    d.rx.push_bytes(b"\x00\x02\x00\x00\x00\x05\x02\x03\x02\x00\x07")
+    d.input(2001)?
+    assert heard(mut d) == "t {\"b\":7}" && d.answers()
+    // But when all of them are silent, it is the connection.
+    d.step(3000)?
+    d.step(5000)?
+    assert (try d.step(7000)) is .Err(_)
 }

@@ -3,7 +3,7 @@
 
 Needs only Python 3 and a built aorta: python3 tests/e2e.py [build/aorta] [name...]
 """
-import asyncio, base64, importlib.util, json, os, random, re, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
+import asyncio, base64, hashlib, importlib.util, json, os, random, re, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -945,6 +945,107 @@ def test_reload(tmp):
     assert until(lambda: http(web, "GET", "/live")[0] == 401)
     assert until(lambda: c.gone), "still connected"
     a.stop()
+
+
+def machine(name, port, unit=1):
+    return f'[[modbus]]\nname = "{name}"\naddress = "127.0.0.1:{port}"\nunit = {unit}\nevery_ms = 200\n[[modbus.read]]\nname = "sp"\naddress = 5\nwrite = true\n'
+
+
+def coap(port, path, payload):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+        u.settimeout(5)
+        options, last = b"", 0
+        for level in path.split("/"):
+            options += bytes([(11 - last) << 4 | len(level)]) + level.encode()
+            last = 11
+        u.sendto(bytes([0x40, 2]) + os.urandom(2) + options + b"\xff" + payload, ("127.0.0.1", port))
+        return u.recv(100)[1]
+
+
+def test_a_reload_opens_no_door(tmp):
+    certs, tls, udp = certificates(tmp), free_port(), free_port()
+    plcs = [Plc(), Plc()]
+    ports = [p.listen() for p in plcs]
+    at = lambda name: f"{tmp}/{name}"
+    a = Aorta(tmp, f'listen_tls = "127.0.0.1:{tls}"\n[tls]\ncert = "{at("server.crt")}"\nkey = "{at("server.key")}"\n[coap]\nlisten = "127.0.0.1:{udp}"\n'
+              + machine("a", ports[0]) + machine("b", ports[1]))
+    c = Client(a.port, "panel")
+    assert until(lambda: all(p.asked for p in plcs)) and coap(udp, "x", b"1") == 0x44
+
+    def reload(rest, paused=lambda: None):
+        a.p.send_signal(signal.SIGSTOP)
+        paused()
+        a.file.write_text(f'[mqtt]\nlisten = "127.0.0.1:{a.port}"\n{rest}')
+        said = Path(a.log.name).read_text().count("reloaded")
+        a.p.send_signal(signal.SIGHUP)
+        a.p.send_signal(signal.SIGCONT)
+        assert until(lambda: Path(a.log.name).read_text().count("reloaded") > said)
+
+    # A command that is on its way when the machines trade places still goes to the right one.
+    reload(machine("b", ports[1]) + machine("a", ports[0]), lambda: c.publish("modbus/a/set", '{"sp": 77}', 0))
+    assert until(lambda: plcs[0].regs(1)[5] == 77) and plcs[1].regs(1)[5] == 0
+    # The TLS port does not take plain text because TLS left the file.
+    with socket.create_connection(("127.0.0.1", tls), timeout=5) as s:
+        s.sendall(packet(0x10, text("MQTT") + bytes([4, 2, 0, 60]) + text("plain")))
+        assert s.recv(1) == b"\x15"
+    # CoAP has no logins, so it closes when they become necessary. So do machines that are gone.
+    reload('[[user]]\nname = "u"\npassword = "p"\n', lambda: c.publish("modbus/a/set", '{"sp": 78}', 0))
+    assert coap(udp, "x", b"1") == 0x81 and a.p.poll() is None
+    a.stop()
+
+
+def test_strangers_have_the_same_rules_everywhere(tmp):
+    plc, udp = Plc(), free_port()
+    a = Aorta(tmp, f'publish = ["public/#"]\n[coap]\nlisten = "127.0.0.1:{udp}"\n' + machine("m", plc.listen()))
+    assert until(lambda: plc.asked)
+    assert coap(udp, "modbus/m/set", b'{"sp": 666}') == 0x83 and coap(udp, "public/x", b"1") == 0x44
+    time.sleep(0.3)
+    assert plc.regs(1)[5] == 0
+    a.stop()
+
+
+def test_an_old_password_dies_with_the_reload(tmp):
+    """Even when it was being checked at that moment."""
+    slow = lambda word: "pbkdf2:4000000:" + ":".join(base64.b64encode(x).decode() for x in (b"salt" * 4, hashlib.pbkdf2_hmac("sha256", word, b"salt" * 4, 4_000_000)))
+    user = lambda word: f'[[user]]\nname = "u"\npassword = "{slow(word)}"\n'
+    before, after = user(b"old"), user(b"new")
+    a = Aorta(tmp, before)
+
+    def knock(word):
+        s = socket.create_connection(("127.0.0.1", a.port), timeout=20)
+        s.sendall(packet(0x10, text("MQTT") + bytes([4, 0xC2, 0, 60]) + text("c") + text("u") + text(word)))
+        return s
+
+    s = knock("old")
+    time.sleep(0.05)
+    a.file.write_text(f'[mqtt]\nlisten = "127.0.0.1:{a.port}"\n' + after)
+    a.p.send_signal(signal.SIGHUP)
+    assert s.recv(4)[3] != 0
+    assert knock("old").recv(4)[3] != 0 and knock("new").recv(4)[3] == 0
+    a.stop()
+
+
+def test_a_full_disk_loses_nothing_that_was_on_it(tmp):
+    small = f"{tmp}/small"
+    os.mkdir(small)
+    if subprocess.run(["mount", "-t", "tmpfs", "-o", "size=4m", "tmpfs", small], capture_output=True).returncode:
+        return "skipped, since mounting a small disk takes root"
+    try:
+        port, web = free_port(), free_port()
+        a = Aorta(tmp, f'[http]\nlisten = "127.0.0.1:{web}"\n[spool]\ndir = "{small}"\n' + uplink(f"mqtt://127.0.0.1:{port}"))
+        c = Client(a.port, "dev")
+        for i in range(800):
+            c.publish("devices/d/telemetry", json.dumps({"seq": i, "pad": "x" * 9000}), 1)
+        assert until(lambda: c.pid in c.acked, 20)
+        _, body = http(web, "GET", "/health")
+        assert "No space" in body and json.loads(body)["status"] == "degraded", body
+        cloud = MqttCloud(port)
+        assert until(lambda: len(cloud.got) >= 800, 20), len(cloud.got)
+        assert [json.loads(b)["values"]["seq"] for _, b in cloud.got] == list(range(800))
+        assert until(lambda: "the disk works again" in Path(a.log.name).read_text() or not list(Path(small).glob("*/*.log"))[1:])
+        a.stop()
+    finally:
+        subprocess.run(["umount", "-l", small], check=True)
 
 
 def test_dashboard(tmp):

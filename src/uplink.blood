@@ -78,6 +78,8 @@ priv struct Item {
 pub struct Inbound {
     pub topic: Vec<u8>
     pub payload: Vec<u8>
+    /// It was retained, so it may be from long ago.
+    pub old: bool
 }
 
 pub struct Uplink {
@@ -256,7 +258,7 @@ priv fn mqtt_input(mut u: Uplink, now: u64) needs { std.sys.Fs } fails { Broken,
                     let out = std.bytes.Bytes.new()
                     if c.topic.is_empty() { out.push_bytes(topic) } else { c.topic.render(topic, "", mut out) }
                     if aorta.mqtt.valid_topic(out) {
-                        u.inbound.push(Inbound { topic: out.into_vec(), payload: rx.view_range(p.payload.from, p.payload.to).to_vec() })
+                        u.inbound.push(Inbound { topic: out.into_vec(), payload: rx.view_range(p.payload.from, p.payload.to).to_vec(), old: p.retain })
                     }
                     break
                 }

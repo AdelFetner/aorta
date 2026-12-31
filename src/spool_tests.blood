@@ -152,3 +152,81 @@ test "survives any mix of use and crashes" (seed: u64, mut t: std.Tape) {
         }
     }
 }
+
+/// Under a file there can be no files, so every read and write fails.
+priv const BROKEN: str = "/q/cursor/x"
+
+test "a disk that cannot be read right now loses nothing" {
+    provide { std.sys.MemFs } {
+        let l = Log.open(disk(1_000_000, 10))?
+        for i in 0..10 { add(mut l, i) }
+        l.sync()
+        l.checkpoint()
+        l.o.dir = BROKEN
+        assert l.read(l.next) is .None && l.trouble.contains("cannot read") && l.pending() == 10
+        l.o.dir = "/q"
+        assert drain(mut l) == upto(0, 10) && l.dropped == 0 && l.trouble.is_empty()
+    }
+}
+
+test "damage costs the rest of a segment, and is counted" {
+    provide { std.sys.MemFs } {
+        let l = Log.open(disk(1_000_000, 10))?
+        for i in 0..10 { add(mut l, i) }
+        l.sync()
+        let data = std.sys.Fs.read(seg_path("/q", 0))?
+        data[data.len() - 30] = data[data.len() - 30] ^ 1
+        std.sys.Fs.write(seg_path("/q", 0), data)?
+        for i in 10..12 { add(mut l, i) }
+        l.sync()
+        let got = drain(mut l)
+        assert got.len() + l.dropped == 12 && l.pending() == got.len()
+        l.ack(l.next, got.len())
+        assert l.pending() == 0
+    }
+}
+
+/// The disk stops working and comes back. What it took stays, only readings that never got there are
+/// given up, and the counts add up all along.
+test "survives a disk that comes and goes" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let max_bytes: u64 = if t.pick(3) == 0 { 2000 } else { 1_000_000 }
+        let l = Log.open(disk(max_bytes, 100))?
+        l.checkpoint()
+        let made: u64 = 0
+        let sure: Vec<bool> = []
+        let taken: u64 = 0
+        let last: i64 = -1
+        for _ in 0..80 {
+            match t.pick(8) {
+                0 | 1 | 2 => { for _ in 0..t.pick(12) + 1 { add(mut l, made); sure.push(false); made += 1 } }
+                3 | 4 => {
+                    let waiting = l.unwritten
+                    l.sync()
+                    if l.unwritten == 0 { for i in made - waiting..made { sure[i] = true } }
+                }
+                5 => { l.o.dir = if l.o.dir == "/q" { BROKEN } else { "/q" } }
+                _ => {
+                    let n: u64 = 0
+                    for _ in 0..t.pick(30) {
+                        let .Some(r) = l.read(l.next) else { break }
+                        let got = std.num.parse_i64((std.bytes.to_str(l.body(r)) ?? "")[5..])?
+                        assert got > last
+                        // What the disk took is never skipped, unless the queue was full.
+                        if max_bytes > 2000 { for i in (last + 1).to_u64()..got.to_u64() { assert !sure[i] } }
+                        last = got
+                        l.next = r.to
+                        n += 1
+                    }
+                    l.ack(l.next, n)
+                    taken += n
+                }
+            }
+            assert l.pending() + l.dropped + taken == made
+        }
+        l.o.dir = "/q"
+        l.sync()
+        let rest = drain(mut l)
+        assert rest.len() == l.pending()
+    }
+}

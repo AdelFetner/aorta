@@ -43,6 +43,8 @@ pub fn Machine.place(m: Machine) -> str {
 }
 
 pub fn Machine.state(m: Machine) -> aorta.uplink.State { if m.is_modbus() { m.modbus[0].state } else { m.opcua[0].state } }
+/// Whether it is connected and answers.
+pub fn Machine.is_well(m: Machine) -> bool { m.state() is .Up && (!m.is_modbus() || m.modbus[0].answers()) }
 pub fn Machine.retry_at(m: Machine) -> u64 { if m.is_modbus() { m.modbus[0].retry_at } else { m.opcua[0].retry_at } }
 pub fn Machine.error(m: Machine) -> str { if m.is_modbus() { m.modbus[0].error.clone() } else { m.opcua[0].error.clone() } }
 
