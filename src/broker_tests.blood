@@ -1,0 +1,343 @@
+namespace aorta.broker
+
+/// A broker with test clients that talk to it in bytes.
+priv struct Rig {
+    b: Broker
+    now: u64 = 1000
+}
+
+priv fn rig_with(move limits: Limits) -> Rig {
+    let key = std.crypto.SipKey.from_bytes(b"0123456789abcdef")
+    Rig { b: Broker.new(key, move limits, [], true, aorta.flow.Flows {}) }
+}
+priv fn rig() -> Rig { rig_with(Limits {}) }
+
+/// Everything the broker wrote to `c` since last asked.
+priv fn heard(mut r: Rig, c: u32) -> Vec<u8> {
+    let v = r.b.conns[c.to_u64()].tx.view_of().to_vec()
+    r.b.conns[c.to_u64()].tx.clear()
+    v
+}
+
+priv fn say(mut r: Rig, c: u32, bytes: [u8]) {
+    r.b.conns[c.to_u64()].rx.push_bytes(bytes)
+    r.b.input(c, r.now)
+}
+
+priv fn join_as(mut r: Rig, id: str, clean: bool, version: u8) -> (u32, Vec<u8>) {
+    let c = r.b.open(r.now)
+    let out = std.bytes.Bytes.new()
+    aorta.mqtt.push_connect(mut out, aorta.mqtt.Hello { version, client_id: id.clone(), clean })
+    say(mut r, c, out)
+    let ack = heard(mut r, c)
+    (c, move ack)
+}
+
+priv fn join(mut r: Rig, id: str) -> u32 {
+    let (c, _) = join_as(mut r, id, true, 4)
+    c
+}
+
+priv fn sub(mut r: Rig, c: u32, filter: str, qos: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    aorta.mqtt.push_subscribe(mut out, 9, filter, qos, r.b.conns[c.to_u64()].v5)
+    say(mut r, c, out)
+    heard(mut r, c)
+}
+
+priv fn pub_as(mut r: Rig, c: u32, topic: str, payload: str, qos: u8, retain: bool, id: u16) {
+    let out = std.bytes.Bytes.new()
+    aorta.mqtt.push_publish(mut out, topic, payload, aorta.mqtt.Meta { qos, retain, id }, "", r.b.conns[c.to_u64()].v5)
+    say(mut r, c, out)
+}
+
+priv fn ack(mut r: Rig, c: u32, kind: u8, id: u16) {
+    let out = std.bytes.Bytes.new()
+    aorta.mqtt.push_ack(mut out, kind, id, 0, false)
+    say(mut r, c, out)
+}
+
+/// Renders what a client heard, one packet per word: `topic=payload/qos[r][d]` for messages.
+priv fn story(bytes: [u8], v5: bool) -> str fails { aorta.mqtt.Bad, std.Malformed } {
+    let s = ""
+    let at: u64 = 0
+    while aorta.mqtt.next_frame(bytes, at, 1_000_000)? is .Some(f) {
+        at = f.to
+        if s.len() > 0 { s.push(" ") }
+        if f.kind() == aorta.mqtt.PUBLISH {
+            let p = aorta.mqtt.read_publish(bytes, f, v5)?
+            s.push(std.bytes.to_str(bytes[p.topic.from..p.topic.to])?)
+            s.push("=")
+            s.push(std.bytes.to_str(bytes[p.payload.from..p.payload.to])?)
+            s.push("/${p.qos}")
+            if p.retain { s.push("r") }
+            if p.dup { s.push("d") }
+        } else {
+            s.push("#${f.kind()}")
+        }
+    }
+    s
+}
+
+test "a message reaches its subscriber and nobody else" {
+    let r = rig()
+    let a = join(mut r, "a")
+    let b = join(mut r, "b")
+    let c = join(mut r, "c")
+    assert sub(mut r, a, "plant/+/temp", 0) == [0x90, 3, 0, 9, 0]
+    let _ = sub(mut r, b, "plant/2/temp", 0)
+    pub_as(mut r, c, "plant/1/temp", "21", 0, false, 0)
+    assert story(heard(mut r, a), false)? == "plant/1/temp=21/0"
+    assert heard(mut r, b).is_empty() && heard(mut r, c).is_empty()
+}
+
+test "the first packet has to be CONNECT" {
+    let r = rig()
+    let c = r.b.open(0)
+    say(mut r, c, b"\xc0\x00")
+    assert r.b.conns[c.to_u64()].closing && r.b.stats.bad_packets == 1
+}
+
+test "a second CONNECT hangs up" {
+    let r = rig()
+    let c = join(mut r, "a")
+    let out = std.bytes.Bytes.new()
+    aorta.mqtt.push_connect(mut out, aorta.mqtt.Hello { client_id: "a" })
+    say(mut r, c, out)
+    assert r.b.conns[c.to_u64()].closing
+}
+
+test "packets split at any byte still work" {
+    let out = std.bytes.Bytes.new()
+    aorta.mqtt.push_connect(mut out, aorta.mqtt.Hello { client_id: "x" })
+    aorta.mqtt.push_subscribe(mut out, 1, "t", 1, false)
+    aorta.mqtt.push_publish(mut out, "t", "hello", aorta.mqtt.Meta { qos: 1, id: 5 }, "", false)
+    for cut in 0..out.len() {
+        let r = rig()
+        let c = r.b.open(0)
+        say(mut r, c, out.view_range(0, cut))
+        say(mut r, c, out.view_range(cut, out.len()))
+        assert story(heard(mut r, c), false)? == "#2 #9 t=hello/1 #4"
+    }
+}
+
+test "QoS 1 is acknowledged, tracked and freed" {
+    let r = rig()
+    let a = join(mut r, "a")
+    let p = join(mut r, "p")
+    let _ = sub(mut r, a, "t", 1)
+    pub_as(mut r, p, "t", "x", 1, false, 7)
+    assert heard(mut r, p) == [0x40, 2, 0, 7]
+    assert story(heard(mut r, a), false)? == "t=x/1"
+    let s = r.b.conns[a.to_u64()].session.to_u64()
+    assert r.b.sessions[s].inflight.len() == 1
+    ack(mut r, a, aorta.mqtt.PUBACK, 1)
+    assert r.b.sessions[s].inflight.is_empty()
+}
+
+test "QoS 2 is delivered once even when the sender repeats itself" {
+    let r = rig()
+    let a = join(mut r, "a")
+    let p = join(mut r, "p")
+    let _ = sub(mut r, a, "t", 2)
+    pub_as(mut r, p, "t", "x", 2, false, 7)
+    pub_as(mut r, p, "t", "x", 2, false, 7)
+    assert heard(mut r, p) == [0x50, 2, 0, 7, 0x50, 2, 0, 7]
+    ack(mut r, p, aorta.mqtt.PUBREL, 7)
+    assert heard(mut r, p) == [0x70, 2, 0, 7]
+    assert story(heard(mut r, a), false)? == "t=x/2"
+    ack(mut r, a, aorta.mqtt.PUBREC, 1)
+    assert heard(mut r, a) == [0x62, 2, 0, 1]
+    ack(mut r, a, aorta.mqtt.PUBCOMP, 1)
+    assert r.b.sessions[r.b.conns[a.to_u64()].session.to_u64()].inflight.is_empty()
+}
+
+test "a persistent session gets what it missed, a clean one starts empty" {
+    let r = rig()
+    let (a, _) = join_as(mut r, "a", false, 4)
+    let p = join(mut r, "p")
+    let _ = sub(mut r, a, "t", 1)
+    pub_as(mut r, p, "t", "1", 1, false, 1)
+    // Never acknowledged, so it must come again, marked as a duplicate.
+    r.b.closed(a, r.now)
+    pub_as(mut r, p, "t", "2", 1, false, 2)
+    pub_as(mut r, p, "t", "lost", 0, false, 0)
+    let (_, back) = join_as(mut r, "a", false, 4)
+    assert back[2] == 1
+    assert story(back, false)? == "#2 t=1/1d t=2/1"
+    let (_, clean) = join_as(mut r, "a", true, 4)
+    assert clean == [0x20, 2, 0, 0]
+}
+
+test "a session is forgotten when its time is up" {
+    let r = rig_with(Limits { session_expiry_s: 10 })
+    let (a, _) = join_as(mut r, "a", false, 4)
+    let _ = sub(mut r, a, "t", 1)
+    r.b.closed(a, r.now)
+    r.b.tick(r.now + 9_000)
+    assert r.b.session_count() == 1
+    r.b.tick(r.now + 10_000)
+    assert r.b.session_count() == 0 && r.b.subscriptions() == 0
+}
+
+test "retained messages wait for new subscribers until cleared" {
+    let r = rig()
+    let p = join(mut r, "p")
+    pub_as(mut r, p, "s/1", "on", 0, true, 0)
+    pub_as(mut r, p, "s/2", "off", 1, true, 1)
+    let a = join(mut r, "a")
+    let got = sub(mut r, a, "s/+", 1)
+    assert story(got, false)? == "#9 s/1=on/0r s/2=off/1r"
+    // To someone already subscribed it is an ordinary message.
+    pub_as(mut r, p, "s/1", "on", 0, true, 0)
+    assert story(heard(mut r, a), false)? == "s/1=on/0"
+    pub_as(mut r, p, "s/1", "", 0, true, 0)
+    let c = join(mut r, "c")
+    assert story(sub(mut r, c, "s/1", 0), false)? == "#9"
+}
+
+priv const WILL_CONNECT: [u8; 25] = b"\x10\x17\x00\x04MQTT\x04\x06\x00\x0a\x00\x01w\x00\x03lwt\x00\x03bye"
+
+test "the will is for those who leave without a goodbye" {
+    for polite in [false, true] {
+        let r = rig()
+        let a = join(mut r, "a")
+        let _ = sub(mut r, a, "lwt", 0)
+        let w = r.b.open(r.now)
+        say(mut r, w, WILL_CONNECT)
+        if polite { say(mut r, w, b"\xe0\x00") }
+        r.b.closed(w, r.now)
+        assert story(heard(mut r, a), false)? == (if polite { "" } else { "lwt=bye/0" })
+    }
+}
+
+test "a silent client is dropped after one and a half keep-alives" {
+    let r = rig()
+    let w = r.b.open(r.now)
+    say(mut r, w, WILL_CONNECT)
+    r.b.tick(r.now + 15_000)
+    assert !r.b.conns[w.to_u64()].closing
+    r.b.tick(r.now + 15_001)
+    assert r.b.conns[w.to_u64()].closing
+}
+
+test "the same client id takes over" {
+    let r = rig()
+    let a = join(mut r, "a")
+    let b = join(mut r, "a")
+    assert r.b.conns[a.to_u64()].closing && !r.b.conns[b.to_u64()].closing && r.b.session_count() == 1
+    // The old socket closing later must not touch the new session.
+    r.b.closed(a, r.now)
+    let _ = sub(mut r, b, "t", 0)
+    pub_as(mut r, b, "t", "me", 0, false, 0)
+    assert story(heard(mut r, b), false)? == "t=me/0"
+}
+
+test "overlapping filters deliver once, at the higher QoS" {
+    let r = rig()
+    let a = join(mut r, "a")
+    let _ = sub(mut r, a, "t/#", 0)
+    let _ = sub(mut r, a, "t/1", 1)
+    pub_as(mut r, a, "t/1", "x", 1, false, 3)
+    assert story(heard(mut r, a), false)? == "t/1=x/1 #4"
+}
+
+test "unsubscribing stops the messages, cached topics included" {
+    let r = rig()
+    let a = join(mut r, "a")
+    let _ = sub(mut r, a, "t", 0)
+    pub_as(mut r, a, "t", "1", 0, false, 0)
+    say(mut r, a, b"\xa2\x05\x00\x04\x00\x01t")
+    pub_as(mut r, a, "t", "2", 0, false, 0)
+    assert story(heard(mut r, a), false)? == "t=1/0 #11"
+}
+
+test "a bad filter is refused without hanging up" {
+    let r = rig()
+    let a = join(mut r, "a")
+    assert sub(mut r, a, "a/#/b", 0) == [0x90, 3, 0, 9, 0x80]
+    assert !r.b.conns[a.to_u64()].closing
+}
+
+test "a slow subscriber loses QoS 0 messages instead of growing" {
+    let r = rig_with(Limits { max_pending: 1000, max_queued: 5, window: 2 })
+    let a = join(mut r, "a")
+    let q = join(mut r, "q")
+    let p = join(mut r, "p")
+    let _ = sub(mut r, a, "t", 0)
+    let _ = sub(mut r, q, "t", 1)
+    for i in 0..500 { pub_as(mut r, p, "t", "0123456789", 1, false, i.to_u16() + 1) }
+    assert r.b.conns[a.to_u64()].tx.len() < 1100
+    let s = r.b.conns[q.to_u64()].session.to_u64()
+    assert r.b.sessions[s].inflight.len() == 2 && r.b.sessions[s].queue.len() == 5
+    assert r.b.stats.dropped > 900
+}
+
+test "passwords" {
+    let key = std.crypto.SipKey.from_bytes(b"0123456789abcdef")
+    let r = Rig { b: Broker.new(key, Limits {}, [User { name: "u", password: "p" }], false, aorta.flow.Flows {}) }
+    for (user, password, code) in [("u", "p", 0u8), ("u", "x", 5), ("x", "p", 5), ("", "", 5)] {
+        let c = r.b.open(0)
+        let out = std.bytes.Bytes.new()
+        aorta.mqtt.push_connect(mut out, aorta.mqtt.Hello { client_id: "c", user: user.clone(), password: password.clone() })
+        say(mut r, c, out)
+        assert heard(mut r, c) == [0x20, 2, 0, code]
+        assert r.b.conns[c.to_u64()].closing == (code != 0)
+    }
+}
+
+test "MQTT 5: topic aliases, expiry and properties" {
+    let r = rig()
+    let (a, hello) = join_as(mut r, "a", true, 5)
+    assert hello[3] == 0 && hello[4] > 0
+    let _ = sub(mut r, a, "t", 0)
+    // Sets alias 1 to "t", with expiry 9 s and content type "j"; then uses the alias alone.
+    say(mut r, a, b"\x30\x11\x00\x01t\x0c\x02\x00\x00\x00\x09\x23\x00\x01\x03\x00\x01jX")
+    say(mut r, a, b"\x30\x07\x00\x00\x03\x23\x00\x01Y")
+    let h = heard(mut r, a)
+    assert story(h, true)? == "t=X/0 t=Y/0"
+    let p = aorta.mqtt.read_publish(h, aorta.mqtt.next_frame(h, 0, 1000)? ?? aorta.mqtt.Frame { head: 0, from: 0, to: 0 }, true)?
+    assert p.props.has_expiry && p.props.message_expiry == 9 && p.props.topic_alias == 0
+    // An alias above what the broker offered.
+    say(mut r, a, b"\x30\x07\x00\x00\x03\x23\x00\x63Y")
+    assert r.b.conns[a.to_u64()].closing
+}
+
+/// Whatever arrives, the broker neither traps nor leaks sessions.
+test "random packets never trap the broker" (seed: u64, mut t: std.Tape) {
+    let r = rig_with(Limits { max_queued: 3, window: 2, max_retained: 4 })
+    let ids: [str; 3] = ["a", "b", "c"]
+    let topics: [str; 4] = ["t", "t/1", "t/2/x", "u"]
+    let filters: [str; 5] = ["t", "t/#", "+/1", "#", "bad/#/x"]
+    let live: Vec<u32> = []
+    for _ in 0..80 {
+        r.now += t.pick(3000)
+        if live.is_empty() || t.pick(8) == 0 {
+            let (c, _) = join_as(mut r, ids[t.pick(3)], t.pick(2) == 0, 4 + t.pick(2).to_u8())
+            live.push(c)
+        }
+        let c = live[t.pick(live.len())]
+        let i = c.to_u64()
+        let out = std.bytes.Bytes.new()
+        let v5 = r.b.conns[i].v5
+        match t.pick(8) {
+            0 | 1 | 2 => {
+                let qos = t.pick(3).to_u8()
+                let id: u16 = if qos == 0 { 0 } else { (t.pick(5) + 1).to_u16() }
+                aorta.mqtt.push_publish(mut out, topics[t.pick(4)], "data", aorta.mqtt.Meta { qos, retain: t.pick(3) == 0, id }, "", v5)
+            }
+            3 => aorta.mqtt.push_subscribe(mut out, 1, filters[t.pick(5)], t.pick(3).to_u8(), v5)
+            4 => aorta.mqtt.push_ack(mut out, 4 + t.pick(4).to_u8(), (t.pick(5) + 1).to_u16(), 0, v5)
+            5 => { for _ in 0..t.pick(12) { out.push_byte(t.pick(256).to_u8()) } }
+            6 => { r.b.closed(c, r.now); live.retain { x => x != c } }
+            _ => r.b.tick(r.now)
+        }
+        if r.b.conns[i].live { say(mut r, c, out) }
+        for x in live {
+            if r.b.conns[x.to_u64()].tx.len() > 4000 { r.b.conns[x.to_u64()].tx.clear() }
+        }
+    }
+    for c in live { r.b.closed(c, r.now) }
+    r.b.tick(r.now + 90_000_000)
+    assert r.b.open_conns() == 0 && r.b.session_count() == 0 && r.b.subscriptions() == 0
+}
