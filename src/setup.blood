@@ -8,8 +8,8 @@ pub struct Plan {
     pub uplink_tls: Vec<Option<aorta.tls.Context>>
 }
 
-/// Without a file, aorta is a plain broker for this computer.
-priv const DEFAULT: str = "[mqtt]\nlisten = \"127.0.0.1:1883\"\n"
+/// Without a file, aorta is a broker with a dashboard, for this computer only.
+priv const DEFAULT: str = "[mqtt]\nlisten = \"127.0.0.1:1883\"\n[http]\nlisten = \"127.0.0.1:8080\"\n"
 
 /// With `checking`, nothing is written: certificates still to be made are left out.
 pub fn load(file: str, checking: bool) -> Plan needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, aorta.tls.Native, aorta.serial.Port, aorta.uacrypt.Native } fails { aorta.config.BadConfig, std.sys.IoError, std.Malformed } {
@@ -61,8 +61,8 @@ priv fn identity(move o: aorta.opcua.Config, dir: str, checking: bool) -> aorta.
             std.sys.Stdio.eprintln("aorta: made a certificate for OPC UA; servers that ask who may connect need $public")
         }
     }
-    o.key = std.sys.Fs.read(o.key_file)?
-    let pem = std.sys.Fs.read(o.cert_file)?
+    o.key = file("$who: key", o.key_file)?
+    let pem = file("$who: cert", o.cert_file)?
     o.cert = aorta.uacrypt.own(pem, o.key) catch {
         aorta.uacrypt.Bad {} => fail aorta.config.BadConfig { why: "$who: ${o.cert_file} is not a PEM certificate with an RSA key that goes with ${o.key_file}" }
     }
@@ -90,12 +90,17 @@ priv fn system_roots() -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { std.
     []
 }
 
+/// Reads a file that a setting names.
+priv fn file(setting: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { aorta.config.BadConfig } {
+    std.sys.Fs.read(path) catch { e => fail aorta.config.BadConfig { why: "$setting: cannot read $path: ${e.kind.message()}" } }
+}
+
 priv fn context(whose: str, f: aorta.config.Files, server: bool) -> aorta.tls.Context
     needs { std.sys.Fs, std.sys.Env, aorta.tls.Native } fails { aorta.config.BadConfig, std.sys.IoError }
 {
-    let cert: Vec<u8> = if f.cert.is_empty() { [] } else { std.sys.Fs.read(f.cert)? }
-    let key: Vec<u8> = if f.key.is_empty() { [] } else { std.sys.Fs.read(f.key)? }
-    let ca: Vec<u8> = if !f.ca.is_empty() { std.sys.Fs.read(f.ca)? } else if server { [] } else { system_roots()? }
+    let cert: Vec<u8> = if f.cert.is_empty() { [] } else { file("$whose: cert", f.cert)? }
+    let key: Vec<u8> = if f.key.is_empty() { [] } else { file("$whose: key", f.key)? }
+    let ca: Vec<u8> = if !f.ca.is_empty() { file("$whose: ${if server { "client_ca" } else { "ca" }}", f.ca)? } else if server { [] } else { system_roots()? }
     if server && !f.ca.is_empty() && ca.is_empty() { fail aorta.config.BadConfig { why: "$whose: ${f.ca} is empty" } }
     try { if server { aorta.tls.Context.server(cert, key, ca)? } else { aorta.tls.Context.client(cert, key, ca)? } } catch {
         aorta.tls.Refused { why } => fail aorta.config.BadConfig { why: "$whose: $why" }

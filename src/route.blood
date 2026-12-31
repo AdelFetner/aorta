@@ -135,6 +135,8 @@ pub struct Reading {
     pub body: std.bytes.Bytes
     /// When it was taken, in milliseconds since 1970.
     pub ts: u64 = 0
+    /// Readings that had none of the route's fields.
+    pub blank: u64 = 0
     /// The chosen fields, as they appear in `body`.
     priv vals: std.bytes.Bytes
 }
@@ -252,7 +254,10 @@ priv fn one(r: Route, topic: [u8], c: std.json.Cursor, len: u64, wall_ms: u64, m
         }
     }
     if len != 0 && walk.offset() != len { fail NotJson {} }
-    if w.vals.is_empty() { return }
+    if w.vals.is_empty() {
+        if !r.fields.is_empty() { w.blank += 1 }
+        return
+    }
     finish(r, topic, ts, mut w, each)
 }
 

@@ -327,7 +327,7 @@ test "HTTP: a redirect is not a delivery, and waiting means not even connecting"
     provide { std.sys.MemFs } {
         let u = up_with(Config { name: "c", proto: .Http })?
         add(mut u, "", "", "x")
-        for (code, kept) in [("302 Found", true), ("404 Not Found", true), ("503 Busy\r\nRetry-After: 60", true), ("400 Bad Request", false)] {
+        for (code, kept) in [("302 Found", true), ("404 Not Found", true), ("503 Busy\r\nRetry-After: 60", true), ("400 Bad Request", true)] {
             u.hold_until = 0
             u.fill(0)
             answer(mut u, "HTTP/1.1 $code\r\nContent-Length: 0\r\n\r\n")?
@@ -338,6 +338,44 @@ test "HTTP: a redirect is not a delivery, and waiting means not even connecting"
                 u.connected(60_002, false)
             }
         }
-        assert u.rejected == 1
+        assert u.rejected == 0
+    }
+}
+
+test "HTTP: a server that refuses everything costs nothing, and says why" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", proto: .Http, batch: 100 })?
+        for i in 0..50 { add(mut u, "", "d", "$i") }
+        for n in 0..60 {
+            u.hold_until = 0
+            u.fill(0)
+            assert !u.tx.is_empty()
+            answer(mut u, "HTTP/1.1 400 Bad Request\r\nContent-Length: 14\r\n\r\nbad precision\n")?
+        }
+        assert u.log.pending() == 50 && u.rejected == 0
+        assert u.error == "the server refuses every reading with 400, so they wait here: bad precision"
+        // Someone fixes the server. Everything arrives.
+        for _ in 0..60 {
+            u.hold_until = 0
+            u.fill(0)
+            if u.tx.is_empty() { break }
+            answer(mut u, "HTTP/1.1 204 No Content\r\n\r\n")?
+        }
+        assert u.log.pending() == 0 && u.delivered == 50 && u.error.is_empty()
+    }
+}
+
+test "HTTP: bad readings in a row at the start do not block the good ones" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", proto: .Http, batch: 100 })?
+        for i in 0..40 { add(mut u, "", "d", if i < 5 { "\"bad\"" } else { "$i" }) }
+        for _ in 0..80 {
+            u.hold_until = 0
+            u.fill(0)
+            if u.tx.is_empty() { break }
+            let bad = u.tx.to_str()?.contains("bad")
+            answer(mut u, if bad { "HTTP/1.1 422 No\r\nContent-Length: 0\r\n\r\n" } else { "HTTP/1.1 204 No Content\r\n\r\n" })?
+        }
+        assert u.log.pending() == 0 && u.rejected == 5 && u.delivered == 35
     }
 }

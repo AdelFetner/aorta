@@ -1,7 +1,7 @@
 /// The `aorta` command: reads the configuration, opens the queues and runs the event loop.
 namespace aorta
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.0-alpha.1"
 
 priv const USAGE: str = """
     aorta - an IoT gateway

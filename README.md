@@ -1,8 +1,10 @@
 # aorta
 
-**Your IoT gateway has clogged arteries.**
+**An IoT gateway in one small program.** It takes readings from your devices over MQTT, Modbus, OPC UA, Sparkplug B, CoAP or HTTP, reshapes them, and gets them to your cloud, also after the internet was down for a day. One 5 MB file, one configuration file, a few megabytes of RAM.
 
-aorta takes readings from your devices over MQTT, Modbus, OPC UA, CoAP or HTTP, reshapes them, and gets them to your cloud. It is one 5 MB program, one config file, and a few megabytes of RAM. Written in [Blood](https://github.com/anomalyco/blood).
+If your current gateway has clogged arteries, this is the bypass. Written in [Blood](https://github.com/anomalyco/blood), of course.
+
+> **Status: alpha.** Tested hard, but young, and written in a young language. Settings may still change between versions. See the [changelog](CHANGELOG.md).
 
 ```
   MQTT devices ──┐                               ┌──▶ any MQTT broker, ThingsBoard
@@ -15,100 +17,103 @@ aorta takes readings from your devices over MQTT, Modbus, OPC UA, CoAP or HTTP, 
 
 ![The dashboard: messages a second, the state of each cloud, and the latest reading of every topic](docs/dashboard.png)
 
-That page is inside the program. See it with a simulated factory, on your own computer: `python3 examples/demo.py`.
-
-## How fast
-
-One job for everyone: 50 devices publish JSON over MQTT, the gateway parses it, picks four fields, wraps them in a new object and publishes that to a cloud.
-
-| | Keeps up with | p99 latency at 10,000/s | CPU per reading | RAM |
-|---|---:|---:|---:|---:|
-| **aorta** | **800,000/s or more** | **0.5 ms** | **0.9 µs** | **9 MB** |
-| Telegraf 1.41.0 | 50,000/s | 102 ms ¹ | 35 µs | 359 MB |
-| Node-RED 5.0.12 | 40,000/s | 24 ms | 32 µs | 179 MB |
-| eKuiper 2.4.5 | 40,000/s | 2.5 ms | 45 µs | 66 MB |
-| ThingsBoard IoT Gateway 3.8.7 | 4,000/s | could not get there | 228 µs | 74 MB |
-
-CPU and RAM are at the highest rate each one keeps up with. 800,000/s is where the load generator topped out, not aorta.
-
-¹ Telegraf collects readings and flushes them every 100 ms, as configured here.
-
-**What this does and does not say.** Four cores of a 2.1 GHz Xeon in a cloud VM: two for the gateway, two for the load. aorta uses one. Steps lasted 4 seconds at QoS 0. aorta has its own broker; the others need one, so mosquitto ran in front of them and counts in their CPU and RAM. If you have 200 sensors reporting once a minute, every row in that table is fast enough, and what you would notice is the RAM. Run it yourself: [bench/](bench/).
-
 ## Try it
+
+On Linux, x86-64 or 64-bit ARM (a Raspberry Pi 3 or newer):
+
+```sh
+curl -fsSL https://github.com/AdelFetner/aorta/releases/latest/download/install.sh | sh
+aorta
+```
+
+That is a broker with a dashboard, for this computer only. Open <http://127.0.0.1:8080> and send it something:
+
+```sh
+mosquitto_pub -t devices/pump/telemetry -m '{"temperature": 21.5, "gps": {"lat": -32.9}}'
+```
+
+To make it a gateway, save this as `aorta.toml` and run `aorta aorta.toml`. It sends to a public test broker, so do not send it secrets:
+
+```toml
+[mqtt]
+listen = "127.0.0.1:1883"      # "0.0.0.0:1883" to let devices in
+
+[http]
+listen = "127.0.0.1:8080"      # the dashboard; POST readings here too
+
+[spool]
+dir = "queue"                  # keep readings here while the cloud is away
+
+[[uplink]]
+name = "cloud"
+url = "mqtt://test.mosquitto.org"
+
+[[route]]
+from = "devices/+/telemetry"   # what to take
+to = "cloud"                   # where to send it
+topic = "aorta-demo/{device}"  # what to call it there
+fields = ["temperature", "gps.lat as latitude"]
+```
+
+What the pump sent above now arrives in the cloud on `aorta-demo/pump` as:
+
+```json
+{"device":"pump","ts":1767225600000,"values":{"temperature":21.5,"latitude":-32.9}}
+```
+
+`aorta --check aorta.toml` tells you what is wrong with a file without starting anything. There are setups for AWS, Azure, ThingsBoard, InfluxDB and webhooks in [examples/](examples/), and every setting is in [docs/config.md](docs/config.md).
+
+<details>
+<summary>As a service</summary>
+
+The same installer, as root, sets up a systemd service that runs as a user of its own and can write to `/var/lib/aorta` and nowhere else:
+
+```sh
+curl -fsSL https://github.com/AdelFetner/aorta/releases/latest/download/install.sh | sudo sh
+```
+
+Its configuration is `/etc/aorta/aorta.toml`; apply changes with `sudo systemctl reload aorta`. Secrets for `${NAMES}` go in `/etc/aorta/env` as `NAME=value`, and need a restart. aorta needs glibc 2.34 or newer: Debian 12, Ubuntu 22.04, Raspberry Pi OS Bookworm.
+
+</details>
+
+<details>
+<summary>In Docker</summary>
+
+There is no published image yet. From a clone, with the archives of a release in `dist/`:
+
+```sh
+gh release download --repo AdelFetner/aorta --dir dist   # or: packaging/build.sh
+docker build -f packaging/Dockerfile -t aorta .
+docker run -p 1883:1883 -p 127.0.0.1:8080:8080 -v aorta:/data aorta
+```
+
+For your own configuration, start from [examples/docker.toml](examples/docker.toml) and add `-v ./aorta.toml:/etc/aorta/aorta.toml`, with `-e NAME=value` for secrets. Inside a container aorta has to listen on `0.0.0.0` and keep its queue in `/data`, and the file has to be readable by everyone, since aorta does not run as root.
+
+</details>
+
+<details>
+<summary>From source</summary>
 
 You need [Blood 0.0.28](https://github.com/anomalyco/blood#get-started) and Clang 16 or newer.
 
 ```sh
 git clone https://github.com/AdelFetner/aorta && cd aorta
 blood build aorta.main -o aorta
-./aorta
-```
-
-<details>
-<summary>As a service, in Docker, or on a Raspberry Pi</summary>
-
-`packaging/build.sh` makes the same files a release has, for x86-64 and for 64-bit ARM from a Raspberry Pi 3 up. Copy `dist/` to the machine, and:
-
-```sh
-sudo AORTA_FROM=dist sh dist/install.sh     # a systemd service, configured in /etc/aorta/aorta.toml
-```
-
-It needs glibc 2.34 or newer: Debian 12, Ubuntu 22.04, Raspberry Pi OS Bookworm. The service runs as a user of its own that can write to `/var/lib/aorta` and nowhere else. After changing the configuration, `sudo systemctl reload aorta`.
-
-For Docker, there is an image without so much as a shell in it, which idles at 1.2 MB of RAM:
-
-```sh
-docker build -f packaging/Dockerfile -t aorta .
-docker run -p 1883:1883 -p 127.0.0.1:8080:8080 -v aorta:/data -v ./aorta.toml:/etc/aorta/aorta.toml aorta
+python3 examples/demo.py       # a simulated factory; open http://127.0.0.1:8080
 ```
 
 </details>
 
-With no config file, that is an MQTT broker on `127.0.0.1:1883`. To make it a gateway, save this as `aorta.toml` and run `./aorta aorta.toml`:
-
-```toml
-[mqtt]
-listen = "0.0.0.0:1883"
-
-[http]
-listen = "127.0.0.1:8080"      # the dashboard; POST readings here too
-
-[spool]
-dir = "/var/lib/aorta"         # keep readings here while the cloud is away
-
-[[uplink]]
-name = "cloud"
-url = "mqtt://broker.example.com"
-user = "me"
-password = "${CLOUD_PASSWORD}" # from the environment
-
-[[route]]
-from = "devices/+/telemetry"   # what to take
-to = "cloud"                   # where to send it
-topic = "site-1/{device}"      # what to call it there
-fields = ["temperature", "gps.lat as latitude"]
-```
-
-A device that publishes `{"temperature": 21.5, "gps": {"lat": -32.9}, "debug": 7}` to `devices/pump/telemetry` becomes this on `site-1/pump`:
-
-```json
-{"device":"pump","ts":1767225600000,"values":{"temperature":21.5,"latitude":-32.9}}
-```
-
-`aorta --check aorta.toml` tells you what is wrong with a config file, by name, without starting anything. More setups are in [examples/](examples/), and every setting is in [docs/config.md](docs/config.md).
-
 ## What you can count on
 
 - **Nothing acknowledged gets lost.** With `[spool]`, a reading is on disk before its device hears that it arrived. If the disk fails, aorta goes on from memory and says so. The tests kill the process with `kill -9` four times under load and count.
-- **You do not pay for noise.** With `on_change` or `deadband = 0.5`, a route sends a reading only when something moved, and once in a while to show that the device lives.
 - **The cloud can go away.** Readings queue up on disk, in order, up to the size you set. When it is back they go out in batches.
-- **One bad reading does not block the rest.** If a cloud refuses a batch, aorta halves it until the culprit stands alone, leaves that one out and says so. An answer that is not about the reading, such as a login that expired, never costs one.
+- **One bad reading does not block the rest.** If a cloud refuses a batch, aorta halves it until the culprit stands alone, leaves that one out and says so. If the cloud refuses everything, the readings wait, and the log says what the cloud said.
+- **You do not pay for noise.** With `on_change` or `deadband = 0.5`, a route sends a reading only when something moved, and once in a while to show that the device is still alive.
 - **Memory has a ceiling.** Every queue has a limit. Slow subscribers lose QoS 0 messages before they cost you the gateway, and a client that sends without reading its answers has to wait.
-- **TLS is real TLS.** 1.2 and 1.3 through [AWS-LC](https://github.com/aws/aws-lc), with client certificates both ways. Certificates are always checked, and there is no switch to turn that off.
-- **A stolen login reaches only its own topics**, if you write rules such as `publish = ["devices/{client}/#"]`. Passwords can be stored as hashes.
+- **Encryption is checked, always.** TLS 1.2 and 1.3 through [AWS-LC](https://github.com/aws/aws-lc), with client certificates both ways. There is no switch to accept a bad certificate.
+- **A stolen login reaches only its own topics**, if each device has one and you write `publish = ["devices/{user}/#"]`. Passwords can be stored as hashes.
 - **Changes do not need a restart.** `SIGHUP` applies new routes, uplinks, users and certificates while everyone stays connected. If the new file has a mistake, the old one keeps running.
-- **A typo is an error.** An unknown setting stops the start and tells you which ones exist.
 
 ## What it speaks
 
@@ -127,13 +132,31 @@ A device that publishes `{"temperature": 21.5, "gps": {"lat": -32.9}, "debug": 7
 | HTTP and HTTPS | Batched POST, retries, `Retry-After` |
 | Formats | JSON, ThingsBoard, InfluxDB line protocol, or the payload untouched |
 
-### Does it follow the standard?
+In the Eclipse Paho interoperability suite, aorta passes 10 of 10 tests for MQTT 3.1.1 and 26 of 27 for MQTT 5. In the last one it answers "not authorized" where the suite wants "unspecified error"; the standard allows both.
 
-The Eclipse Paho interoperability suite is the usual judge. aorta passes 10 of 10 tests for MQTT 3.1.1 and 26 of 27 for MQTT 5. The last one wants a refused subscription to answer "unspecified error" (`0x80`), and aorta answers "not authorized" (`0x87`), which the standard also allows and which says more.
+## How fast
 
-## Not yet
+One job for everyone: 50 devices publish JSON over MQTT, the gateway parses it, picks four fields, wraps them in a new object and publishes that to a cloud.
 
-- Blood is a pre-alpha language, so this is young software on young tools. The tests are thorough, but nobody has run it for a year.
+| | Keeps up with | p99 latency at 10,000/s | CPU per reading | RAM |
+|---|---:|---:|---:|---:|
+| **aorta** | **800,000/s** ¹ | **0.5 ms** | **0.9 µs** | **9 MB** |
+| Telegraf 1.41.0 | 50,000/s | 102 ms ² | 35 µs | 359 MB |
+| Node-RED 5.0.12 | 40,000/s | 24 ms | 32 µs | 179 MB |
+| eKuiper 2.4.5 | 40,000/s | 2.5 ms | 45 µs | 66 MB |
+| ThingsBoard IoT Gateway 3.8.7 | 4,000/s | could not get there | 228 µs | 74 MB |
+
+¹ Where the load generator stopped, not aorta. ² Telegraf flushes every 100 ms, as configured here.
+
+"Keeps up" means that at least 90% of the offered rate comes out during the run, and less than 1% is lost. CPU and RAM are at the highest rate each one keeps up with. Four cores of a 2.1 GHz Xeon in a cloud VM, two for the gateway and two for the load; aorta uses one. QoS 0, four seconds per step. The others need a broker, so mosquitto ran in front of them and counts in their numbers. How to repeat it: [bench/](bench/).
+
+With 200 sensors that report once a minute, every row in that table is fast enough, and what you would notice is the RAM.
+
+## When not to use it
+
+- You need drag-and-drop flows or your own scripts in the middle: that is what Node-RED is for.
+- You need BACnet, SNMP, CAN or Bluetooth. aorta does not speak those.
+- You need something that has run in a thousand factories. This has not yet.
 
 ## How it is built
 

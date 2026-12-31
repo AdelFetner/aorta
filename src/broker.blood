@@ -247,9 +247,12 @@ pub struct Broker {
     priv groups: Vec<Group> = []
     priv free_groups: Vec<u32> = []
     priv group_ids: std.SecureMap<Vec<u8>, u32>
-    /// Empty, and free of cost, while nobody watches.
+    /// The last message of each topic, for the dashboard.
     pub latest: std.SecureMap<Vec<u8>, Latest>
     priv watch_until: u64 = 0
+    /// How many messages to note this second though nobody watches, so that whoever opens the page
+    /// finds something on it.
+    priv spare_notes: u64 = 0
     priv ids: std.bytes.Bytes
     priv free_conns: Vec<u32>
     priv sessions: Vec<Session>
@@ -482,7 +485,9 @@ priv fn blank_session() -> Session { Session { queue: std.VecDeque.new() } }
 /// Moves deadlines along: silent clients, expired sessions and delayed wills. Call it every second
 /// or so.
 pub fn Broker.tick(mut b: Broker, now: u64) {
-    if now >= b.watch_until && b.latest.len() > 0 { b.latest.clear() }
+    b.spare_notes = 200
+    // Topics that nobody uses any more make room for others.
+    if now >= b.watch_until && b.latest.len() >= WATCH_TOPICS { b.latest.clear() }
     for i in 0..b.conns.len() {
         if !b.conns[i].live || b.conns[i].closing { continue }
         // Waiting for its password to be checked is not its fault.
@@ -677,6 +682,9 @@ pub fn Broker.admits(b: Broker, user: Option<[u8]>, password: [u8]) -> Login {
     if b.users.is_empty() { return if b.anonymous { .Good } else { .Bad } }
     check(b, u, password).0
 }
+
+/// Whether anyone at all may publish anything.
+pub fn Broker.is_open(b: Broker) -> bool { b.anonymous && b.strangers.publish is .None }
 
 /// Whether clients without a login are welcome.
 pub fn Broker.takes_strangers(b: Broker) -> bool { b.anonymous }
@@ -1088,7 +1096,8 @@ pub fn Broker.relay(mut b: Broker, topic: [u8], payload: [u8], old: bool, now: u
 
 priv fn publish(mut b: Broker, topic: [u8], payload: [u8], props: [u8], how: Pub, now: u64) {
     let translated = b.flows.translate(topic, payload)
-    if now < b.watch_until {
+    if now < b.watch_until || b.spare_notes > 0 {
+        b.spare_notes = b.spare_notes.saturating_sub(1)
         if translated && b.flows.translation().len() > 0 { let text = b.flows.translation().to_vec(); note(mut b, topic, text, now) } else { note(mut b, topic, payload, now) }
     }
     if how.retain {

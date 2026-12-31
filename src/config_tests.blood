@@ -37,20 +37,23 @@ test "secrets come from the environment" {
 test "mistakes are named" {
     provide { std.sys.Env.Test, aorta.serial.Port } {
         let up = "[[uplink]]\nname=\"c\"\nurl=\"mqtt://h\"\n"
-        let cases: [(str, str); 21] = [
+        let cases: [(str, str); 24] = [
             ("[[modbus]]\nname=\"m\"\naddress=\"h\"", "nothing to read")
             ("[[modbus]]\nname=\"m\"\nserial=\"/dev/x\"\nbaud=1", "baud must be")
             ("[[modbus]]\nname=\"m\"\naddress=\"h\"\nbaud=9600", "baud only makes sense")
             ("[[modbus]]\nname=\"m\"\naddress=\"h\"\ntopic=\"a/{x}\"", "only placeholder")
             ("[[modbus]]\nname=\"m\"\naddress=\"h\"\n[[modbus.read]]\nname=\"r\"\naddress=1\ntable=\"input\"\nwrite=true", "can be written")
             ("[[uplink]]\nname=\"u\"\nurl=\"mqtt://h\"\n[[route]]\nfrom=\"a\"\nto=\"u\"\nmax_interval_ms=5", "needs on_change")
+            ("[mqqt]\nlisten = \"off\"", "unknown section \"mqqt\"")
+            ("[[modbus]]\nname=\"m\"\naddress=\"h\"\n[[modbus.read]]\nname=\"r\"\naddress=70000", "[[modbus.read]] number 1 of m")
+            ("[[uplink]]\nname=\"u\"\nurl=\"http://h/w?precision=ms&x=1\"\nformat=\"influx\"", "precision=ns, not precision=ms")
             ("[mqtt]\nlisten = 5", "listen must be a string")
             ("[mqtt]\nlisten = \"nowhere\"", "not \"nowhere\"")
             ("[mqtt]\nlisten = ", "line 2")
             ("[mqtt]\nlisen = \"x\"", "unknown setting \"lisen\"")
-            ("[mqttt]", "unknown setting \"mqttt\"")
+            ("[mqttt]", "unknown section \"mqttt\"")
             ("[mqtt]\nanonymous = false", "nobody could connect")
-            ("[uplink]\nname=\"c\"", "write [[uplink]]")
+            ("[uplink]\nname=\"c\"", "as in [[uplink]]")
             ("[[uplink]]\nname=\"c\"", "url is missing")
             ("[[uplink]]\nname=\"../c\"\nurl=\"mqtt://h\"", "name may only")
             ("[[uplink]]\nname=\"c\"\nurl=\"ftp://h\"", "must start with")

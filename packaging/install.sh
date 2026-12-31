@@ -44,9 +44,9 @@ fi
 
 install -m 755 "$new/aorta" /usr/local/bin/aorta
 say "installed $(/usr/local/bin/aorta --version | cut -d' ' -f2) in /usr/local/bin"
-[ -d /run/systemd/system ] || exit 0
+[ -d /run/systemd/system ] || { say "there is no systemd here, so start it yourself: aorta /path/to/aorta.toml"; exit 0; }
 id aorta >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin aorta
-mkdir -p /etc/aorta
+install -d -m 755 /etc/aorta
 if [ ! -e /etc/aorta/aorta.toml ]; then
     cat > /etc/aorta/aorta.toml <<'TOML'
 # Everything that can go here: https://github.com/AdelFetner/aorta/blob/main/docs/config.md

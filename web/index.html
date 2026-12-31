@@ -17,7 +17,8 @@ h1{font-size:26px;line-height:1;margin:0;font-weight:700;letter-spacing:-.02em}
 .heart{width:26px;height:26px;fill:#fff;transform-origin:center}
 .beat .heart{animation:beat .5s ease-out}
 @keyframes beat{30%{transform:scale(1.22)}}
-.state{margin-left:auto;font-weight:600;display:flex;gap:8px;align-items:center}
+.state{margin-left:auto;font-weight:600;border-radius:99px;padding:5px 0}
+.bad{background:#1b0b0d}.bad .state{background:#fff;color:#1b0b0d;padding:7px 16px;font-size:18px}
 .figures{display:grid;grid-template-columns:minmax(max-content,1.7fr) repeat(3,minmax(0,1fr));gap:8px 28px;margin:26px 0 6px}
 .figures div:first-child b{font-size:clamp(44px,8vw,84px)}
 .figures{align-items:end}
@@ -47,16 +48,17 @@ th{text-align:left;font-size:14px;font-weight:600;color:var(--soft);padding:6px 
 td{padding:9px 10px 9px 0;border-bottom:1px solid var(--line);vertical-align:middle}
 th:nth-child(1){width:30%}th:nth-child(3){width:150px}th:nth-child(4),th:nth-child(5){width:92px;text-align:right;padding-right:0}
 td:nth-child(4),td:nth-child(5){text-align:right;padding-right:0;color:var(--soft)}
-td:first-child{font-weight:600;overflow-wrap:anywhere}
+td:first-child{font-weight:600;overflow-wrap:break-word}
 td .kv{display:flex;flex-wrap:wrap;gap:2px 16px}
 td .kv i{font-style:normal;color:var(--soft);margin-right:5px}
 td .raw{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}
 td svg{display:block;width:130px;height:30px}
+td small{color:var(--soft);font-size:13px;line-height:1.2;display:block}
 .none{background:var(--fill);border-radius:10px;padding:22px;color:var(--soft)}
 .none code{color:var(--ink);overflow-wrap:anywhere}
 .small{display:flex;flex-wrap:wrap;gap:6px 26px;color:var(--soft);font-size:14px;margin:0}
 .small b{color:var(--ink);font-weight:600}
-@media(max-width:760px){.figures{grid-template-columns:repeat(3,minmax(0,1fr));align-items:start;gap:14px 16px}.figures div:first-child{grid-column:1/-1}.figures span{font-size:14px;line-height:1.3;display:block;margin-top:4px}
+@media(max-width:760px){input{width:100%}.state{margin-left:0;width:100%;text-align:center}.state:not(.bad *){text-align:left}#pulse{height:120px}.figures{grid-template-columns:repeat(3,minmax(0,1fr));align-items:start;gap:14px 16px}.figures div:first-child{grid-column:1/-1}.figures span{font-size:14px;line-height:1.3;display:block;margin-top:4px}
 th:nth-child(3),td:nth-child(3),th:nth-child(4),td:nth-child(4){display:none}th:nth-child(1){width:42%}th:nth-child(5){width:56px}}
 @media(prefers-reduced-motion:reduce){.beat .heart{animation:none}}
 </style>
@@ -129,9 +131,9 @@ function facts(list) {
 
 function card(name, up, idle, where, error, list) {
   const a = el('article'), h = el('h3')
-  h.append(el('span', name), el('span', up ? '✓ Connected' : idle ? 'Idle' : '✕ Down', up || idle ? 'tag' : 'tag bad'))
+  h.append(el('span', name), el('span', up && error ? '✕ Trouble' : up ? '✓ Connected' : idle && !error ? 'Idle' : '✕ Down', error || (!up && !idle) ? 'tag bad' : 'tag'))
   a.append(h, el('p', where))
-  if (!up && !idle && error) a.append(el('p', error, 'why'))
+  if (error) a.append(el('p', error, 'why'))
   a.append(facts(list))
   return a
 }
@@ -146,6 +148,7 @@ function sparkline(values) {
   return s
 }
 
+const alarm = on => { $('hero').classList.toggle('bad', on); document.title = (on ? '✕ ' : '') + 'aorta' }
 const read = text => { try { return JSON.parse(text) } catch { return text } }
 const timely = (k, v) => /^(ts|time|timestamp|seq|sent_ns|id)$/i.test(k) || v > 1e11
 
@@ -160,22 +163,29 @@ function value(v) {
   return el('span', typeof v === 'object' ? JSON.stringify(v) : String(v), 'raw')
 }
 
+// Long topics break after a slash, not in the middle of a word.
+function topic(name) {
+  const td = el('td')
+  name.split(/(?<=\/)/).forEach(part => td.append(part, el('wbr')))
+  return td
+}
+
 function drawTopics() {
   const box = $('topics'), want = $('find').value.trim().toLowerCase()
   const list = live.topics.filter(t => t.topic.toLowerCase().includes(want)).sort((a, b) => a.topic < b.topic ? -1 : 1)
   if (!list.length) {
     const none = el('div', undefined, 'none')
     if (live.topics.length) none.textContent = 'No topic matches that filter.'
-    else none.append('Nothing has arrived since you opened this page. Try ', el('code', `mosquitto_pub -h ${location.hostname} -t devices/test/telemetry -m '{"temperature": 21.5}'`))
+    else none.append('Nothing has arrived yet. Try ', el('code', `mosquitto_pub -h ${location.hostname} -t devices/test/telemetry -m '{"temperature": 21.5}'`))
     return box.replaceChildren(none)
   }
   const table = el('table'), head = el('tr'), body = el('tbody'), thead = el('thead')
   for (const h of ['Topic', 'Latest', 'Trend', 'Per second', 'Age']) head.append(el('th', h))
   thead.append(head)
   for (const t of list.slice(0, 200)) {
-    const tr = el('tr'), h = history.get(t.topic), cells = [el('td', t.topic), el('td'), el('td'), el('td', rate(h.rate)), el('td', span(t.age_ms / 1000))]
+    const tr = el('tr'), h = history.get(t.topic), cells = [topic(t.topic), el('td'), el('td'), el('td', rate(h.rate)), el('td', span(t.age_ms / 1000))]
     cells[1].append(value(read(t.payload)))
-    cells[2].append(sparkline(h.values))
+    cells[2].append(sparkline(h.values), el('small', h.values.length > 1 ? h.field : ''))
     tr.append(...cells); body.append(tr)
   }
   table.append(thead, body)
@@ -197,8 +207,9 @@ function update(now) {
   $('f-dev').textContent = num(c.connections)
   if (received > 0) { const h = $('hero'); h.classList.remove('beat'); void h.offsetWidth; h.classList.add('beat') }
 
-  const down = [...live.uplinks.filter(u => !u.up && !u.idle), ...live.machines.filter(m => !m.up)]
-  $('state').textContent = down.length ? `✕ ${down.map(d => d.name).join(', ')} down` : '✓ All good'
+  const down = [...live.uplinks.filter(u => (!u.up && !u.idle) || u.error), ...live.machines.filter(m => !m.up)]
+  $('state').textContent = down.length ? `✕ ${down.map(d => d.name).join(', ')} ${down.every(d => !d.up) ? 'down' : 'in trouble'}` : '✓ All good'
+  alarm(down.length > 0)
   const cards = live.uplinks.map(u => card(u.name, u.up, u.idle, `${u.to}, ${u.format}`, u.error, [
     ['Readings a second', rate(per(u.delivered, last?.ups[u.name]?.delivered ?? u.delivered))], ['Waiting', num(u.pending)],
     ['Delivered', num(u.delivered)], ['On disk or in memory', size(u.pending_bytes)],
@@ -213,7 +224,8 @@ function update(now) {
     const h = history.get(t.topic) ?? { values: [], count: t.count, rate: 0 }, v = read(t.payload)
     h.rate = per(t.count, h.count)
     if (t.count !== h.count || !h.values.length) {
-      const n = typeof v === 'number' ? v : v && typeof v === 'object' ? Object.entries(v).find(([k, x]) => typeof x === 'number' && !timely(k, x))?.[1] : undefined
+      const [field, n] = typeof v === 'number' ? ['', v] : v && typeof v === 'object' ? Object.entries(v).find(([k, x]) => typeof x === 'number' && !timely(k, x)) ?? [] : []
+      if (field !== h.field) { h.field = field; h.values.length = 0 }
       if (n !== undefined) { h.values.push(n); if (h.values.length > 60) h.values.shift() }
     }
     h.count = t.count
@@ -223,7 +235,7 @@ function update(now) {
   drawTopics()
 
   const small = [['Version', live.version], ['Up for', span(live.uptime_s)], ['Sessions', num(c.sessions)], ['Subscriptions', num(c.subscriptions)], ['Retained', num(c.retained)], ['Received', num(c.received)],
-    ['Dropped for slow clients', num(c.dropped)], ['Unreadable payloads', num(c.unreadable)], ['Not sent, nothing new', num(c.unchanged)], ['Refused by rules', num(c.denied)]]
+    ['Dropped for slow clients', num(c.dropped)], ['Unreadable payloads', num(c.unreadable)], ['Not sent, nothing new', num(c.unchanged)], ['Without the fields a route wants', num(c.blank)], ['Refused by rules', num(c.denied)]]
   $('small').replaceChildren(...small.map(([k, v]) => { const s = el('span', k + ' '); s.append(el('b', v)); return s }))
   last = { at: now, c, out: total('delivered'), ups: Object.fromEntries(live.uplinks.map(u => [u.name, u])) }
 }
@@ -237,6 +249,7 @@ async function tick() {
       update(Date.now())
     } catch (e) {
       $('state').textContent = '✕ ' + (e instanceof TypeError ? 'aorta does not answer' : e.message)
+      alarm(true)
       last = null
     }
     drawPulse()

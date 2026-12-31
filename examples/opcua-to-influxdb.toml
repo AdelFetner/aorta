@@ -14,7 +14,7 @@ node = "ns=2;i=1002"
 
 [[uplink]]
 name = "influx"
-url = "https://influx.example.com/api/v2/write?org=plant&bucket=machines&precision=ms"
+url = "https://influx.example.com/api/v2/write?org=plant&bucket=machines&precision=ns"
 format = "influx"
 headers = ["Authorization: Token ${INFLUX_TOKEN}"]
 

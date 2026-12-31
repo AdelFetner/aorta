@@ -13,8 +13,10 @@ pub fn health(w: aorta.server.World) -> str {
     for u in w.b.flows.uplinks {
         // An idle HTTP uplink has no connection and needs none.
         let up = is_up(u.state) || (u.cfg.proto is .Http && u.error.is_empty())
-        if !up || !u.log.trouble.is_empty() { all = false }
+        if !up || !u.error.is_empty() || !u.log.trouble.is_empty() { all = false }
         item(mut out, mut first, u.cfg.name, up, u.error)
+        out.push_bytes(",\"rejected\":")
+        out.push_u64(u.rejected)
         if !u.log.trouble.is_empty() {
             out.push_bytes(",\"disk\":")
             aorta.route.push_json_text(u.log.trouble, mut out)
@@ -40,7 +42,7 @@ priv fn item(mut out: std.bytes.Bytes, mut first: bool, name: str, up: bool, err
     out.push_bytes("{\"name\":")
     aorta.route.push_json_text(name, mut out)
     out.push_bytes(if up { ",\"up\":true" } else { ",\"up\":false" })
-    if !up && !error.is_empty() {
+    if !error.is_empty() {
         out.push_bytes(",\"error\":")
         aorta.route.push_json_text(error, mut out)
     }
@@ -76,6 +78,7 @@ pub fn metrics(w: aorta.server.World, now: u64) -> str {
     plain(mut out, "denied_total", "counter", "Publishes and subscriptions the access rules refused.", s.denied)
     plain(mut out, "readings_total", "counter", "Readings queued for uplinks.", f.readings)
     plain(mut out, "unchanged_total", "counter", "Readings not sent because they said nothing new.", f.unchanged)
+    plain(mut out, "without_fields_total", "counter", "Readings that had none of the fields their route asks for.", f.blank)
     plain(mut out, "unreadable_total", "counter", "Payloads a route could not understand.", f.unreadable)
     plain(mut out, "http_requests_total", "counter", "HTTP requests.", w.http.requests)
     plain(mut out, "coap_messages_total", "counter", "CoAP datagrams.", w.coap_messages)
@@ -158,9 +161,9 @@ pub fn live(w: aorta.server.World, now: u64) -> str {
     out.push_byte(']')
     out.push_bytes(",\"counters\":{\"received\":")
     out.push_u64(s.received)
-    let counters: [(str, u64); 11] = [
+    let counters: [(str, u64); 12] = [
         ("received_bytes", s.received_bytes), ("delivered", s.delivered), ("dropped", s.dropped), ("denied", s.denied)
-        ("unreadable", w.b.flows.unreadable), ("unchanged", w.b.flows.unchanged), ("readings", w.b.flows.readings), ("connections", w.b.open_conns())
+        ("unreadable", w.b.flows.unreadable), ("unchanged", w.b.flows.unchanged), ("blank", w.b.flows.blank), ("readings", w.b.flows.readings), ("connections", w.b.open_conns())
         ("sessions", w.b.session_count()), ("subscriptions", w.b.subscriptions()), ("retained", w.b.retained_count())
     ]
     for (name, v) in counters { number(mut out, name, v) }
