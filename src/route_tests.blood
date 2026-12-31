@@ -1,0 +1,112 @@
+namespace aorta.route
+
+priv fn route(format: Format, topic: str, device: str, fields: [str]) -> Route fails { BadTemplate } {
+    Route { format, topic: Template.parse(topic)?, device: Template.parse(device)?, fields: [Field.parse(f) for f in fields] }
+}
+
+/// Every reading as `topic|device|body`, joined by spaces, or `!` when the payload is refused.
+priv fn run(r: Route, topic: str, payload: [u8]) -> str {
+    let w = Reading.new()
+    let out = std.bytes.Bytes.new()
+    let res = try r.apply(topic, payload, 1_700_000_000_000, mut w) { x =>
+        if !out.is_empty() { out.push_byte(' ') }
+        out.push_bytes(x.topic)
+        out.push_byte('|')
+        out.push_bytes(x.device)
+        out.push_byte('|')
+        out.push_bytes(x.body)
+    }
+    if res is .Err(_) { return "!" }
+    std.bytes.to_str(out) ?? "not UTF-8"
+}
+
+const NO_FIELDS: [str; 0] = []
+
+test "keeps every field, digit for digit" {
+    let r = route(.Json, "up/{2}", "{2}", NO_FIELDS)?
+    assert run(r, "devices/pump/telemetry", r#"{"t": 21.50, "big": 12345678901234567890, "on": true, "x": {"y": [1, 2]}}"#)
+        == r#"up/pump|pump|{"device":"pump","ts":1700000000000,"values":{"t":21.50,"big":12345678901234567890,"on":true,"x":{"y": [1, 2]}}}"#
+}
+
+test "picks, renames and reaches into nested objects" {
+    let r = route(.Json, "up", "{1}", ["temperature as t", "gps.lat", "gone", "a.b.c as deep"])?
+    assert run(r, "d1", r#"{"gps":{"lon":1,"lat":-34.6},"temperature":5,"noise":9,"a":{"b":{"c":null}}}"#)
+        == r#"up|d1|{"device":"d1","ts":1700000000000,"values":{"lat":-34.6,"t":5,"deep":null}}"#
+}
+
+test "takes the device and the time from the payload" {
+    let r = route(.ThingsBoard, "v1/gateway/telemetry", "{1}", NO_FIELDS)?
+    r.device_field = "id"
+    r.time_field = "at"
+    let cases: [(str, str); 4] = [
+        ("1700000001", "1700000001000"), ("1700000001234", "1700000001234")
+        ("1700000001.25", "1700000001250"), ("1700000001234567890", "1700000001234")
+    ]
+    for (at, ms) in cases {
+        assert run(r, "x", "{\"at\":$at,\"id\":\"p \\\"9\\\"\",\"v\":1}") == "v1/gateway/telemetry|p \"9\"|{\"ts\":$ms,\"values\":{\"v\":1}}"
+    }
+    // Neither is there: fall back to the topic and the clock.
+    assert run(r, "x", r#"{"v":1}"#) == r#"v1/gateway/telemetry|x|{"ts":1700000000000,"values":{"v":1}}"#
+}
+
+test "bare values and plain text" {
+    let r = route(.Json, "up", "{1}", NO_FIELDS)?
+    r.value_name = "temp"
+    let cases: [(str, str); 5] = [("21.5", "21.5"), (" true ", "true"), ("\"on\"", "\"on\""), ("ON", "\"ON\""), ("21.5 C", "\"21.5 C\"")]
+    for (given, want) in cases {
+        assert run(r, "k", given) == "up|k|{\"device\":\"k\",\"ts\":1700000000000,\"values\":{\"temp\":$want}}"
+    }
+}
+
+test "an array is many readings" {
+    let r = route(.Influx, "", "{1}", NO_FIELDS)?
+    assert run(r, "k", r#"[{"a":1},{"a":2},7]"#) == "|k|readings,device=k a=1 1700000000000000000 |k|readings,device=k a=2 1700000000000000000"
+}
+
+test "line protocol escapes names and text, and skips what it cannot say" {
+    let r = route(.Influx, "", "{1}", NO_FIELDS)?
+    r.measurement = "my data"
+    assert run(r, "a=b,c", r#"{"in side":1.5,"s":"q\"\\\u0041","n":null,"o":{"x":1},"l":[1],"b":false}"#)
+        == "|a=b,c|my\\ data,device=a\\=b\\,c in\\ side=1.5,s=\"q\\\"\\\\A\",b=false 1700000000000000000"
+}
+
+test "raw leaves the payload alone" {
+    let r = route(.Raw, "up/{topic}", "{1}", NO_FIELDS)?
+    assert run(r, "a/b", "{not json") == "up/a/b|a|{not json"
+}
+
+test "broken JSON is refused, whole" {
+    let r = route(.Json, "up", "{1}", NO_FIELDS)?
+    let bad: [str; 8] = ["{", "{\"a\":}", "{\"a\":1}x", "[{\"a\":1}", "{\"a\":1,}", "{\"a\":01}", "[1]]", "{\"a\":\"\n\"}"]
+    for b in bad { assert run(r, "k", b) == "!" }
+    assert run(r, "k", b"\xff\xfe") == "!"
+    assert run(r, "k", "") == "" && run(r, "k", "{}") == "" && run(r, "k", "  ") == ""
+}
+
+test "templates" {
+    let t = Template.parse("a/{2}/{topic}{9}!")?
+    let out = std.bytes.Bytes.new()
+    t.render("x/y", "", mut out)
+    assert out.view_of().eq("a/y/x/y!")
+    for bad in ["{", "{x}", "{0}", "a{1"] { assert (try Template.parse(bad)) is .Err(_) }
+}
+
+priv fn shaped(body: [u8]) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    c.raw()?.len() == body.len() && c.field("values")?.kind()? is .Object
+        && c.field("ts")?.as_u64()? == 5 && c.field("device")?.as_str()? == "d\"\\\x01e"
+}
+
+/// Whatever comes in, what goes out is JSON with the promised shape.
+test "output is always valid JSON" (seed: u64, mut t: std.Tape) {
+    let r = route(.Json, "up", "{1}", NO_FIELDS)?
+    let parts: [str; 16] = ["{", "}", "[", "]", ",", ":", "\"a\"", "\"\\u00e9\"", "1", "-2.5e3", "true", "null", " ", "\"", "\\", "x"]
+    let p = std.bytes.Bytes.new()
+    for _ in 0..t.pick(14) { p.push_str(parts[t.pick(16)]) }
+    let w = Reading.new()
+    let good = true
+    let _ = try r.apply("d\"\\\x01e", p, 5, mut w) { x =>
+        if !(shaped(x.body) ?? false) { good = false }
+    }
+    assert good
+}

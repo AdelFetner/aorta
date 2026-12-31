@@ -1,0 +1,366 @@
+/// Turns what devices send into readings an uplink understands: picks and renames JSON fields,
+/// names the device, stamps the time, and writes the result in the shape the cloud wants.
+///
+/// The payload is walked once. Values are copied as the JSON text they arrived in, so numbers keep
+/// every digit.
+namespace aorta.route
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    /// The payload as it came.
+    Raw
+    /// `{"device":"d","ts":1700000000000,"values":{...}}`
+    Json
+    /// ThingsBoard's gateway API: `{"d":[{"ts":1700000000000,"values":{...}}]}`
+    ThingsBoard
+    /// InfluxDB line protocol: `readings,device=d temperature=21.5 1700000000000000000`
+    Influx
+}
+
+/// One piece of a template: text, or a part of the topic.
+priv enum Piece {
+    Text(str)
+    /// The n-th level, counting from 1.
+    Level(u64)
+    Topic
+    Device
+}
+
+pub struct Template {
+    priv pieces: Vec<Piece>
+}
+
+@derive(Show)
+pub struct BadTemplate {
+    pub text: str
+}
+
+/// Parses `cloud/{2}/{topic}/{device}`.
+pub fn Template.parse(text: str) -> Template fails { BadTemplate } {
+    let t = Template { pieces: [] }
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("{", at) ?? text.len()
+        if open > at { t.pieces.push(.Text(text[at..open].clone())) }
+        if open == text.len() { break }
+        let close = text.find_from("}", open) ?? 0
+        if close == 0 { fail BadTemplate { text: text.clone() } }
+        let name = text[open + 1..close].clone()
+        match name {
+            "topic" => t.pieces.push(.Topic)
+            "device" => t.pieces.push(.Device)
+            _ => {
+                let n = std.num.parse_u64(name) ?? 0
+                if n == 0 { fail BadTemplate { text: text.clone() } }
+                t.pieces.push(.Level(n))
+            }
+        }
+        at = close + 1
+    }
+    t
+}
+
+pub fn Template.is_empty(t: Template) -> bool { t.pieces.is_empty() }
+
+/// The `n`-th level of a topic, from 1, or nothing past the end.
+pub fn level(topic: [u8], n: u64) -> [u8] from { topic } {
+    let at: u64 = 0
+    let left = n
+    loop {
+        let end = topic.find_byte(at, topic.len(), '/')
+        if left <= 1 { return topic[at..end] }
+        if end == topic.len() { return topic[0..0] }
+        at = end + 1
+        left -= 1
+    }
+}
+
+pub fn Template.render(t: Template, topic: [u8], device: [u8], mut out: std.bytes.Bytes) {
+    for p in t.pieces {
+        match p {
+            .Text(s) => out.push_str(s)
+            .Level(n) => out.push_bytes(level(topic, n))
+            .Topic => out.push_bytes(topic)
+            .Device => out.push_bytes(device)
+        }
+    }
+}
+
+pub struct Field {
+    /// Where the value is: one name per level of nesting.
+    pub path: Vec<str>
+    pub name: str
+}
+
+/// `a.b as c`, `a as c` or just `a`, which is then called by its last name.
+pub fn Field.parse(text: str) -> Field {
+    let at = text.find(" as ") ?? text.len()
+    let path = text[..at].trim().split(".")
+    let name = if at < text.len() { text[at + 4..].trim() } else { path[path.len() - 1].clone() }
+    Field { path: move path, name: move name }
+}
+
+pub struct Route {
+    pub name: str = ""
+    /// Which uplink the readings go to.
+    pub uplink: u32 = 0
+    pub format: Format = .Json
+    /// Upstream topic or path.
+    pub topic: Template
+    /// The device's name, from the topic.
+    pub device: Template
+    /// The device's name, from this payload field when it is there.
+    pub device_field: str = ""
+    /// A payload field with the time, in seconds or finer since 1970.
+    pub time_field: str = ""
+    /// Which fields to keep. Empty keeps them all.
+    pub fields: Vec<Field> = []
+    /// What to call a payload that is a bare value, such as `21.5`.
+    pub value_name: str = "value"
+    /// InfluxDB measurement.
+    pub measurement: str = "readings"
+}
+
+/// One finished reading, in buffers that are reused from message to message.
+pub struct Reading {
+    pub device: std.bytes.Bytes
+    pub topic: std.bytes.Bytes
+    pub body: std.bytes.Bytes
+    priv vals: std.bytes.Bytes
+}
+
+pub fn Reading.new() -> Reading {
+    Reading { device: std.bytes.Bytes.new(), topic: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), vals: std.bytes.Bytes.new() }
+}
+
+/// Why a payload was turned away.
+@derive(Copy, Eq, Show)
+pub struct NotJson {}
+
+/// Milliseconds from a time in seconds, milliseconds, microseconds or nanoseconds since 1970,
+/// told apart by size.
+pub fn to_ms(t: u64) -> u64 {
+    if t < 100_000_000_000 { t * 1000 }
+    else if t < 100_000_000_000_000 { t }
+    else if t < 100_000_000_000_000_000 { t / 1000 }
+    else { t / 1_000_000 }
+}
+
+/// Calls `each` with every reading in `payload`: one, or one per element of an array. A payload
+/// that is not JSON but plain text, such as `ON`, counts as a text value.
+pub fn Route.apply(r: Route, topic: [u8], payload: [u8], wall_ms: u64, mut w: Reading, each: Reading -> ()) fails { NotJson } {
+    if payload.is_empty() { return }
+    if r.format is .Raw {
+        w.device.clear()
+        r.device.render(topic, "", mut w.device)
+        w.topic.clear()
+        r.topic.render(topic, w.device, mut w.topic)
+        w.body.clear()
+        w.body.push_bytes(payload)
+        each(w)
+        return
+    }
+    let text = payload.trim_ascii()
+    if text.is_empty() { return }
+    let c = std.json.Cursor.new(text)
+    try {
+        if text[0] == '[' {
+            while c.next_elem()? is .Some(x) {
+                if x.kind()? is .Object { one(r, topic, x, 0, wall_ms, mut w, each)? }
+            }
+            if c.offset() != text.len() { fail NotJson {} }
+        } else if text[0] == '{' {
+            one(r, topic, c, text.len(), wall_ms, mut w, each)?
+        } else {
+            bare(r, topic, text, wall_ms, mut w, each)?
+        }
+    } catch {
+        std.json.Bad { .. } => fail NotJson {}
+        NotJson {} => fail NotJson {}
+    }
+}
+
+priv fn begin(r: Route, topic: [u8], mut w: Reading) {
+    w.vals.clear()
+    w.device.clear()
+    r.device.render(topic, "", mut w.device)
+}
+
+/// A value on its own: `21.5`, `true`, `"on"` or plain text.
+priv fn bare(r: Route, topic: [u8], text: [u8], wall_ms: u64, mut w: Reading, each: Reading -> ()) fails { NotJson } {
+    begin(r, topic, mut w)
+    let c = std.json.Cursor.new(text)
+    let whole = match (try c.raw()) {
+        .Ok(raw) => raw.len() == text.len()
+        .Err(_) => false
+    }
+    if whole {
+        put(r.format, r.value_name, c, mut w.vals) catch { std.json.Bad { .. } => fail NotJson {} }
+    } else {
+        if !std.bytes.is_valid_utf8(text) { fail NotJson {} }
+        sep(r.format, mut w.vals)
+        put_name(r.format, r.value_name, mut w.vals)
+        if r.format is .Influx { push_influx_text(text, mut w.vals) } else { push_json_text(text, mut w.vals) }
+    }
+    finish(r, topic, wall_ms, mut w, each)
+}
+
+/// One JSON object is one reading. `len` is where it has to end, or 0 when that is known to hold.
+priv fn one(r: Route, topic: [u8], c: std.json.Cursor, len: u64, wall_ms: u64, mut w: Reading, each: Reading -> ()) fails { NotJson, std.json.Bad } {
+    begin(r, topic, mut w)
+    let ts = wall_ms
+    let walk = c
+    while walk.next_field()? is .Some(f) {
+        let special = false
+        if r.device_field.len() > 0 && f.key_raw.eq(r.device_field) {
+            special = true
+            w.device.clear()
+            if f.value.kind()? is .Str { w.device.push_str(f.value.as_str()?) } else { w.device.push_bytes(f.value.raw()?) }
+        }
+        if r.time_field.len() > 0 && f.key_raw.eq(r.time_field) && f.value.kind()? is .Number {
+            special = true
+            ts = read_time(f.value) ?? ts
+        }
+        if r.fields.is_empty() {
+            if !special { put(r.format, f.key_raw, f.value, mut w.vals)? }
+        } else {
+            for want in r.fields {
+                if !f.key_raw.eq(want.path[0]) { continue }
+                let v = f.value
+                let found = true
+                for k in 1..want.path.len() {
+                    if !(v.kind()? is .Object) { found = false; break }
+                    let .Some(inner) = v.get_field(want.path[k])? else { found = false; break }
+                    v = inner
+                }
+                if found { put(r.format, want.name, v, mut w.vals)? }
+            }
+        }
+    }
+    if len != 0 && walk.offset() != len { fail NotJson {} }
+    if w.vals.is_empty() { return }
+    finish(r, topic, ts, mut w, each)
+}
+
+priv fn read_time(v: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    match (try v.as_u64()) {
+        .Ok(t) => if t == 0 { fail std.json.Bad { at: 0, field: .None, expected: "a time", found: .Other } } else { to_ms(t) }
+        .Err(_) => {
+            // Fractional seconds, as Python's time.time() gives them.
+            let t = v.as_f64()?
+            if t < 1.0 || t > 1.0e11 { fail std.json.Bad { at: 0, field: .None, expected: "a time", found: .Other } }
+            (t * 1000.0).to_u64()
+        }
+    }
+}
+
+priv fn sep(_f: Format, mut out: std.bytes.Bytes) {
+    if !out.is_empty() { out.push_byte(',') }
+}
+
+/// `name` is JSON text without its quotes.
+priv fn put_name(f: Format, name: [u8], mut out: std.bytes.Bytes) {
+    if f is .Influx {
+        push_influx_key(name, mut out)
+        out.push_byte('=')
+    } else {
+        out.push_byte('"')
+        out.push_bytes(name)
+        out.push_byte('"')
+        out.push_byte(':')
+    }
+}
+
+priv fn put(f: Format, name: [u8], v: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    if f is .Influx {
+        // Line protocol has no null and no nesting.
+        if v.kind()? is .Null | .Array | .Object { return }
+    }
+    sep(f, mut out)
+    put_name(f, name, mut out)
+    let raw = v.raw()?.trim_ascii()
+    if f is .Influx && raw[0] == '"' && raw.find_byte(0, raw.len(), '\\') != raw.len() {
+        // Line protocol only knows two escapes, so the others are resolved here.
+        let text = v.as_str()?
+        push_influx_text(text, mut out)
+        return
+    }
+    out.push_bytes(raw)
+}
+
+priv fn push_influx_text(s: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    for c in s {
+        if c == '"' || c == '\\' { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.push_byte('"')
+}
+
+priv fn finish(r: Route, topic: [u8], ts: u64, mut w: Reading, each: Reading -> ()) {
+    w.topic.clear()
+    r.topic.render(topic, w.device, mut w.topic)
+    w.body.clear()
+    match r.format {
+        .Json => {
+            w.body.push_bytes("{\"device\":")
+            push_json_text(w.device, mut w.body)
+            w.body.push_bytes(",\"ts\":")
+            w.body.push_u64(ts)
+            w.body.push_bytes(",\"values\":{")
+            w.body.push_bytes(w.vals)
+            w.body.push_bytes("}}")
+        }
+        .ThingsBoard => {
+            w.body.push_bytes("{\"ts\":")
+            w.body.push_u64(ts)
+            w.body.push_bytes(",\"values\":{")
+            w.body.push_bytes(w.vals)
+            w.body.push_bytes("}}")
+        }
+        .Influx => {
+            push_influx_key(r.measurement, mut w.body)
+            if !w.device.is_empty() {
+                w.body.push_bytes(",device=")
+                push_influx_key(w.device, mut w.body)
+            }
+            w.body.push_byte(' ')
+            w.body.push_bytes(w.vals)
+            w.body.push_byte(' ')
+            w.body.push_u64(ts)
+            w.body.push_bytes("000000")
+        }
+        .Raw => ()
+    }
+    each(w)
+}
+
+/// Quotes UTF-8 text as a JSON string.
+pub fn push_json_text(s: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push_bytes(s[from..i])
+        from = i + 1
+        if c < 32 {
+            out.push_bytes("\\u00")
+            out.push_hex(c.to_u64(), 2, .Lower)
+        } else {
+            out.push_byte('\\')
+            out.push_byte(c)
+        }
+    }
+    out.push_bytes(s[from..])
+    out.push_byte('"')
+}
+
+/// Measurement, tag and field names escape the characters that end them.
+priv fn push_influx_key(s: [u8], mut out: std.bytes.Bytes) {
+    for c in s {
+        if c == ',' || c == '=' || c == ' ' || c == '\\' { out.push_byte('\\') }
+        // A line break would end the line, whatever comes before it.
+        out.push_byte(if c < 32 { '_' } else { c })
+    }
+}
