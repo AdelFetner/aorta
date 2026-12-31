@@ -1,0 +1,129 @@
+namespace aorta.tls
+
+// Made for this test and used nowhere else: a CA, and a certificate for localhost and 127.0.0.1.
+priv const CA: str = """
+    -----BEGIN CERTIFICATE-----
+    MIIBeTCCAR+gAwIBAgIUAwklvjnKrl1g/BsJTOHLBzk+fJYwCgYIKoZIzj0EAwIw
+    EjEQMA4GA1UEAwwHdGVzdC1jYTAeFw0yNjEyMzEwMzMzMTVaFw0zNjEyMjgwMzMz
+    MTVaMBIxEDAOBgNVBAMMB3Rlc3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
+    AARew43nHF5oSz6jKk6/yDL3eSBA1z5e6zhjcBS134GQ8rjCCqwR2p7nUi91jP6T
+    T02MhP7Kv8u5qAkc9XRR/2+ao1MwUTAdBgNVHQ4EFgQUnkfYM3eJOeW1EHmb53jH
+    6L6hOvAwHwYDVR0jBBgwFoAUnkfYM3eJOeW1EHmb53jH6L6hOvAwDwYDVR0TAQH/
+    BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEA4G3Cujzv/vyNhJENvQg42GIcsHfO
+    +Kqzubto9nk2es0CIDVhZPLXsFtVhekHFTBCS1prm4bqPHhaoD9DfjW4h3bh
+    -----END CERTIFICATE-----
+    """
+
+priv const CERT: str = """
+    -----BEGIN CERTIFICATE-----
+    MIIBgjCCASmgAwIBAgIUFnRyCEM0IxxMfFbTgL9+b2yTBFowCgYIKoZIzj0EAwIw
+    EjEQMA4GA1UEAwwHdGVzdC1jYTAeFw0yNjEyMzEwMzMzMTVaFw0zNjEyMjgwMzMz
+    MTVaMBExDzANBgNVBAMMBnNlcnZlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA
+    BPON+OBquOrytyG/IoWEqGZqIVZSxN8+jcI/Jh9MHF2nwgS5dJL0WGFnV7BifwA4
+    Hge77FlaMU1GnCR0q+6DyRCjXjBcMBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAA
+    ATAdBgNVHQ4EFgQUtZADt6quVi0MYFnFhrLrLsJm1G4wHwYDVR0jBBgwFoAUnkfY
+    M3eJOeW1EHmb53jH6L6hOvAwCgYIKoZIzj0EAwIDRwAwRAIgIHD9VdrxptzEecCz
+    7aRscibw8uGLlmsKhg/qUfBR5zMCIGsMqCdKvvhk8+pFowNoGHLE7+xAKHyJSHYH
+    eRFXnYy8
+    -----END CERTIFICATE-----
+    """
+
+priv const KEY: str = """
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgjyaUZDowvvvLWapF
+    aMobCj8/kVetAyD1UV1O7oS+9z2hRANCAATzjfjgarjq8rchvyKFhKhmaiFWUsTf
+    Po3CPyYfTBxdp8IEuXSS9FhhZ1ewYn8AOB4Hu+xZWjFNRpwkdKvug8kQ
+    -----END PRIVATE KEY-----
+    """
+
+priv const OTHER_CA: str = """
+    -----BEGIN CERTIFICATE-----
+    MIIBdTCCARugAwIBAgIUeAYLFZHpK74d/2ihNdSQ6CI/H/YwCgYIKoZIzj0EAwIw
+    EDEOMAwGA1UEAwwFb3RoZXIwHhcNMjYxMjMxMDMzMzE1WhcNMzYxMjI4MDMzMzE1
+    WjAQMQ4wDAYDVQQDDAVvdGhlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNTp
+    z2A4iPlrPbuqarQP10f7hn2utF2KWDtpdpK8mnUsttUISgon4xoE6WH1lJFSQr8g
+    j1ONhpWo1ump5EpBHbWjUzBRMB0GA1UdDgQWBBTbQnpejxeEmbM2D2S9Y6mr7fk5
+    jjAfBgNVHSMEGDAWgBTbQnpejxeEmbM2D2S9Y6mr7fk5jjAPBgNVHRMBAf8EBTAD
+    AQH/MAoGCCqGSM49BAMCA0gAMEUCIHPSdJE0v4FdFabreURyD9LypOF383lTNqed
+    Hf6NUn+TAiEA0/Zk/n9NYUG7ODDGL69jtz627koOweMwncKHs0l+2oI=
+    -----END CERTIFICATE-----
+    """
+
+priv const OTHER_KEY: str = """
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgCMHEoE+cBAqqpYqr
+    joWyj8MAJDqi+lUsj4Bf9dN+7BShRANCAATU6c9gOIj5az27qmq0D9dH+4Z9rrRd
+    ilg7aXaSvJp1LLbVCEoKJ+MaBOlh9ZSRUkK/II9TjYaVqNbpqeRKQR21
+    -----END PRIVATE KEY-----
+    """
+
+/// Two sessions and the bytes on their way between them.
+priv struct Pair {
+    to_server: std.bytes.Bytes
+    to_client: std.bytes.Bytes
+    at_server: std.bytes.Bytes
+    at_client: std.bytes.Bytes
+}
+
+priv fn shake(c: Session, s: Session, mut p: Pair) needs { Native } fails { Refused } {
+    while !p.to_server.is_empty() || !p.to_client.is_empty() {
+        let x = std.mem.take(mut p.to_server)
+        let y = std.mem.take(mut p.to_client)
+        let _ = s.receive(x, mut p.at_server, mut p.to_client)?
+        let _ = c.receive(y, mut p.at_client, mut p.to_server)?
+    }
+}
+
+/// Why a client for `host` cannot talk to our server, or `fine` after a message each way.
+priv fn meet(host: str, ca: str, client_cert: bool, client_ca: str) -> str needs { Native } {
+    let sc = Context.server(CERT, KEY, client_ca) catch { Refused { why } => return why }
+    defer sc.close()
+    let cc = Context.client(if client_cert { CERT } else { "" }, if client_cert { KEY } else { "" }, ca) catch { Refused { why } => return why }
+    defer cc.close()
+    let p = Pair { to_server: std.bytes.Bytes.new(), to_client: std.bytes.Bytes.new(), at_server: std.bytes.Bytes.new(), at_client: std.bytes.Bytes.new() }
+    let .Some(s) = sc.open("", mut p.to_client) else { return "no server session" }
+    defer s.close()
+    let .Some(c) = cc.open(host, mut p.to_server) else { return "no client session" }
+    defer c.close()
+    if (try shake(c, s, mut p)) is .Err(e) { return e.why.clone() }
+    if !c.is_ready() || !s.is_ready() { return "never ready" }
+    let big = std.bytes.Bytes.zeroed(100_000)
+    if !c.send(big, mut p.to_server) || !s.send("pong", mut p.to_client) { return "cannot send" }
+    if (try shake(c, s, mut p)) is .Err(e) { return e.why.clone() }
+    if p.at_server.len() == 100_000 && p.at_client.view_of().eq("pong") { "fine" } else { "lost data" }
+}
+
+test "certificates are checked against the name and the authority" {
+    provide { Native } {
+        assert meet("localhost", CA, false, "") == "fine"
+        assert meet("127.0.0.1", CA, false, "") == "fine"
+        assert meet("example.com", CA, false, "").contains("mismatch")
+        assert meet("localhost", OTHER_CA, false, "").contains("certificate problem")
+        assert meet("localhost", "", false, "").contains("no certificate authorities")
+        assert meet("localhost", "junk", false, "").contains("no certificate in the CA file")
+    }
+}
+
+test "client certificates, when the server asks for them" {
+    provide { Native } {
+        assert meet("localhost", CA, true, CA) == "fine"
+        assert meet("localhost", CA, false, CA) != "fine"
+        assert meet("localhost", CA, true, OTHER_CA) != "fine"
+    }
+}
+
+test "junk instead of TLS, and a key that does not fit" {
+    provide { Native } {
+        match (try Context.server(CERT, OTHER_KEY, "")) {
+            .Ok(c) => { c.close(); assert false }
+            .Err(e) => assert e.why.contains("key")
+        }
+        let sc = Context.server(CERT, KEY, "")?
+        defer sc.close()
+        let out = std.bytes.Bytes.new()
+        let .Some(s) = sc.open("", mut out) else { assert false; return }
+        defer s.close()
+        let into = std.bytes.Bytes.new()
+        assert (try s.receive("GET / HTTP/1.1\r\n\r\n", mut into, mut out)) is .Err(_)
+    }
+}

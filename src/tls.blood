@@ -1,0 +1,133 @@
+/// TLS 1.2 and 1.3, client and server, over AWS-LC. No sockets here either: bytes go in and out
+/// through [[Session]], and `aorta.wire` moves them.
+namespace aorta.tls
+
+@derive(Copy)
+@repr(transparent)
+priv struct RawCtx { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct RawConn { priv raw: u64 }
+
+/// The C layer in `src/native/tls.c`.
+pub extern service Native {
+    priv fn ctx(server: i32, cert: [u8], key: [u8], ca: [u8], mut err: [u8]) -> Option<RawCtx> = "aorta_tls_ctx"
+    priv fn ctx_free(c: RawCtx) = "aorta_tls_ctx_free"
+    priv fn conn(c: RawCtx, server: i32, host: [u8]) -> Option<RawConn> = "aorta_tls_conn"
+    priv fn conn_free(s: RawConn) = "aorta_tls_conn_free"
+    priv fn ready(s: RawConn) -> i32 = "aorta_tls_ready"
+    priv fn feed(s: RawConn, data: [u8]) -> i32 = "aorta_tls_feed"
+    priv fn read(s: RawConn, mut out: [u8]) -> i64 = "aorta_tls_read"
+    priv fn write(s: RawConn, data: [u8]) -> i32 = "aorta_tls_write"
+    priv fn take(s: RawConn, mut out: [u8]) -> i64 = "aorta_tls_take"
+    priv fn goodbye(s: RawConn) = "aorta_tls_goodbye"
+    priv fn why(s: RawConn, mut err: [u8]) = "aorta_tls_why"
+}
+
+@derive(Show)
+pub struct Refused {
+    pub why: str
+}
+
+/// Certificates and keys for many connections. Copies name the same one, so close it once.
+@derive(Copy)
+pub struct Context {
+    priv raw: RawCtx
+    priv server: bool
+}
+
+/// The text a C function left in a buffer.
+priv fn words(b: [u8]) -> str { std.text.from_utf8_lossy(b[0..b.find_byte(0, b.len(), 0)]) }
+
+priv fn context(server: bool, cert: [u8], key: [u8], ca: [u8]) -> Context needs { Native } fails { Refused } {
+    let err: [u8; 256] = [0; 256]
+    match Native.ctx(if server { 1 } else { 0 }, cert, key, ca, mut err) {
+        .Some(raw) => Context { raw, server }
+        .None => fail Refused { why: words(err) }
+    }
+}
+
+/// For listening. With `client_ca`, clients must present a certificate that leads to it.
+pub fn Context.server(cert: [u8], key: [u8], client_ca: [u8]) -> Context needs { Native } fails { Refused } {
+    context(true, cert, key, client_ca)?
+}
+
+/// For connecting. `ca` holds the authorities to trust; `cert` and `key` may be empty.
+pub fn Context.client(cert: [u8], key: [u8], ca: [u8]) -> Context needs { Native } fails { Refused } {
+    context(false, cert, key, ca)?
+}
+
+/// Sessions already open keep working.
+pub fn Context.close(c: Context) needs { Native } { Native.ctx_free(c.raw) }
+
+/// One connection. What it wants to send is appended to the `out` of each call.
+pub linear struct Session { priv raw: RawConn }
+
+/// `host` is the name the server's certificate must carry. Servers leave it empty.
+pub fn Context.open(c: Context, host: str, mut out: std.bytes.Bytes) -> Option<Session> needs { Native } {
+    match Native.conn(c.raw, if c.server { 1 } else { 0 }, host) {
+        .Some(raw) => {
+            let s = Session { raw }
+            s.drain(mut out)
+            .Some(move s)
+        }
+        .None => .None
+    }
+}
+
+pub fn Session.close(move s: Session) needs { Native } {
+    let Session { raw } = move s
+    Native.conn_free(raw)
+}
+
+pub fn Session.is_ready(s: Session) -> bool needs { Native } { Native.ready(s.raw) == 1 }
+
+/// Collects what TLS wants to send.
+priv fn Session.drain(s: Session, mut out: std.bytes.Bytes) needs { Native } {
+    let buf: [u8; 16384] = [0; 16384]
+    loop {
+        let n = Native.take(s.raw, mut buf)
+        if n <= 0 { return }
+        out.push_bytes(buf[0..n.to_u64()])
+    }
+}
+
+/// How a read ended.
+@derive(Copy, Eq, Show)
+pub enum End {
+    /// More may come.
+    Open
+    /// The other side said goodbye.
+    Closed
+}
+
+/// Takes in ciphertext and appends the plaintext it completes to `into`.
+pub fn Session.receive(s: Session, cipher: [u8], mut into: std.bytes.Bytes, mut out: std.bytes.Bytes) -> End needs { Native } fails { Refused } {
+    if Native.feed(s.raw, cipher) != 1 { fail Refused { why: "out of memory" } }
+    let buf: [u8; 16384] = [0; 16384]
+    loop {
+        let n = Native.read(s.raw, mut buf)
+        if n > 0 { into.push_bytes(buf[0..n.to_u64()]); continue }
+        // Handshake replies, alerts and key updates, even when the read failed.
+        if n == 0 { s.drain(mut out); return .Open }
+        if n == -1 { s.drain(mut out); return .Closed }
+        let err: [u8; 256] = [0; 256]
+        Native.why(s.raw, mut err)
+        s.drain(mut out)
+        fail Refused { why: words(err) }
+    }
+}
+
+/// Encrypts `plain`. The session must be ready.
+pub fn Session.send(s: Session, plain: [u8], mut out: std.bytes.Bytes) -> bool needs { Native } {
+    if Native.write(s.raw, plain) != 1 { return false }
+    s.drain(mut out)
+    true
+}
+
+/// Queues the closing alert.
+pub fn Session.goodbye(s: Session, mut out: std.bytes.Bytes) needs { Native } {
+    Native.goodbye(s.raw)
+    s.drain(mut out)
+}

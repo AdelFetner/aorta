@@ -1,0 +1,66 @@
+namespace aorta.ws
+
+priv fn client_frame(head: u8, data: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(head)
+    if data.len() < 126 { out.push_byte(0x80 | data.len().to_u8()) } else {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(data.len().to_u16())
+    }
+    let key: [u8; 4] = [1, 2, 3, 250]
+    out.push_bytes(key)
+    for i in 0..data.len() { out.push_byte(data[i] ^ key[i % 4]) }
+}
+
+test "the example key from the RFC" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "frames of any size, split anywhere, become one stream" {
+    let long = std.bytes.Bytes.zeroed(300)
+    let raw = std.bytes.Bytes.new()
+    client_frame(0x02, "he", mut raw) // a message in two parts, with a ping between them
+    client_frame(0x89, "hi", mut raw)
+    client_frame(0x80, "llo", mut raw)
+    client_frame(0x82, long, mut raw)
+    for cut in 0..raw.len() {
+        let buf = std.bytes.Bytes.new()
+        let into = std.bytes.Bytes.new()
+        let reply = std.bytes.Bytes.new()
+        buf.push_bytes(raw.view_range(0, cut))
+        assert !unframe(mut buf, 1000, mut into, mut reply)?
+        buf.push_bytes(raw.view_range(cut, raw.len()))
+        assert !unframe(mut buf, 1000, mut into, mut reply)?
+        assert into.len() == 305 && into.view_range(0, 5).eq("hello") && buf.is_empty()
+        assert reply.view_of().eq(b"\x8a\x02hi")
+    }
+}
+
+test "closing is answered with the same code" {
+    let raw = std.bytes.Bytes.new()
+    client_frame(0x88, [0x03, 0xe9], mut raw)
+    let into = std.bytes.Bytes.new()
+    let reply = std.bytes.Bytes.new()
+    assert unframe(mut raw, 1000, mut into, mut reply)?
+    assert reply.view_of().eq([0x88, 0x02, 0x03, 0xe9])
+}
+
+test "what the RFC forbids" {
+    let into = std.bytes.Bytes.new()
+    let reply = std.bytes.Bytes.new()
+    // Unmasked, an extension bit, text, a split ping, too long.
+    let bad: [[u8; 8]; 5] = [[0x82, 0x00, 0, 0, 0, 0, 0, 0], [0xc2, 0x80, 0, 0, 0, 0, 0, 0], [0x81, 0x80, 0, 0, 0, 0, 0, 0], [0x09, 0x80, 0, 0, 0, 0, 0, 0], [0x82, 0xfe, 0xff, 0xff, 0, 0, 0, 0]]
+    for b in bad {
+        let raw = std.bytes.Bytes.new()
+        for x in b { raw.push_byte(x) }
+        assert (try unframe(mut raw, 1000, mut into, mut reply)) is .Err(_)
+    }
+}
+
+test "server frames of every length class" {
+    let sizes: [(u64, u64); 4] = [(0, 2), (125, 2), (126, 4), (65_536, 10)]
+    for (n, head) in sizes {
+        let out = std.bytes.Bytes.new()
+        frame(std.bytes.Bytes.zeroed(n), mut out)
+        assert out.len() == n + head
+    }
+}

@@ -19,10 +19,23 @@ pub struct Settings {
     pub uplinks: Vec<aorta.uplink.Config> = []
     pub routes: Vec<Rule> = []
     pub http: Option<std.sys.SocketAddr> = .None
+    pub mqtt_tls: Option<std.sys.SocketAddr> = .None
+    pub http_tls: Option<std.sys.SocketAddr> = .None
+    /// The files of `[tls]`, and of each uplink that speaks TLS.
+    pub tls: Option<Files> = .None
+    pub uplink_tls: Vec<Option<Files>> = []
+    pub origins: Vec<str> = []
     pub coap: Option<std.sys.SocketAddr> = .None
     pub http_prefix: str = ""
     pub coap_prefix: str = ""
     pub modbus: Vec<aorta.modbus.Config> = []
+}
+
+/// Where certificates are. Empty paths mean none.
+pub struct Files {
+    pub cert: str = ""
+    pub key: str = ""
+    pub ca: str = ""
 }
 
 /// A route and the topics it listens to.
@@ -140,12 +153,13 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
         .Err(e) => return bad("line ${e.line}, column ${e.col}: ${e.msg}")?
     }
     let whole = Section { name: "the file", table: doc.clone() }
-    whole.known(["mqtt", "http", "coap", "user", "modbus", "spool", "uplink", "route"])?
+    whole.known(["mqtt", "http", "coap", "tls", "user", "modbus", "spool", "uplink", "route"])?
 
     let cfg = Settings { limits: aorta.broker.Limits {} }
     let m = one(doc, "mqtt")?
-    m.known(["listen", "anonymous", "max_connections", "max_packet_kb", "max_queued", "session_hours"])?
+    m.known(["listen", "listen_tls", "anonymous", "max_connections", "max_packet_kb", "max_queued", "session_hours"])?
     cfg.mqtt = address(m, "listen", "0.0.0.0:1883")?
+    cfg.mqtt_tls = address(m, "listen_tls", "")?
     cfg.max_conns = m.number("max_connections", 65_536, 1, 1_000_000)?
     cfg.limits.max_packet = m.number("max_packet_kb", 1024, 1, 262_144)? * 1024
     cfg.limits.max_queued = m.number("max_queued", 1000, 0, 10_000_000)?
@@ -157,13 +171,15 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
     }
     // Listing users only makes sense when strangers stay out.
     cfg.anonymous = m.flag("anonymous", cfg.users.is_empty())?
-    if !cfg.anonymous && cfg.users.is_empty() && cfg.mqtt is .Some(_) {
+    if !cfg.anonymous && cfg.users.is_empty() {
         bad<()>("[mqtt]: anonymous is false and there is no [[user]], so nobody could connect")?
     }
 
     let h = one(doc, "http")?
-    h.known(["listen", "prefix"])?
+    h.known(["listen", "listen_tls", "prefix", "origins"])?
     cfg.http = address(h, "listen", "")?
+    cfg.http_tls = address(h, "listen_tls", "")?
+    cfg.origins = h.list("origins")?
     cfg.http_prefix = prefix(h)?
     let c = one(doc, "coap")?
     c.known(["listen", "prefix"])?
@@ -171,6 +187,11 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
     cfg.coap_prefix = prefix(c)?
     if cfg.coap is .Some(_) && !cfg.anonymous {
         bad<()>("[coap]: CoAP has no logins here, so it needs anonymous = true in [mqtt]")?
+    }
+    let t = one(doc, "tls")?
+    t.known(["cert", "key", "client_ca"])?
+    if cfg.mqtt_tls is .Some(_) || cfg.http_tls is .Some(_) {
+        cfg.tls = .Some(Files { cert: t.required("cert")?, key: t.required("key")?, ca: t.text("client_ca", "")? })
     }
     for s in many(doc, "modbus")? {
         let m = modbus(s)?
@@ -187,6 +208,11 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
 
     for s in many(doc, "uplink")? {
         let u = uplink(s)?
+        let secure = s.text("url", "")?.starts_with("mqtts:") || s.text("url", "")?.starts_with("https:")
+        let files = Files { cert: s.text("cert", "")?, key: s.text("key", "")?, ca: s.text("ca", "")? }
+        if files.cert.is_empty() != files.key.is_empty() { bad<()>("${s.name}: cert and key go together")? }
+        if !secure && (!files.cert.is_empty() || !files.ca.is_empty()) { bad<()>("${s.name}: certificates need an mqtts:// or https:// url")? }
+        cfg.uplink_tls.push(if secure { .Some(move files) } else { .None })
         for other in cfg.uplinks { if other.name == u.name { bad<()>("two uplinks are called \"${u.name}\"")? } }
         cfg.uplinks.push(move u)
     }
@@ -195,7 +221,7 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
 }
 
 priv fn uplink(s: Section) -> aorta.uplink.Config needs { std.sys.Env } fails { BadConfig } {
-    s.known(["name", "url", "format", "batch", "qos", "window", "client_id", "user", "password", "mqtt_version", "keep_alive", "headers", "commands", "timeout"])?
+    s.known(["name", "url", "format", "batch", "qos", "window", "client_id", "user", "password", "mqtt_version", "keep_alive", "headers", "commands", "timeout", "ca", "cert", "key"])?
     let name = label(s)?
     let u = aorta.uplink.Config { name: name.clone(), client_id: "aorta-$name" }
     let url = s.required("url")?
@@ -204,8 +230,9 @@ priv fn uplink(s: Section) -> aorta.uplink.Config needs { std.sys.Env } fails { 
     match scheme {
         "mqtt" => { u.proto = .Mqtt; u.port = 1883 }
         "http" => { u.proto = .Http; u.port = 80 }
-        "mqtts" | "https" => bad<()>("${s.name}: $scheme is not supported yet")?
-        _ => bad<()>("${s.name}: url must start with mqtt:// or http://")?
+        "mqtts" => { u.proto = .Mqtt; u.port = 8883 }
+        "https" => { u.proto = .Http; u.port = 443 }
+        _ => bad<()>("${s.name}: url must start with mqtt://, mqtts://, http:// or https://")?
     }
     let rest = url[at + 3..].clone()
     let slash = rest.find("/") ?? rest.len()

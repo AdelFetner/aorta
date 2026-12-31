@@ -1,0 +1,20 @@
+# MQTT devices on the local network to AWS IoT Core, with a client certificate.
+# Create a thing, download its certificate and key, and allow it to publish to site-1/*.
+[mqtt]
+listen = "0.0.0.0:1883"
+
+[spool]
+dir = "/var/lib/aorta"
+
+[[uplink]]
+name = "aws"
+url = "mqtts://xxxxxxxxxxxxxx-ats.iot.us-east-1.amazonaws.com"
+client_id = "site-1-gateway"
+cert = "/etc/aorta/certificate.pem.crt"
+key = "/etc/aorta/private.pem.key"
+commands = ["site-1/+/set -> devices/{2}/set"]
+
+[[route]]
+from = "devices/+/telemetry"
+to = "aws"
+topic = "site-1/{device}/telemetry"

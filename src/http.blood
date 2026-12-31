@@ -17,8 +17,12 @@ pub struct Request {
     /// Decoded, without the leading slash and the query.
     pub path: Vec<u8>
     pub body: Vec<u8>
-    /// The value of `Authorization`.
+    /// The values of `Authorization`, `Origin` and `Host`.
     pub auth: Vec<u8>
+    pub origin: Vec<u8>
+    pub host: Vec<u8>
+    /// The client asks to go on as a WebSocket. Answer 101 to agree.
+    pub upgrade: bool
 }
 
 pub struct Reply {
@@ -34,6 +38,8 @@ pub struct Conn {
     pub sent: u64 = 0
     pub closing: bool = false
     pub seen_ms: u64 = 0
+    /// The last answer was 101: `rx` holds what came after the request, and `tx` the answer.
+    pub upgraded: bool = false
     priv greeted: bool = false
 }
 
@@ -72,7 +78,7 @@ pub fn Server.input(mut s: Server, c: u32, now: u64, handle: Request -> Reply) {
     let i = c.to_u64()
     s.conns[i].seen_ms = now
     let rx = std.mem.take(mut s.conns[i].rx)
-    while !s.conns[i].closing {
+    while !s.conns[i].closing && !s.conns[i].upgraded {
         let head = rx.view_of().find(0, rx.len(), "\r\n\r\n")
         if head == rx.len() {
             if rx.len() > MAX_HEAD { refuse(mut s.conns[i], 431) }
@@ -105,8 +111,18 @@ pub fn Server.input(mut s: Server, c: u32, now: u64, handle: Request -> Reply) {
         s.requests += 1
         let method = h.method
         let keep = h.keep
-        let Head { path, auth, .. } = move h
-        let reply = handle(Request { method, path: move path, body: move body, auth: move auth })
+        let upgrade = method is .Get && h.websocket && !h.ws_key.is_empty()
+        let Head { path, auth, origin, host, ws_key, ws_mqtt, .. } = move h
+        let reply = handle(Request { method, path: move path, body: move body, auth: move auth, origin: move origin, host: move host, upgrade })
+        if reply.status == 101 {
+            s.conns[i].tx.push_bytes("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+            s.conns[i].tx.push_str(aorta.ws.accept_key(ws_key))
+            if ws_mqtt { s.conns[i].tx.push_bytes("\r\nSec-WebSocket-Protocol: mqtt") }
+            s.conns[i].tx.push_bytes("\r\n\r\n")
+            s.conns[i].upgraded = true
+            rx.consume(to)
+            break
+        }
         push_reply(mut s.conns[i].tx, reply, keep, method is .Head)
         if !keep { s.conns[i].closing = true }
         rx.consume(to)
@@ -131,6 +147,7 @@ priv fn reason(status: u16) -> str {
         204 => "No Content"
         400 => "Bad Request"
         401 => "Unauthorized"
+        403 => "Forbidden"
         404 => "Not Found"
         405 => "Method Not Allowed"
         411 => "Length Required"
@@ -168,6 +185,11 @@ priv struct Head {
     method: Method
     path: Vec<u8>
     auth: Vec<u8> = []
+    origin: Vec<u8> = []
+    host: Vec<u8> = []
+    ws_key: Vec<u8> = []
+    ws_mqtt: bool = false
+    websocket: bool = false
     length: u64 = 0
     chunked: bool = false
     keep: bool
@@ -213,6 +235,16 @@ priv fn read_head(b: [u8]) -> Head fails { Bad } {
             if aorta.uplink.same_name(value, "keep-alive") { h.keep = true }
         } else if aorta.uplink.same_name(name, "authorization") {
             h.auth = value.to_vec()
+        } else if aorta.uplink.same_name(name, "origin") {
+            h.origin = value.to_vec()
+        } else if aorta.uplink.same_name(name, "host") {
+            h.host = value.to_vec()
+        } else if aorta.uplink.same_name(name, "upgrade") {
+            h.websocket = aorta.uplink.same_name(value, "websocket")
+        } else if aorta.uplink.same_name(name, "sec-websocket-key") {
+            h.ws_key = value.to_vec()
+        } else if aorta.uplink.same_name(name, "sec-websocket-protocol") {
+            for p in std.text.from_utf8_lossy(value).split(",") { if p.trim() == "mqtt" { h.ws_mqtt = true } }
         } else if aorta.uplink.same_name(name, "expect") {
             h.expects = true
         }

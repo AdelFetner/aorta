@@ -1,37 +1,21 @@
 /// The event loop: one thread, one `epoll` queue, every socket non-blocking. It moves bytes between
-/// sockets and the state machines, and knows nothing about what the bytes mean.
+/// `aorta.wire` and the state machines, and knows nothing about what the bytes mean.
 ///
 /// Each turn reads everything that is ready, lets the state machines work, and only then writes, so
 /// a burst of messages costs each peer one system call instead of one per message.
 namespace aorta.server
 
-@derive(Copy, Eq, Show)
-pub enum Kind {
-    MqttListener
-    Mqtt
-    HttpListener
-    Http
-    Coap
-    /// An uplink or a Modbus device: something aorta connects to.
-    Far
-}
-
-/// What a watched socket is for.
-@derive(Copy)
-priv struct Role {
-    kind: Kind
-    /// Its number in the state machine that owns it.
-    peer: u32
-    writing: bool = false
-}
-
 pub struct Config {
-    pub mqtt: Option<std.sys.SocketAddr>
+    pub mqtt: Option<std.sys.SocketAddr> = .None
+    pub mqtt_tls: Option<std.sys.SocketAddr> = .None
     pub http: Option<std.sys.SocketAddr> = .None
+    pub http_tls: Option<std.sys.SocketAddr> = .None
     pub coap: Option<std.sys.SocketAddr> = .None
     /// What HTTP and CoAP paths are published under.
     pub http_prefix: str = ""
     pub coap_prefix: str = ""
+    /// Web pages allowed to talk to us from other sites, as `https://host`, or `*` for all.
+    pub origins: Vec<str> = []
     pub max_conns: u64 = 65_536
     /// How long to keep delivering after being asked to stop.
     pub drain_ms: u64 = 3000
@@ -45,11 +29,15 @@ pub struct World {
     pub recent: aorta.coap.Recent
     pub coap_messages: u64 = 0
     pub started_ms: u64 = 0
+    /// Our own certificate, for the TLS listeners.
+    pub tls: Option<aorta.tls.Context> = .None
+    /// What each uplink speaks TLS with, if it does.
+    pub uplink_tls: Vec<Option<aorta.tls.Context>> = []
 }
 
 /// The socket side of an uplink or a Modbus device.
 priv struct Link {
-    key: Option<std.SlotMap.Key<std.os.Fd>> = .None
+    key: Option<aorta.wire.Key> = .None
     /// Addresses the host name stands for, and which one to try next.
     addrs: Vec<std.sys.SocketAddr> = []
     turn: u64 = 0
@@ -63,65 +51,38 @@ priv struct Link {
 priv struct Question { far: u32, host: str }
 priv struct Answer { far: u32, hosts: Vec<str> }
 
-/// Sockets by key, with what each is for beside them.
-priv linear struct Socks {
-    fds: std.SlotMap<std.os.Fd>
-    roles: Vec<Role>
-}
-
-priv fn slot(key: std.SlotMap.Key<std.os.Fd>) -> u64 { key.raw() & 0xffff_ffff }
-
-priv struct Loop {
-    poller: std.sys.Poller
-    /// The socket of each broker connection.
-    mqtt: Vec<std.SlotMap.Key<std.os.Fd>>
-    /// Listeners that ran out of file descriptors, waiting for the next tick.
-    paused: Vec<std.SlotMap.Key<std.os.Fd>>
-    /// The socket of each HTTP connection.
-    http: Vec<std.SlotMap.Key<std.os.Fd>> = []
+/// Where the sockets of the state machines are.
+priv struct Desk {
+    mqtt: Vec<aorta.wire.Key> = []
+    http: Vec<aorta.wire.Key> = []
     /// Uplinks first, then Modbus devices.
     links: Vec<Link>
+    coap: Option<aorta.wire.Key> = .None
     /// CoAP answers, held back until their readings are on disk.
     coap_out: Vec<(std.sys.SocketAddr, Vec<u8>)> = []
-    coap: Option<std.SlotMap.Key<std.os.Fd>> = .None
     datagram: std.bytes.Bytes
+    /// HTTP connections with an answer to write.
+    http_dirty: Vec<u32> = []
     /// When a Modbus device next needs attention.
     devices_due: u64 = 0
 }
 
-priv const READ_CHUNK: u64 = 65_536
+/// All a turn may touch outside the process.
+pub layer Io = { std.sys.Host, aorta.tls.Native }
+
 priv const TICK_MS: u64 = 1000
 priv const HTTP_IDLE_MS: u64 = 60_000
-priv const LISTEN_BACKLOG: i32 = 1024
 
-priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("aorta: $text") }
 
-priv fn add(mut l: Loop, mut socks: Socks, move fd: std.os.Fd, role: Role) -> std.SlotMap.Key<std.os.Fd>
-    needs { std.sys.Poll } fails { std.sys.IoError }
-{
-    let key = socks.fds.insert(move fd)
-    let i = slot(key)
-    while socks.roles.len() <= i { socks.roles.push(role) }
-    socks.roles[i] = role
-    if socks.fds.get_view(key) is .Some(fd) {
-        std.sys.Poll.register_fd(mut l.poller, std.os.Fd.borrow(fd), std.sys.Token { raw: key.raw() }, readable())?
-    }
-    key
-}
-
-priv fn drop_sock(mut l: Loop, mut socks: Socks, key: std.SlotMap.Key<std.os.Fd>) needs { std.sys.Poll, std.sys.Net } {
-    if socks.fds.remove(key) is .Some(fd) {
-        let _ = try std.sys.Poll.deregister_fd(mut l.poller, std.os.Fd.borrow(fd))
-        std.sys.Net.close_quiet(move fd)
-    }
-}
-
-pub fn run(cfg: Config, mut w: World) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn run(cfg: Config, mut w: World) needs { Io, std.tasks.Tasks } fails { std.sys.IoError } {
     // Opened before any other thread exists, so that all of them leave the signals to it.
     let watcher = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move watcher) ?? ()
-    let l = Loop { poller: std.sys.Poll.open()?, mqtt: [], paused: [], datagram: std.bytes.Bytes.new(), links: [Link {} for _ in 0..w.b.flows.uplinks.len() + w.devices.len()] }
-    let waker = l.poller.waker(std.sys.WAKE_TOKEN)?
+    let net = aorta.wire.Wires.new(w.b.limits.max_packet)?
+    defer net.close()
+    let waker = net.poller.waker(std.sys.WAKE_TOKEN)?
     defer waker.release()
     let questions: std.sync.Channel<Question> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move questions)
@@ -129,12 +90,11 @@ pub fn run(cfg: Config, mut w: World) needs { std.sys.Host, std.tasks.Tasks } fa
     defer std.sync.Channel.release(move answers)
     let done: Result<(), std.sys.IoError> = scope {
         let resolver = fork { resolve(questions, answers, waker) }
-        let r = try turn(cfg, mut w, mut l, watcher, questions, answers)
+        let r = try turn(cfg, mut w, mut net, watcher, questions, answers)
         std.sync.Channel.close(questions)
         resolver.cancel()
         r
     }
-    let _ = try std.sys.Poll.close(mut l.poller)
     done?
 }
 
@@ -146,31 +106,33 @@ priv fn resolve(questions: std.sync.Channel<Question>, answers: std.sync.Channel
     }
 }
 
+priv fn open_doors(cfg: Config, mut d: Desk, mut net: aorta.wire.Wires) needs { Io } fails { std.sys.IoError } {
+    let doors: [(Option<std.sys.SocketAddr>, aorta.wire.Kind, bool, str); 4] = [
+        (cfg.mqtt, .MqttListener, false, "MQTT"), (cfg.mqtt_tls, .MqttListener, true, "MQTT with TLS")
+        (cfg.http, .HttpListener, false, "HTTP"), (cfg.http_tls, .HttpListener, true, "HTTP with TLS")
+    ]
+    for (addr, kind, secure, name) in doors {
+        if addr is .Some(a) {
+            net.listen(a, aorta.wire.Role { kind, peer: 0, secure })?
+            say("$name on ${a.text()}")
+        }
+    }
+    if cfg.coap is .Some(a) {
+        d.coap = .Some(net.bind(a, aorta.wire.Role { kind: .Coap, peer: 0 })?)
+        say("CoAP on ${a.text()}")
+    }
+}
+
 priv fn turn(
-    cfg: Config, mut w: World, mut l: Loop, watcher: std.sys.SignalWatcher
+    cfg: Config, mut w: World, mut net: aorta.wire.Wires, watcher: std.sys.SignalWatcher
     questions: std.sync.Channel<Question>, answers: std.sync.Channel<Answer>
-) needs { std.sys.Host } fails { std.sys.IoError } {
-    let socks = Socks { fds: std.SlotMap.new(), roles: [] }
-    defer close_all(move socks)
+) needs { Io } fails { std.sys.IoError } {
+    let d = Desk { links: [Link {} for _ in 0..w.b.flows.uplinks.len() + w.devices.len()], datagram: std.bytes.Bytes.new() }
     let signal_token = std.sys.Token { raw: 1 }
     if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
-        std.sys.Poll.register_fd(mut l.poller, fd, signal_token, readable())?
+        std.sys.Poll.register_fd(mut net.poller, fd, signal_token, std.sys.Interest.of(.Readable))?
     }
-    if cfg.mqtt is .Some(addr) {
-        let fd = listen(addr)?
-        let _ = add(mut l, mut socks, move fd, Role { kind: .MqttListener, peer: 0 })?
-        std.sys.Stdio.eprintln("aorta: MQTT on ${addr.text()}")
-    }
-    if cfg.http is .Some(addr) {
-        let fd = listen(addr)?
-        let _ = add(mut l, mut socks, move fd, Role { kind: .HttpListener, peer: 0 })?
-        std.sys.Stdio.eprintln("aorta: HTTP on ${addr.text()}")
-    }
-    if cfg.coap is .Some(addr) {
-        let fd = bind(addr)?
-        l.coap = .Some(add(mut l, mut socks, move fd, Role { kind: .Coap, peer: 0 })?)
-        std.sys.Stdio.eprintln("aorta: CoAP on ${addr.text()}")
-    }
+    open_doors(cfg, mut d, mut net)?
     w.started_ms = now_ms()
 
     let events: Vec<std.sys.PollEvent> = []
@@ -184,9 +146,9 @@ priv fn turn(
         let start = now_ms()
         let until = next_tick
         for u in w.b.flows.uplinks { until = std.num.min<u64>(until, u.wake_at(start)) }
-        if w.devices.len() > 0 { until = std.num.min<u64>(until, l.devices_due) }
+        if w.devices.len() > 0 { until = std.num.min<u64>(until, d.devices_due) }
         let wait = if busy || until <= start { 0 } else { until - start }
-        let _ = std.sys.Poll.wait(mut l.poller, mut events, .Some(wait * 1_000_000))?
+        let _ = std.sys.Poll.wait(mut net.poller, mut events, .Some(wait * 1_000_000))?
         let now = now_ms()
         w.b.flows.wall_ms = std.num.max<i64>(std.time.wall_ns(), 0).to_u64() / 1_000_000
         for e in events {
@@ -194,70 +156,63 @@ priv fn turn(
                 if std.sys.Signals.try_recv(watcher)? is .Some(_) {
                     // A second signal means now.
                     if deadline != 0 { return }
-                    std.sys.Stdio.eprintln("aorta: stopping")
+                    say("stopping")
                     deadline = now + cfg.drain_ms
                     w.b.shutdown()
                 }
                 continue
             }
-            if e.token.raw == std.sys.WAKE_TOKEN.raw { continue }
-            let .Some(key) = std.SlotMap.Key.from_raw<std.os.Fd>(e.token.raw) else { continue }
             // The socket may have closed earlier in this same batch.
-            if !socks.fds.contains(key) { continue }
-            let role = socks.roles[slot(key)]
+            let .Some((key, role)) = net.find(e.token) else { continue }
+            let max = if deadline == 0 { cfg.max_conns } else { 0 }
+            let reads = e.readable || e.hangup || e.error
             match role.kind {
-                .MqttListener => accept(mut l, mut socks, mut w, key, if deadline == 0 { cfg.max_conns } else { 0 }, now)
+                .MqttListener => accept_mqtt(mut d, mut net, mut w, key, role.secure, max, now)
+                .HttpListener => accept_http(mut d, mut net, mut w, key, role.secure, max, now)
+                .Coap => read_coap(mut d, net, mut w, key, cfg.coap_prefix, now)
                 .Mqtt => {
-                    if e.readable || e.hangup || e.error { read_mqtt(mut l, mut socks, mut w, key, role.peer, now) }
-                    if e.writable && socks.fds.contains(key) { write_mqtt(mut l, mut socks, mut w, role.peer, now) }
+                    if reads { read_mqtt(d, mut net, mut w, key, role.peer, now) }
+                    if e.writable && net.find(e.token) is .Some(_) { write_mqtt(d, mut net, mut w, role.peer, now) }
                 }
-                .Far => far_ready(mut l, mut socks, mut w, key, role.peer.to_u64(), now)
-                .HttpListener => accept_http(mut l, mut socks, mut w, key, if deadline == 0 { cfg.max_conns } else { 0 }, now)
                 .Http => {
-                    if e.readable || e.hangup || e.error { read_http(mut l, mut socks, mut w, key, role.peer, cfg.http_prefix, now) }
-                    if e.writable && socks.fds.contains(key) { write_http(mut l, mut socks, mut w, role.peer) }
+                    if reads { read_http(mut d, mut net, mut w, key, role.peer, cfg, now) }
+                    if e.writable && net.find(e.token) is .Some((_, r)) && r.kind is .Http { d.http_dirty.push(role.peer) }
                 }
-                .Coap => read_coap(mut l, socks, mut w, key, cfg.coap_prefix, now)
+                .Far => far_ready(mut d, mut net, mut w, key, role.peer.to_u64(), now)
             }
         }
-        while answers.try_recv() is .Ok(a) { answered(mut l, mut socks, mut w, a, now) }
+        while answers.try_recv() is .Ok(a) { answered(mut d, mut net, mut w, a, now) }
         if now >= next_tick {
             next_tick = now + TICK_MS
             ticks += 1
             w.b.tick(now)
             for i in 0..w.b.flows.uplinks.len() {
-                if (try w.b.flows.uplinks[i].tick(now)) is .Err(e) { lose(mut l, mut socks, mut w, i, e.why, now) }
+                if (try w.b.flows.uplinks[i].tick(now)) is .Err(e) { lose(mut d, mut net, mut w, i, e.why, now) }
                 if ticks % 5 == 0 { w.b.flows.uplinks[i].log.checkpoint() }
             }
-            for c in w.http.idle(now, HTTP_IDLE_MS) { drop_http(mut l, mut socks, mut w, c) }
-            for key in std.mem.take(mut l.paused) {
-                if socks.fds.get_view(key) is .Some(fd) {
-                    std.sys.Poll.register_fd(mut l.poller, std.os.Fd.borrow(fd), std.sys.Token { raw: key.raw() }, readable())?
-                }
-            }
+            for c in w.http.idle(now, HTTP_IDLE_MS) { drop_http(d, mut net, mut w, c) }
+            net.resume()
         }
-        if w.devices.len() > 0 && now >= l.devices_due { run_devices(mut l, mut socks, mut w, questions, now) }
+        if w.devices.len() > 0 && now >= d.devices_due { run_devices(mut d, mut net, mut w, questions, now) }
         // Readings reach the disk before their devices hear that they arrived.
         for i in 0..w.b.flows.uplinks.len() { w.b.flows.uplinks[i].log.sync() }
         // Closing a connection can publish its will, which gives others something to send.
-        flush(mut l, mut socks, mut w, mut dirty, now)
-        answer_coap(mut l, socks)
-        for c in 0..w.http.conns.len() {
-            if w.http.conns[c].live && !w.http.conns[c].tx.is_empty() && !http_waiting(l, socks, c) { write_http(mut l, mut socks, mut w, c.to_u32()) }
-        }
+        flush(d, mut net, mut w, mut dirty, now)
+        answer_coap(mut d, net)
+        for c in std.mem.take(mut d.http_dirty) { write_http(d, mut net, mut w, c) }
         busy = false
         let waiting: u64 = 0
         let hope = false
         for i in 0..w.b.flows.uplinks.len() {
-            if w.b.flows.uplinks[i].wants_dial(now) { dial(mut l, mut socks, mut w, i, questions, now) }
-            if feed(mut l, mut socks, mut w, i, now) { busy = true }
+            if w.b.flows.uplinks[i].wants_dial(now) { dial(mut d, mut net, mut w, i, questions, now) }
+            if feed(mut d, mut net, mut w, i, now) { busy = true }
             let left = w.b.flows.uplinks[i].log.pending()
             waiting += left
             if left > 0 && w.b.flows.uplinks[i].state is .Up { hope = true }
         }
         // Readings for a cloud that is away are not worth waiting for.
         if deadline != 0 && (!hope || now >= deadline) {
-            if waiting > 0 { std.sys.Stdio.eprintln("aorta: $waiting readings were not delivered${if w.b.flows.uplinks[0].log.is_durable() { "; they are on disk" } else { " and are lost, since [spool] has no dir" }}") }
+            if waiting > 0 { say("$waiting readings were not delivered${if w.b.flows.uplinks[0].log.is_durable() { "; they are on disk" } else { " and are lost, since [spool] has no dir" }}") }
             break
         }
     }
@@ -267,373 +222,129 @@ priv fn turn(
     }
 }
 
-priv fn is_uplink(w: World, i: u64) -> bool { i < w.b.flows.uplinks.len() }
-priv fn device_at(w: World, i: u64) -> u64 { i - w.b.flows.uplinks.len() }
+// MQTT devices
 
-priv fn far_host(w: World, i: u64) -> str { if is_uplink(w, i) { w.b.flows.uplinks[i].cfg.host.clone() } else { w.devices[device_at(w, i)].cfg.host.clone() } }
-priv fn far_port(w: World, i: u64) -> u16 { if is_uplink(w, i) { w.b.flows.uplinks[i].cfg.port } else { w.devices[device_at(w, i)].cfg.port } }
-priv fn far_state(w: World, i: u64) -> aorta.uplink.State { if is_uplink(w, i) { w.b.flows.uplinks[i].state } else { w.devices[device_at(w, i)].state } }
-priv fn far_name(w: World, i: u64) -> str {
-    if is_uplink(w, i) { "uplink ${w.b.flows.uplinks[i].cfg.name}" } else { "modbus ${w.devices[device_at(w, i)].cfg.name}" }
-}
-
-priv fn far_connected(mut w: World, i: u64, now: u64) {
-    if is_uplink(w, i) { w.b.flows.uplinks[i].connected(now) } else { let d = device_at(w, i); w.devices[d].connected(now) }
-}
-
-/// Starts connecting, by way of the resolver when there is a host name.
-priv fn dial(mut l: Loop, mut socks: Socks, mut w: World, i: u64, questions: std.sync.Channel<Question>, now: u64) needs { std.sys.Host } {
-    if is_uplink(w, i) { w.b.flows.uplinks[i].dialing(now) } else { let d = device_at(w, i); w.devices[d].dialing(now) }
-    let host = far_host(w, i)
-    let literal: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_bytes("$host:${far_port(w, i)}")
-    if literal is .Some(a) {
-        connect(mut l, mut socks, mut w, i, a, now)
-        return
-    }
-    // Every address found last time gets a try before asking again.
-    if l.links[i].turn < l.links[i].addrs.len() {
-        let a = l.links[i].addrs[l.links[i].turn]
-        l.links[i].turn += 1
-        connect(mut l, mut socks, mut w, i, a, now)
-        return
-    }
-    let _ = questions.try_send(Question { far: i.to_u32(), host: move host })
-}
-
-priv fn answered(mut l: Loop, mut socks: Socks, mut w: World, a: Answer, now: u64) needs { std.sys.Host } {
-    let i = a.far.to_u64()
-    // The answer may come after the dial timed out.
-    if !(far_state(w, i) is .Dialing) || l.links[i].key is .Some(_) { return }
-    l.links[i].addrs = std.sys.SocketAddr.from_dns(a.hosts, far_port(w, i)) ?? []
-    l.links[i].turn = 1
-    if l.links[i].addrs.is_empty() {
-        lose(mut l, mut socks, mut w, i, "cannot find the host ${far_host(w, i)}", now)
-        return
-    }
-    connect(mut l, mut socks, mut w, i, l.links[i].addrs[0], now)
-}
-
-priv fn connect(mut l: Loop, mut socks: Socks, mut w: World, i: u64, addr: std.sys.SocketAddr, now: u64) needs { std.sys.Host } {
-    let role = Role { kind: .Far, peer: i.to_u32() }
-    let started = match (try std.sys.Net.connect_start(addr)) {
-        .Ok(s) => s
-        .Err(e) => return lose(mut l, mut socks, mut w, i, "cannot reach ${addr.text()}: ${e.kind.message()}", now)
-    }
-    let (fd, ready) = match move started {
-        .Connected { fd } => (fd, true)
-        .InProgress { fd } => (fd, false)
-    }
-    match (try add(mut l, mut socks, move fd, role)) {
-        .Err(e) => lose(mut l, mut socks, mut w, i, e.kind.message(), now)
-        .Ok(key) => {
-            l.links[i].key = .Some(key)
-            if ready { l.devices_due = 0; far_connected(mut w, i, now) } else { watch(mut l, mut socks, key, true) }
-        }
-    }
-}
-
-/// Closes the socket and tells the operator, once per change.
-priv fn lose(mut l: Loop, mut socks: Socks, mut w: World, i: u64, why: str, now: u64) needs { std.sys.Host } {
-    if l.links[i].key is .Some(key) { drop_sock(mut l, mut socks, key) }
-    l.links[i].key = .None
-    let retry_at: u64 = 0
-    if is_uplink(w, i) {
-        w.b.flows.uplinks[i].lost(why, now)
-        retry_at = w.b.flows.uplinks[i].retry_at
-    } else {
-        let d = device_at(w, i)
-        w.devices[d].lost(why, now)
-        retry_at = w.devices[d].retry_at
-        l.devices_due = 0
-    }
-    if retry_at > now && (l.links[i].was_up || l.links[i].said != why) {
-        std.sys.Stdio.eprintln("aorta: ${far_name(w, i)} is down: $why")
-        l.links[i].said = why.clone()
-        l.links[i].was_up = false
-    }
-}
-
-priv fn far_ready(mut l: Loop, mut socks: Socks, mut w: World, key: std.SlotMap.Key<std.os.Fd>, i: u64, now: u64) needs { std.sys.Host } {
-    let .Some(fd) = socks.fds.get_view(key) else { return }
-    if far_state(w, i) is .Dialing {
-        if (try std.sys.Net.connect_finish(fd)) is .Err(e) {
-            return lose(mut l, mut socks, mut w, i, "cannot connect to ${far_host(w, i)}:${far_port(w, i)}: ${e.kind.message()}", now)
-        }
-        l.devices_due = 0
-        far_connected(mut w, i, now)
-        if is_uplink(w, i) { return }
-        watch(mut l, mut socks, key, false)
-    } else {
-        let ended = if is_uplink(w, i) { read_uplink(fd, mut w, i, now) } else { let d = device_at(w, i); l.devices_due = 0; read_device(fd, mut w, d, now) }
-        if ended.len() > 0 { return lose(mut l, mut socks, mut w, i, ended, now) }
-    }
-    if far_state(w, i) is .Up && !l.links[i].was_up {
-        l.links[i].was_up = true
-        l.links[i].said = ""
-        std.sys.Stdio.eprintln("aorta: ${far_name(w, i)} is up")
-    }
-}
-
-/// Reads what an uplink sent. Answers why the connection has to end, or nothing.
-priv fn read_uplink(fd: std.os.Fd, mut w: World, i: u64, now: u64) -> str needs { std.sys.Host } {
-    let ended = ""
-    match (try std.sys.Net.recv_upto(fd, mut w.b.flows.uplinks[i].rx, READ_CHUNK)) {
-        .Ok(n) => {
-            if n == 0 {
-                ended = "connection closed"
-            } else if (try w.b.flows.uplinks[i].input(now)) is .Err(e) {
-                ended = e.why.clone()
-            }
-        }
-        .Err(e) => { if !(e.kind is .WouldBlock) { ended = e.kind.message() } }
-    }
-    for m in std.mem.take(mut w.b.flows.uplinks[i].inbound) { w.b.publish(m.topic, m.payload, false, now) }
-    ended
-}
-
-priv fn read_device(fd: std.os.Fd, mut w: World, d: u64, now: u64) -> str needs { std.sys.Host } {
-    match (try std.sys.Net.recv_upto(fd, mut w.devices[d].rx, READ_CHUNK)) {
-        .Ok(n) => {
-            if n == 0 { return "connection closed" }
-            if (try w.devices[d].input(now)) is .Err(e) { return e.why.clone() }
-        }
-        .Err(e) => { return if e.kind is .WouldBlock { "" } else { e.kind.message() } }
-    }
-    if w.devices[d].ready {
-        w.devices[d].ready = false
-        w.b.publish(w.devices[d].cfg.topic, w.devices[d].body, false, now)
-    }
-    ""
-}
-
-/// Lets every Modbus device do what is due, and notes when the next one is.
-priv fn run_devices(mut l: Loop, mut socks: Socks, mut w: World, questions: std.sync.Channel<Question>, now: u64) needs { std.sys.Host } {
-    let base = w.b.flows.uplinks.len()
-    for d in 0..w.devices.len() {
-        if w.devices[d].wants_dial(now) { dial(mut l, mut socks, mut w, base + d, questions, now) }
-        if (try w.devices[d].step(now)) is .Err(e) { lose(mut l, mut socks, mut w, base + d, e.why, now) }
-        if l.links[base + d].key is .Some(key) && !w.devices[d].tx.is_empty() {
-            if socks.fds.get_view(key) is .Some(fd) {
-                // Requests are 12 bytes, so they fit whole or the connection is stuck.
-                match (try std.sys.Net.send_from(fd, w.devices[d].tx, 0)) {
-                    .Ok(n) if n == w.devices[d].tx.len() => w.devices[d].tx.clear()
-                    _ => lose(mut l, mut socks, mut w, base + d, "cannot send", now)
-                }
-            }
-        }
-    }
-    let due = now + TICK_MS
-    for d in w.devices { due = std.num.min<u64>(due, d.wake_at()) }
-    l.devices_due = due
-}
-
-/// Fills an uplink's window and writes it out. Answers whether there is more it could send now.
-priv fn feed(mut l: Loop, mut socks: Socks, mut w: World, i: u64, now: u64) -> bool needs { std.sys.Host } {
-    let .Some(key) = l.links[i].key else { return false }
-    if w.b.flows.uplinks[i].state is .Dialing { return false }
-    for _ in 0..8 {
-        w.b.flows.uplinks[i].fill(now)
-        if w.b.flows.uplinks[i].tx.is_empty() { watch(mut l, mut socks, key, false); return false }
-        let .Some(fd) = socks.fds.get_view(key) else { return false }
-        while w.b.flows.uplinks[i].sent < w.b.flows.uplinks[i].tx.len() {
-            match (try std.sys.Net.send_from(fd, w.b.flows.uplinks[i].tx, w.b.flows.uplinks[i].sent)) {
-                .Ok(n) => { w.b.flows.uplinks[i].sent += n }
-                .Err(e) => {
-                    if e.kind is .WouldBlock { watch(mut l, mut socks, key, true); return false }
-                    lose(mut l, mut socks, mut w, i, e.kind.message(), now)
-                    return false
-                }
-            }
-        }
-        w.b.flows.uplinks[i].tx.clear()
-        w.b.flows.uplinks[i].sent = 0
-    }
-    true
-}
-
-/// Asks to hear about room to write, or not.
-priv fn watch(mut l: Loop, mut socks: Socks, key: std.SlotMap.Key<std.os.Fd>, writing: bool) needs { std.sys.Poll } {
-    let s = slot(key)
-    if socks.roles[s].writing == writing { return }
-    let .Some(fd) = socks.fds.get_view(key) else { return }
-    socks.roles[s].writing = writing
-    let want = if writing { readable().with(.Writable) } else { readable() }
-    let _ = try std.sys.Poll.modify_fd(mut l.poller, std.os.Fd.borrow(fd), std.sys.Token { raw: key.raw() }, want)
-}
-
-priv fn listen(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
-    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: LISTEN_BACKLOG })?
-    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
-        std.sys.Net.close_quiet(move fd)
-        fail e
-    }
-    fd
-}
-
-priv fn close_all(move s: Socks) needs { std.sys.Net } {
-    let Socks { fds, .. } = move s
-    for fd in move fds.into_values() { std.sys.Net.close_quiet(move fd) }
-}
-
-priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
-
-priv fn flush(mut l: Loop, mut socks: Socks, mut w: World, mut dirty: Vec<u32>, now: u64)
-    needs { std.sys.Net, std.sys.Poll }
-{
+priv fn flush(d: Desk, mut net: aorta.wire.Wires, mut w: World, mut dirty: Vec<u32>, now: u64) needs { Io } {
     while !w.b.dirty.is_empty() {
         w.b.take_dirty(mut dirty)
-        for c in dirty { write_mqtt(mut l, mut socks, mut w, c, now) }
+        for c in dirty { write_mqtt(d, mut net, mut w, c, now) }
     }
 }
 
-priv fn accept(mut l: Loop, mut socks: Socks, mut w: World, listener: std.SlotMap.Key<std.os.Fd>, max: u64, now: u64)
-    needs { std.sys.Net, std.sys.Poll }
-{
+priv fn accept_mqtt(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, listener: aorta.wire.Key, secure: bool, max: u64, now: u64) needs { Io } {
     for _ in 0..256 {
-        let .Some(lfd) = socks.fds.get_view(listener) else { return }
-        match (try std.sys.Net.accept_nonblocking(lfd)) {
-            .Ok(fd) => {
-                if w.b.open_conns() >= max {
-                    std.sys.Net.close_quiet(move fd)
-                    continue
-                }
-                let c = w.b.open(now)
-                match (try add(mut l, mut socks, move fd, Role { kind: .Mqtt, peer: c })) {
-                    .Ok(key) => {
-                        let i = c.to_u64()
-                        while l.mqtt.len() <= i { l.mqtt.push(key) }
-                        l.mqtt[i] = key
-                    }
-                    .Err(_) => w.b.closed(c, now)
-                }
-            }
-            .Err(e) => {
-                if !(e.kind is .WouldBlock) {
-                    // Out of descriptors, most likely. Polling again at once would spin.
-                    let _ = try std.sys.Poll.deregister_fd(mut l.poller, std.os.Fd.borrow(lfd))
-                    l.paused.push(listener)
-                }
-                return
-            }
+        let .Some(fd) = net.accept(listener) else { return }
+        if w.b.open_conns() >= max { std.sys.Net.close_quiet(move fd); continue }
+        let c = w.b.open(now)
+        match (try net.add(move fd, aorta.wire.Role { kind: .Mqtt, peer: c }, if secure { w.tls } else { .None }, "")) {
+            .Ok(key) => seat(mut d.mqtt, c, key)
+            .Err(_) => w.b.closed(c, now)
         }
     }
 }
 
-priv fn read_mqtt(mut l: Loop, mut socks: Socks, mut w: World, key: std.SlotMap.Key<std.os.Fd>, c: u32, now: u64)
-    needs { std.sys.Net, std.sys.Poll }
-{
-    let .Some(fd) = socks.fds.get_view(key) else { return }
-    match (try std.sys.Net.recv_upto(fd, mut w.b.conns[c.to_u64()].rx, READ_CHUNK)) {
-        .Ok(n) => {
-            if n == 0 { hang_up(mut l, mut socks, mut w, c, now) } else { w.b.input(c, now) }
-        }
-        .Err(e) => {
-            if !(e.kind is .WouldBlock) { hang_up(mut l, mut socks, mut w, c, now) }
-        }
+priv fn seat(mut seats: Vec<aorta.wire.Key>, c: u32, key: aorta.wire.Key) {
+    while seats.len() <= c.to_u64() { seats.push(key) }
+    seats[c.to_u64()] = key
+}
+
+priv fn read_mqtt(d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, c: u32, now: u64) needs { Io } {
+    match net.receive(key, mut w.b.conns[c.to_u64()].rx) {
+        .Done => w.b.input(c, now)
+        .Wait => ()
+        .Gone(_) => drop_mqtt(d, mut net, mut w, c, now)
     }
 }
 
-priv fn hang_up(mut l: Loop, mut socks: Socks, mut w: World, c: u32, now: u64) needs { std.sys.Net, std.sys.Poll } {
-    drop_sock(mut l, mut socks, l.mqtt[c.to_u64()])
+priv fn drop_mqtt(d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32, now: u64) needs { Io } {
+    net.drop(d.mqtt[c.to_u64()])
     w.b.closed(c, now)
 }
 
-/// Writes what the connection has pending, and asks to be told when a full socket has room again.
-priv fn write_mqtt(mut l: Loop, mut socks: Socks, mut w: World, c: u32, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn write_mqtt(d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32, now: u64) needs { Io } {
     let i = c.to_u64()
     if !w.b.conns[i].live { return }
-    let key = l.mqtt[i]
-    let .Some(fd) = socks.fds.get_view(key) else { return }
-    let full = false
-    while w.b.conns[i].sent < w.b.conns[i].tx.len() {
-        match (try std.sys.Net.send_from(fd, w.b.conns[i].tx, w.b.conns[i].sent)) {
-            .Ok(n) => { w.b.conns[i].sent += n }
-            .Err(e) => {
-                if !(e.kind is .WouldBlock) { return hang_up(mut l, mut socks, mut w, c, now) }
-                full = true
-                break
-            }
+    let key = d.mqtt[i]
+    match net.send(key, mut w.b.conns[i].tx, mut w.b.conns[i].sent) {
+        .Gone(_) => drop_mqtt(d, mut net, mut w, c, now)
+        .Wait => ()
+        .Done => if w.b.conns[i].closing {
+            net.goodbye(key)
+            drop_mqtt(d, mut net, mut w, c, now)
         }
     }
-    if !full {
-        w.b.conns[i].tx.clear()
-        w.b.conns[i].sent = 0
-        if w.b.conns[i].closing {
-            let _ = try std.sys.Net.shutdown_write(fd)
-            return hang_up(mut l, mut socks, mut w, c, now)
-        }
-    } else if w.b.conns[i].sent > 262_144 {
-        w.b.conns[i].tx.consume(w.b.conns[i].sent)
-        w.b.conns[i].sent = 0
-    }
-    watch(mut l, mut socks, key, full)
 }
 
-priv fn bind(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
-    let fd = std.sys.bind_udp(addr)?
-    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
-        std.sys.Net.close_quiet(move fd)
-        fail e
-    }
-    fd
-}
+// HTTP
 
-priv fn accept_http(mut l: Loop, mut socks: Socks, mut w: World, listener: std.SlotMap.Key<std.os.Fd>, max: u64, now: u64)
-    needs { std.sys.Net, std.sys.Poll }
-{
+priv fn accept_http(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, listener: aorta.wire.Key, secure: bool, max: u64, now: u64) needs { Io } {
     for _ in 0..64 {
-        let .Some(lfd) = socks.fds.get_view(listener) else { return }
-        match (try std.sys.Net.accept_nonblocking(lfd)) {
-            .Ok(fd) => {
-                if w.http.open_conns() >= max { std.sys.Net.close_quiet(move fd); continue }
-                let c = w.http.open(now)
-                match (try add(mut l, mut socks, move fd, Role { kind: .Http, peer: c })) {
-                    .Ok(key) => {
-                        while l.http.len() <= c.to_u64() { l.http.push(key) }
-                        l.http[c.to_u64()] = key
-                    }
-                    .Err(_) => w.http.closed(c)
-                }
-            }
-            .Err(e) => {
-                if !(e.kind is .WouldBlock) {
-                    let _ = try std.sys.Poll.deregister_fd(mut l.poller, std.os.Fd.borrow(lfd))
-                    l.paused.push(listener)
-                }
-                return
-            }
+        let .Some(fd) = net.accept(listener) else { return }
+        if w.http.open_conns() >= max { std.sys.Net.close_quiet(move fd); continue }
+        let c = w.http.open(now)
+        match (try net.add(move fd, aorta.wire.Role { kind: .Http, peer: c }, if secure { w.tls } else { .None }, "")) {
+            .Ok(key) => seat(mut d.http, c, key)
+            .Err(_) => w.http.closed(c)
         }
     }
 }
 
-priv fn drop_http(mut l: Loop, mut socks: Socks, mut w: World, c: u32) needs { std.sys.Net, std.sys.Poll } {
-    drop_sock(mut l, mut socks, l.http[c.to_u64()])
+priv fn drop_http(d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32) needs { Io } {
+    net.drop(d.http[c.to_u64()])
     w.http.closed(c)
 }
 
-priv fn http_waiting(l: Loop, socks: Socks, c: u64) -> bool { socks.roles[slot(l.http[c])].writing }
+priv fn read_http(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, c: u32, cfg: Config, now: u64) needs { Io } {
+    match net.receive(key, mut w.http.conns[c.to_u64()].rx) {
+        .Wait => return
+        .Gone(_) => return drop_http(d, mut net, mut w, c)
+        .Done => ()
+    }
+    // The status page looks at all of `w`, so the server steps aside while it answers.
+    let http = std.mem.replace(mut w.http, aorta.http.Server.new(0))
+    http.input(c, now) { r => respond(mut w, r, cfg, now) }
+    w.http = move http
+    if w.http.conns[c.to_u64()].upgraded { become_mqtt(mut d, mut net, mut w, key, c, now) } else { d.http_dirty.push(c) }
+}
 
-priv fn read_http(mut l: Loop, mut socks: Socks, mut w: World, key: std.SlotMap.Key<std.os.Fd>, c: u32, prefix: str, now: u64)
-    needs { std.sys.Net, std.sys.Poll }
-{
-    let .Some(fd) = socks.fds.get_view(key) else { return }
-    match (try std.sys.Net.recv_upto(fd, mut w.http.conns[c.to_u64()].rx, READ_CHUNK)) {
-        .Ok(n) => {
-            if n == 0 { return drop_http(mut l, mut socks, mut w, c) }
-            serve_http(mut w, c, prefix, now)
+/// A browser asked for a WebSocket, so its connection goes on as an MQTT client.
+priv fn become_mqtt(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, c: u32, now: u64) needs { Io } {
+    let i = c.to_u64()
+    // The answer is about 150 bytes on a fresh connection. If that does not fit, give up on it.
+    if !(net.send(key, mut w.http.conns[i].tx, mut w.http.conns[i].sent) is .Done) { return drop_http(d, mut net, mut w, c) }
+    let rest = std.mem.take(mut w.http.conns[i].rx)
+    w.http.closed(c)
+    let m = w.b.open(now)
+    seat(mut d.mqtt, m, key)
+    net.reassign(key, aorta.wire.Role { kind: .Mqtt, peer: m })
+    net.upgrade(key, rest)
+}
+
+priv fn write_http(d: Desk, mut net: aorta.wire.Wires, mut w: World, c: u32) needs { Io } {
+    let i = c.to_u64()
+    if !w.http.conns[i].live { return }
+    let key = d.http[i]
+    match net.send(key, mut w.http.conns[i].tx, mut w.http.conns[i].sent) {
+        .Gone(_) => drop_http(d, mut net, mut w, c)
+        .Wait => ()
+        .Done => if w.http.conns[i].closing {
+            net.goodbye(key)
+            drop_http(d, mut net, mut w, c)
         }
-        .Err(e) => { if !(e.kind is .WouldBlock) { drop_http(mut l, mut socks, mut w, c) } }
     }
 }
 
-priv fn serve_http(mut w: World, c: u32, prefix: str, now: u64) {
-    // The status page looks at all of `w`, so the server steps aside while it answers.
-    let http = std.mem.replace(mut w.http, aorta.http.Server.new(0))
-    http.input(c, now) { r => respond(mut w, r, prefix, now) }
-    w.http = move http
+/// A page on another site must not use a visitor's browser to reach a gateway on their network.
+priv fn welcome(r: aorta.http.Request, origins: [str]) -> bool {
+    if r.origin.is_empty() { return true }
+    for o in origins { if o == "*" || r.origin.view_of().eq(o) { return true } }
+    let o: [u8] = r.origin
+    let at = o.find(0, o.len(), "://")
+    at < o.len() && !r.host.is_empty() && o[at + 3..].eq(r.host)
 }
 
-priv fn respond(mut w: World, r: aorta.http.Request, prefix: str, now: u64) -> aorta.http.Reply {
+priv fn respond(mut w: World, r: aorta.http.Request, cfg: Config, now: u64) -> aorta.http.Reply {
+    if !welcome(r, cfg.origins) { return aorta.http.Reply { status: 403 } }
     match r.method {
         .Other => aorta.http.Reply { status: 405 }
         .Get | .Head => {
@@ -643,12 +354,13 @@ priv fn respond(mut w: World, r: aorta.http.Request, prefix: str, now: u64) -> a
             if r.path.view_of().eq("metrics") {
                 return aorta.http.Reply { status: 200, kind: "text/plain; version=0.0.4", body: aorta.status.metrics(w, now) }
             }
+            if r.path.view_of().eq("mqtt") && r.upgrade { return aorta.http.Reply { status: 101 } }
             aorta.http.Reply { status: 404 }
         }
         .Send => {
             if !logged_in(w.b, r.auth) { return aorta.http.Reply { status: 401 } }
             let topic: Vec<u8> = []
-            topic.push_str(prefix)
+            topic.push_str(cfg.http_prefix)
             topic.push_bytes(r.path)
             let clean = aorta.mqtt.valid_topic(topic) && topic.len() <= 65535 && std.bytes.is_valid_utf8(topic)
                 && topic.view_of().find_byte(0, topic.len(), 0) == topic.len()
@@ -670,52 +382,194 @@ priv fn logged_in(b: aorta.broker.Broker, auth: [u8]) -> bool {
     b.admits(.Some(login.view_of()[..colon]), login.view_of()[colon + 1..])
 }
 
-priv fn write_http(mut l: Loop, mut socks: Socks, mut w: World, c: u32) needs { std.sys.Net, std.sys.Poll } {
-    let i = c.to_u64()
-    let key = l.http[i]
-    let .Some(fd) = socks.fds.get_view(key) else { return }
-    while w.http.conns[i].sent < w.http.conns[i].tx.len() {
-        match (try std.sys.Net.send_from(fd, w.http.conns[i].tx, w.http.conns[i].sent)) {
-            .Ok(n) => { w.http.conns[i].sent += n }
-            .Err(e) => {
-                if e.kind is .WouldBlock { return watch(mut l, mut socks, key, true) }
-                return drop_http(mut l, mut socks, mut w, c)
-            }
-        }
-    }
-    w.http.conns[i].tx.clear()
-    w.http.conns[i].sent = 0
-    if w.http.conns[i].closing {
-        let _ = try std.sys.Net.shutdown_write(fd)
-        return drop_http(mut l, mut socks, mut w, c)
-    }
-    watch(mut l, mut socks, key, false)
-}
+// CoAP
 
-priv fn read_coap(mut l: Loop, socks: Socks, mut w: World, key: std.SlotMap.Key<std.os.Fd>, prefix: str, now: u64) needs { std.sys.Net } {
-    let .Some(fd) = socks.fds.get_view(key) else { return }
+priv fn read_coap(mut d: Desk, net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, prefix: str, now: u64) needs { Io } {
     for _ in 0..256 {
-        l.datagram.clear()
-        let .Ok(info) = (try std.sys.Net.recv_from(fd, mut l.datagram, 65_535)) else { return }
+        d.datagram.clear()
+        let .Some(from) = net.receive_from(key, mut d.datagram) else { return }
         w.coap_messages += 1
-        match aorta.coap.answer(l.datagram, prefix) {
+        match aorta.coap.answer(d.datagram, prefix) {
             .Ignore => ()
-            .Reply(r) => l.coap_out.push((info.addr, move r))
+            .Reply(r) => d.coap_out.push((from, move r))
             .Publish { topic, payload, reply, id } => {
-                if !w.recent.seen(info.addr.text(), id, now) {
-                    w.b.publish(topic, l.datagram.view_range(payload.from, payload.to), false, now)
+                if !w.recent.seen(from.text(), id, now) {
+                    w.b.publish(topic, d.datagram.view_range(payload.from, payload.to), false, now)
                 }
-                l.coap_out.push((info.addr, move reply))
+                d.coap_out.push((from, move reply))
             }
         }
     }
 }
 
-priv fn answer_coap(mut l: Loop, socks: Socks) needs { std.sys.Net } {
-    if l.coap_out.is_empty() { return }
-    let out = std.mem.take(mut l.coap_out)
-    let .Some(key) = l.coap else { return }
-    let .Some(fd) = socks.fds.get_view(key) else { return }
+priv fn answer_coap(mut d: Desk, net: aorta.wire.Wires) needs { Io } {
+    if d.coap_out.is_empty() { return }
+    let .Some(key) = d.coap else { return }
     // A lost answer is the sender's cue to try again.
-    for x in out { let _ = try std.sys.Net.send_to(fd, x.0, x.1) }
+    for x in std.mem.take(mut d.coap_out) { net.send_to(key, x.0, x.1) }
+}
+
+// Uplinks and Modbus devices
+
+priv fn is_uplink(w: World, i: u64) -> bool { i < w.b.flows.uplinks.len() }
+priv fn device_at(w: World, i: u64) -> u64 { i - w.b.flows.uplinks.len() }
+
+priv fn far_host(w: World, i: u64) -> str { if is_uplink(w, i) { w.b.flows.uplinks[i].cfg.host.clone() } else { w.devices[device_at(w, i)].cfg.host.clone() } }
+priv fn far_port(w: World, i: u64) -> u16 { if is_uplink(w, i) { w.b.flows.uplinks[i].cfg.port } else { w.devices[device_at(w, i)].cfg.port } }
+priv fn far_state(w: World, i: u64) -> aorta.uplink.State { if is_uplink(w, i) { w.b.flows.uplinks[i].state } else { w.devices[device_at(w, i)].state } }
+priv fn far_name(w: World, i: u64) -> str {
+    if is_uplink(w, i) { "uplink ${w.b.flows.uplinks[i].cfg.name}" } else { "modbus ${w.devices[device_at(w, i)].cfg.name}" }
+}
+
+priv fn far_connected(mut d: Desk, mut w: World, i: u64, now: u64) {
+    if is_uplink(w, i) {
+        w.b.flows.uplinks[i].connected(now)
+    } else {
+        let k = device_at(w, i)
+        w.devices[k].connected(now)
+        d.devices_due = 0
+    }
+}
+
+/// Starts connecting, by way of the resolver when there is a host name.
+priv fn dial(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, questions: std.sync.Channel<Question>, now: u64) needs { Io } {
+    if is_uplink(w, i) { w.b.flows.uplinks[i].dialing(now) } else { let k = device_at(w, i); w.devices[k].dialing(now) }
+    let host = far_host(w, i)
+    let literal: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_bytes("$host:${far_port(w, i)}")
+    if literal is .Some(a) { return connect(mut d, mut net, mut w, i, a, now) }
+    // Every address found last time gets a try before asking again.
+    if d.links[i].turn < d.links[i].addrs.len() {
+        let a = d.links[i].addrs[d.links[i].turn]
+        d.links[i].turn += 1
+        return connect(mut d, mut net, mut w, i, a, now)
+    }
+    let _ = questions.try_send(Question { far: i.to_u32(), host: move host })
+}
+
+priv fn answered(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, a: Answer, now: u64) needs { Io } {
+    let i = a.far.to_u64()
+    // The answer may come after the dial timed out.
+    if !(far_state(w, i) is .Dialing) || d.links[i].key is .Some(_) { return }
+    d.links[i].addrs = std.sys.SocketAddr.from_dns(a.hosts, far_port(w, i)) ?? []
+    d.links[i].turn = 1
+    if d.links[i].addrs.is_empty() { return lose(mut d, mut net, mut w, i, "cannot find the host ${far_host(w, i)}", now) }
+    connect(mut d, mut net, mut w, i, d.links[i].addrs[0], now)
+}
+
+priv fn connect(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, addr: std.sys.SocketAddr, now: u64) needs { Io } {
+    let started = match (try std.sys.Net.connect_start(addr)) {
+        .Ok(s) => s
+        .Err(e) => return lose(mut d, mut net, mut w, i, "cannot reach ${addr.text()}: ${e.kind.message()}", now)
+    }
+    let (fd, ready) = match move started {
+        .Connected { fd } => (fd, true)
+        .InProgress { fd } => (fd, false)
+    }
+    let tls: Option<aorta.tls.Context> = if is_uplink(w, i) { w.uplink_tls[i] } else { .None }
+    match (try net.add(move fd, aorta.wire.Role { kind: .Far, peer: i.to_u32() }, tls, far_host(w, i))) {
+        .Err(e) => lose(mut d, mut net, mut w, i, e.kind.message(), now)
+        .Ok(key) => {
+            d.links[i].key = .Some(key)
+            if ready { far_connected(mut d, mut w, i, now) } else { net.watch(key, true) }
+        }
+    }
+}
+
+/// Closes the socket and tells the operator, once per change.
+priv fn lose(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, why: str, now: u64) needs { Io } {
+    if d.links[i].key is .Some(key) { net.drop(key) }
+    d.links[i].key = .None
+    let retry_at: u64 = 0
+    if is_uplink(w, i) {
+        w.b.flows.uplinks[i].lost(why, now)
+        retry_at = w.b.flows.uplinks[i].retry_at
+    } else {
+        let k = device_at(w, i)
+        w.devices[k].lost(why, now)
+        retry_at = w.devices[k].retry_at
+        d.devices_due = 0
+    }
+    if retry_at > now && (d.links[i].was_up || d.links[i].said != why) {
+        say("${far_name(w, i)} is down: $why")
+        d.links[i].said = why.clone()
+        d.links[i].was_up = false
+    }
+}
+
+priv fn far_ready(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, i: u64, now: u64) needs { Io } {
+    if far_state(w, i) is .Dialing {
+        if (try net.finish_connect(key)) is .Err(e) {
+            return lose(mut d, mut net, mut w, i, "cannot connect to ${far_host(w, i)}:${far_port(w, i)}: ${e.kind.message()}", now)
+        }
+        far_connected(mut d, mut w, i, now)
+        net.watch(key, false)
+    } else {
+        let ended = if is_uplink(w, i) { read_uplink(mut net, mut w, key, i, now) } else {
+            d.devices_due = 0
+            let k = device_at(w, i)
+            read_device(mut net, mut w, key, k, now)
+        }
+        if ended.len() > 0 { return lose(mut d, mut net, mut w, i, ended, now) }
+    }
+    if far_state(w, i) is .Up && !d.links[i].was_up {
+        d.links[i].was_up = true
+        d.links[i].said = ""
+        say("${far_name(w, i)} is up")
+    }
+}
+
+/// Reads what an uplink sent. Answers why the connection has to end, or nothing.
+priv fn read_uplink(mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, i: u64, now: u64) -> str needs { Io } {
+    let ended = ""
+    match net.receive(key, mut w.b.flows.uplinks[i].rx) {
+        .Done => { if (try w.b.flows.uplinks[i].input(now)) is .Err(e) { ended = e.why.clone() } }
+        .Wait => ()
+        .Gone(why) => { ended = why.clone() }
+    }
+    for m in std.mem.take(mut w.b.flows.uplinks[i].inbound) { w.b.publish(m.topic, m.payload, false, now) }
+    ended
+}
+
+priv fn read_device(mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, k: u64, now: u64) -> str needs { Io } {
+    match net.receive(key, mut w.devices[k].rx) {
+        .Done => { if (try w.devices[k].input(now)) is .Err(e) { return e.why.clone() } }
+        .Wait => ()
+        .Gone(why) => return why.clone()
+    }
+    if w.devices[k].ready {
+        w.devices[k].ready = false
+        w.b.publish(w.devices[k].cfg.topic, w.devices[k].body, false, now)
+    }
+    ""
+}
+
+/// Lets every Modbus device do what is due, and notes when the next one is.
+priv fn run_devices(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, questions: std.sync.Channel<Question>, now: u64) needs { Io } {
+    let base = w.b.flows.uplinks.len()
+    for k in 0..w.devices.len() {
+        if w.devices[k].wants_dial(now) { dial(mut d, mut net, mut w, base + k, questions, now) }
+        if (try w.devices[k].step(now)) is .Err(e) { lose(mut d, mut net, mut w, base + k, e.why, now) }
+        if d.links[base + k].key is .Some(key) && !w.devices[k].tx.is_empty() {
+            if net.send(key, mut w.devices[k].tx, mut w.devices[k].sent) is .Gone(why) { lose(mut d, mut net, mut w, base + k, why, now) }
+        }
+    }
+    let due = now + TICK_MS
+    for x in w.devices { due = std.num.min<u64>(due, x.wake_at()) }
+    d.devices_due = due
+}
+
+/// Fills an uplink's window and writes it out. Answers whether there is more it could send now.
+priv fn feed(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, now: u64) -> bool needs { Io } {
+    let .Some(key) = d.links[i].key else { return false }
+    if w.b.flows.uplinks[i].state is .Dialing { return false }
+    for _ in 0..8 {
+        w.b.flows.uplinks[i].fill(now)
+        if w.b.flows.uplinks[i].tx.is_empty() { return false }
+        match net.send(key, mut w.b.flows.uplinks[i].tx, mut w.b.flows.uplinks[i].sent) {
+            .Done => ()
+            .Wait => return false
+            .Gone(why) => { lose(mut d, mut net, mut w, i, why, now); return false }
+        }
+    }
+    true
 }

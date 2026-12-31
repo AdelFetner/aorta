@@ -426,7 +426,7 @@ priv fn push_request(mut u: Uplink) {
     }
     u.tx.push_bytes(" HTTP/1.1\r\nHost: ")
     u.tx.push_str(u.cfg.host)
-    if u.cfg.port != 80 { u.tx.push_byte(':'); u.tx.push_u64(u.cfg.port.to_u64()) }
+    if u.cfg.port != 80 && u.cfg.port != 443 { u.tx.push_byte(':'); u.tx.push_u64(u.cfg.port.to_u64()) }
     u.tx.push_bytes("\r\nContent-Type: ")
     u.tx.push_bytes(match u.cfg.format {
         .Json | .ThingsBoard => "application/json"
