@@ -5,6 +5,7 @@
 /// a burst of messages costs each peer one system call instead of one per message.
 namespace aorta.server
 
+@derive(Eq)
 pub struct Config {
     pub mqtt: Option<std.sys.SocketAddr> = .None
     pub mqtt_tls: Option<std.sys.SocketAddr> = .None
@@ -17,6 +18,9 @@ pub struct Config {
     /// Web pages allowed to talk to us from other sites, as `https://host`, or `*` for all.
     pub origins: Vec<str> = []
     pub max_conns: u64 = 65_536
+    /// Read again on SIGHUP.
+    pub file: str = ""
+    pub spool: aorta.config.Spool = aorta.config.Spool {}
     /// How long to keep delivering after being asked to stop.
     pub drain_ms: u64 = 3000
 }
@@ -55,7 +59,8 @@ priv struct Link {
 /// Slow work for the helper thread. Looking a name up can take many seconds when the network is
 /// down, and checking a password is slow on purpose. The devices must not wait for either.
 priv enum Question {
-    Resolve { far: u32, host: str }
+    /// `epoch` tells apart the uplinks before and after a reload.
+    Resolve { far: u32, epoch: u32, host: str }
     Check { who: Asker, word: Vec<u8>, hash: str }
 }
 
@@ -69,7 +74,7 @@ priv struct Asker {
 }
 
 priv enum Answer {
-    Resolved { far: u32, hosts: Vec<str> }
+    Resolved { far: u32, epoch: u32, hosts: Vec<str> }
     Checked { who: Asker, good: bool }
 }
 
@@ -79,6 +84,7 @@ priv struct Desk {
     http: Vec<aorta.wire.Key> = []
     /// Uplinks first, then Modbus devices.
     links: Vec<Link>
+    epoch: u32 = 0
     coap: Option<aorta.wire.Key> = .None
     /// CoAP answers, held back until their readings are on disk.
     coap_out: Vec<(std.sys.SocketAddr, Vec<u8>)> = []
@@ -100,9 +106,37 @@ priv const HTTP_IDLE_MS: u64 = 60_000
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("aorta: $text") }
 
-pub fn run(cfg: Config, mut w: World) needs { Io, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn config_of(c: aorta.config.Settings, file: str) -> Config {
+    Config {
+        mqtt: c.mqtt, mqtt_tls: c.mqtt_tls, http: c.http, http_tls: c.http_tls, coap: c.coap
+        http_prefix: c.http_prefix.clone(), coap_prefix: c.coap_prefix.clone(), origins: c.origins.clone()
+        max_conns: c.max_conns, file: file.clone(), spool: c.spool.clone()
+    }
+}
+
+/// Runs until asked to stop.
+pub fn run(move plan: aorta.setup.Plan, file: str, version: str) needs { Io, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    let aorta.setup.Plan { cfg: s, tls, uplink_tls } = move plan
+    let cfg = config_of(s, file)
+    let key = std.crypto.SipKey.random()?
+    let aorta.config.Settings { limits, users, anonymous, strangers, uplinks, routes, modbus, .. } = move s
+    let max_body = limits.max_packet
+    let ups: Vec<aorta.uplink.Uplink> = []
+    for u in move uplinks {
+        let log = aorta.setup.queue(u.name, cfg.spool)?
+        ups.push(aorta.uplink.Uplink.new(move u, move log))
+    }
+    let w = World {
+        b: aorta.broker.Broker.new(key, move limits, move users, anonymous, aorta.flow.Flows.new([], move ups))
+        devices: [aorta.modbus.Device.new(move m) for m in move modbus]
+        http: aorta.http.Server.new(max_body), recent: aorta.coap.Recent.new(key)
+        version: version.clone(), past: std.VecDeque.new(), tls, uplink_tls: move uplink_tls
+    }
+    w.b.strangers = move strangers
+    set_routes(mut w, move routes)
+
     // Opened before any other thread exists, so that all of them leave the signals to it.
-    let watcher = std.sys.Signals.open([.Int, .Term])?
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer std.sys.Signals.close(move watcher) ?? ()
     let net = aorta.wire.Wires.new(w.b.limits.max_packet)?
     defer net.close()
@@ -114,7 +148,7 @@ pub fn run(cfg: Config, mut w: World) needs { Io, std.tasks.Tasks } fails { std.
     defer std.sync.Channel.release(move answers)
     let done: Result<(), std.sys.IoError> = scope {
         let helper = fork { help(questions, answers, waker) }
-        let r = try turn(cfg, mut w, mut net, watcher, questions, answers)
+        let r = try turn(mut cfg, mut w, mut net, watcher, questions, answers)
         std.sync.Channel.close(questions)
         helper.cancel()
         r
@@ -125,9 +159,9 @@ pub fn run(cfg: Config, mut w: World) needs { Io, std.tasks.Tasks } fails { std.
 priv fn help(questions: std.sync.Channel<Question>, answers: std.sync.Channel<Answer>, waker: std.sys.Waker) needs { std.sys.Dns, aorta.tls.Native } {
     while (try questions.recv()) is .Ok(q) {
         let a: Answer = match move q {
-            .Resolve { far, host } => {
+            .Resolve { far, epoch, host } => {
                 let hosts: Option<Vec<str>> = try std.sys.Dns.resolve(host)
-                .Resolved { far, hosts: hosts ?? [] }
+                .Resolved { far, epoch, hosts: hosts ?? [] }
             }
             .Check { who, word, hash } => {
                 let good = aorta.tls.check_password(word, hash)
@@ -157,7 +191,7 @@ priv fn open_doors(cfg: Config, mut d: Desk, mut net: aorta.wire.Wires) needs { 
 }
 
 priv fn turn(
-    cfg: Config, mut w: World, mut net: aorta.wire.Wires, watcher: std.sys.SignalWatcher
+    mut cfg: Config, mut w: World, mut net: aorta.wire.Wires, watcher: std.sys.SignalWatcher
     questions: std.sync.Channel<Question>, answers: std.sync.Channel<Answer>
 ) needs { Io } fails { std.sys.IoError } {
     let d = Desk { links: [Link {} for _ in 0..w.b.flows.uplinks.len() + w.devices.len()], datagram: std.bytes.Bytes.new() }
@@ -186,7 +220,10 @@ priv fn turn(
         w.b.flows.wall_ms = std.num.max<i64>(std.time.wall_ns(), 0).to_u64() / 1_000_000
         for e in events {
             if e.token.raw == signal_token.raw {
-                if std.sys.Signals.try_recv(watcher)? is .Some(_) {
+                let signal = std.sys.Signals.try_recv(watcher)?
+                if signal is .Some(.Hup) {
+                    if deadline == 0 { reload(mut cfg, mut d, mut net, mut w, now) }
+                } else if signal is .Some(_) {
                     // A second signal means now.
                     if deadline != 0 { return }
                     say("stopping")
@@ -217,7 +254,7 @@ priv fn turn(
         }
         while answers.try_recv() is .Ok(a) {
             match move a {
-                .Resolved { far, hosts } => resolved(mut d, mut net, mut w, far.to_u64(), hosts, now)
+                .Resolved { far, epoch, hosts } => { if epoch == d.epoch { resolved(mut d, mut net, mut w, far.to_u64(), hosts, now) } }
                 .Checked { who, good } => checked(mut d, mut w, who, good, cfg, now)
             }
         }
@@ -263,6 +300,124 @@ priv fn turn(
         w.b.flows.uplinks[i].log.sync()
         w.b.flows.uplinks[i].log.checkpoint()
     }
+}
+
+// Reloading
+
+priv fn set_routes(mut w: World, move rules: Vec<aorta.config.Rule>) {
+    let filters: Vec<Vec<u8>> = []
+    let routes: Vec<aorta.route.Route> = []
+    for r in move rules {
+        let aorta.config.Rule { from, route } = move r
+        filters.push(std.bytes.of_str(from))
+        routes.push(move route)
+    }
+    w.b.flows.routes = move routes
+    w.b.set_routes(move filters)
+}
+
+/// Reads the configuration again and applies what changed. A file with a mistake changes nothing.
+/// Uplinks and devices that stayed the same keep their connections.
+priv fn reload(mut cfg: Config, mut d: Desk, mut net: aorta.wire.Wires, mut w: World, now: u64) needs { Io } {
+    let plan = try { aorta.setup.load(cfg.file)? } catch {
+        aorta.config.BadConfig { why } => return say("keeping the old configuration: $why")
+        std.sys.IoError { path, kind } => return say("keeping the old configuration: $path: ${kind.message()}")
+        std.Malformed { .. } => return say("keeping the old configuration: the file is not UTF-8")
+    }
+    let aorta.setup.Plan { cfg: s, tls, uplink_tls } = move plan
+    let next = config_of(s, cfg.file)
+    let fixed = cfg.mqtt == next.mqtt && cfg.mqtt_tls == next.mqtt_tls && cfg.http == next.http && cfg.http_tls == next.http_tls
+        && cfg.coap == next.coap && cfg.spool == next.spool && w.b.limits == s.limits
+    if !fixed { say("new addresses, limits and [spool] settings wait for a restart; the rest applies now") }
+    let aorta.config.Settings { users, anonymous, strangers, uplinks, routes, modbus, .. } = move s
+    cfg.origins = next.origins.clone()
+    cfg.http_prefix = next.http_prefix.clone()
+    cfg.coap_prefix = next.coap_prefix.clone()
+    cfg.max_conns = next.max_conns
+
+    // Renewed certificates serve new connections. Open ones hold on to the old.
+    if std.mem.replace(mut w.tls, tls) is .Some(c) { c.close() }
+    for c in std.mem.replace(mut w.uplink_tls, move uplink_tls) { if c is .Some(x) { x.close() } }
+
+    d.epoch += 1
+    let was = w.b.flows.uplinks.len()
+    let old: Vec<Option<aorta.uplink.Uplink>> = each_some(std.mem.take(mut w.b.flows.uplinks))
+    let old_devices: Vec<Option<aorta.modbus.Device>> = each_some(std.mem.take(mut w.devices))
+    let old_links: Vec<Option<Link>> = each_some(std.mem.take(mut d.links))
+    let kept: u64 = 0
+    for u in move uplinks {
+        let k = find(old, u.name)
+        if k == old.len() {
+            match (try aorta.setup.queue(u.name, cfg.spool)) {
+                .Ok(log) => { w.b.flows.uplinks.push(aorta.uplink.Uplink.new(move u, move log)) }
+                .Err(e) => {
+                    // The disk refuses. Better a queue in memory than no uplink.
+                    say("no disk queue for ${u.name}: ${e.path}: ${e.kind.message()}")
+                    w.b.flows.uplinks.push(aorta.uplink.Uplink.new(move u, aorta.spool.Log.in_memory()))
+                }
+            }
+            d.links.push(Link {})
+            continue
+        }
+        let .Some(x) = std.mem.replace(mut old[k], .None) else { continue }
+        let link = std.mem.replace(mut old_links[k], .None) ?? Link {}
+        if x.cfg == u {
+            kept += 1
+            // A name lookup for the old order will be ignored, so ask again.
+            if x.state is .Dialing && link.key is .None { x.lost("reloading", now) }
+            if link.key is .Some(key) { net.reassign(key, aorta.wire.Role { kind: .Far, peer: w.b.flows.uplinks.len().to_u32() }) }
+            w.b.flows.uplinks.push(move x)
+            d.links.push(move link)
+        } else {
+            if link.key is .Some(key) { net.drop(key) }
+            let log = x.into_log()
+            w.b.flows.uplinks.push(aorta.uplink.Uplink.new(move u, move log))
+            d.links.push(Link {})
+        }
+    }
+    for k in 0..was {
+        if std.mem.replace(mut old[k], .None) is .Some(x) {
+            if old_links[k] is .Some(link) { if link.key is .Some(key) { net.drop(key) } }
+            x.log.sync()
+            x.log.checkpoint()
+            if x.log.pending() > 0 { say("uplink ${x.cfg.name} is gone, with ${x.log.pending()} readings ${if x.log.is_durable() { "left on disk" } else { "lost" }}") }
+        }
+    }
+    for m in move modbus {
+        let k = old_devices.len()
+        for j in 0..old_devices.len() { if old_devices[j] is .Some(x) { if x.cfg == m { k = j } } }
+        if k == old_devices.len() {
+            w.devices.push(aorta.modbus.Device.new(move m))
+            d.links.push(Link {})
+            continue
+        }
+        let .Some(x) = std.mem.replace(mut old_devices[k], .None) else { continue }
+        let link = std.mem.replace(mut old_links[was + k], .None) ?? Link {}
+        kept += 1
+        if x.state is .Dialing && link.key is .None { x.lost("reloading", now) }
+        if link.key is .Some(key) { net.reassign(key, aorta.wire.Role { kind: .Far, peer: (w.b.flows.uplinks.len() + w.devices.len()).to_u32() }) }
+        w.devices.push(move x)
+        d.links.push(move link)
+    }
+    for k in 0..old_devices.len() {
+        if old_devices[k] is .Some(_) { if old_links[was + k] is .Some(link) { if link.key is .Some(key) { net.drop(key) } } }
+    }
+    d.devices_due = 0
+    set_routes(mut w, move routes)
+    w.b.set_users(move users, anonymous, move strangers)
+    say("configuration reloaded; $kept of ${d.links.len()} uplinks and devices kept their connection")
+}
+
+/// Lets the elements of a list be taken out one by one, in any order.
+priv fn each_some<T>(move xs: Vec<T>) -> Vec<Option<T>> {
+    let out: Vec<Option<T>> = []
+    for x in move xs { out.push(.Some(move x)) }
+    out
+}
+
+priv fn find(old: [Option<aorta.uplink.Uplink>], name: str) -> u64 {
+    for k in 0..old.len() { if old[k] is .Some(x) { if x.cfg.name == name { return k } } }
+    old.len()
 }
 
 // MQTT devices
@@ -540,7 +695,7 @@ priv fn dial(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, quest
         d.links[i].turn += 1
         return connect(mut d, mut net, mut w, i, a, now)
     }
-    let _ = questions.try_send(Question.Resolve { far: i.to_u32(), host: move host })
+    let _ = questions.try_send(Question.Resolve { far: i.to_u32(), epoch: d.epoch, host: move host })
 }
 
 priv fn resolved(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, hosts: Vec<str>, now: u64) needs { Io } {

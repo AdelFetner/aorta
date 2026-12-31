@@ -4,6 +4,8 @@ aorta reads one TOML file. Any string may contain `${NAME}`, which is replaced f
 
 Check a file without starting anything: `aorta --check aorta.toml`.
 
+Send `SIGHUP` to apply a changed file to a running gateway. Uplinks and devices whose settings did not change keep their connection, and queued readings stay queued. Clients whose login is gone or changed are disconnected. Renewed certificates are picked up. Addresses to listen on, limits and `[spool]` need a restart, and aorta says so. A file with a mistake changes nothing.
+
 ## `[mqtt]`: the broker devices connect to
 
 | Setting | Default | |

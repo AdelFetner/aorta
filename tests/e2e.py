@@ -66,7 +66,7 @@ class Client:
             self.s = wrap(self.s)
         self.s.settimeout(None)
         self.f = self.s.makefile("rb")
-        self.heard, self.acked, self.pid = [], set(), 0
+        self.heard, self.acked, self.pid, self.gone = [], set(), 0, False
         self.s.sendall(packet(0x10, text("MQTT") + bytes([4, 2 if clean else 0, 0, 60]) + text(cid)))
         assert read_packet(self.f)[1][1] == 0
         threading.Thread(target=self.run, daemon=True).start()
@@ -86,6 +86,7 @@ class Client:
                     self.acked.add(struct.unpack(">H", b[:2])[0])
         except (OSError, ValueError):
             pass
+        self.gone = True
 
     def next(self):
         self.pid = self.pid % 65535 + 1
@@ -595,6 +596,52 @@ def test_websocket(tmp):
     s = WebSocket(socket.create_connection(("127.0.0.1", web)), web, "https://evil.example")
     assert s.head.startswith("HTTP/1.1 403 ")
     assert http(web, "POST", "/t", b"1", {"Origin": "https://evil.example"})[0] == 403
+    a.stop()
+
+
+def test_reload(tmp):
+    one, two, three = (MqttCloud(free_port()) for _ in range(3))
+    web = free_port()
+    conf = lambda ups, extra="": f'[http]\nlisten = "127.0.0.1:{web}"\n[spool]\ndir = "{tmp}/q"\n{extra}' + "".join(
+        f'[[uplink]]\nname = "{n}"\nurl = "mqtt://localhost:{c.port}"\nbatch = {b}\n[[route]]\nfrom = "devices/+/telemetry"\nto = "{n}"\n' for n, c, b in ups)
+    a = Aorta(tmp, conf([("one", one, 1), ("two", two, 1)]))
+    head = a.file.read_text().split("[http]")[0]
+    log = lambda: (Path(tmp) / "log").read_text()
+
+    def reload(text, want):
+        n = log().count(want)
+        a.file.write_text(head + text)
+        a.p.send_signal(signal.SIGHUP)
+        assert until(lambda: log().count(want) > n), log()
+
+    c = Client(a.port, "dev")
+    stop, sent = threading.Event(), [0]
+
+    def talk():
+        while not stop.is_set():
+            c.publish("devices/d/telemetry", json.dumps({"seq": sent[0]}), 1)
+            sent[0] += 1
+            time.sleep(0.0005)
+
+    t = threading.Thread(target=talk)
+    t.start()
+    assert until(lambda: one.got and two.got)
+    first = one.conns[0]
+    # two changes, three is new, one stays as it was.
+    reload(conf([("three", three, 1), ("one", one, 1), ("two", two, 50)]), "reloaded; 1 of 3")
+    assert until(lambda: three.got)
+    reload("nonsense", "keeping the old configuration")
+    reload(conf([("one", one, 1), ("two", two, 50)]), "reloaded; 2 of 2")
+    time.sleep(0.3)
+    stop.set()
+    t.join()
+    everything = set(range(sent[0]))
+    assert until(lambda: set(one.seqs()) == everything and set(two.seqs()) == everything), (len(set(one.seqs())), len(set(two.seqs())), sent)
+    assert one.conns == [first] and one.seqs() == list(range(sent[0])), "one should not have noticed"
+    # A login that is gone means a connection that is gone.
+    reload(conf([("one", one, 1)], '[[user]]\nname = "u"\npassword = "p"\n'), "reloaded")
+    assert until(lambda: http(web, "GET", "/live")[0] == 401)
+    assert until(lambda: c.gone), "still connected"
     a.stop()
 
 

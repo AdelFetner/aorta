@@ -12,7 +12,7 @@ priv fn up_with(move cfg: Config) -> Uplink needs { std.sys.Fs } fails { std.sys
     u
 }
 
-priv fn add(mut u: Uplink, topic: str, device: str, body: str) { u.log.append(topic, device, body) }
+priv fn add(mut u: Uplink, topic: str, device: str, body: str) { u.log.append(u.cfg.format.code(), topic, device, body) }
 
 /// What went out since last asked: `topic#id=payload` per message.
 priv fn wrote(mut u: Uplink) -> str fails { aorta.mqtt.Bad, std.Malformed } {
@@ -218,5 +218,16 @@ test "a topic cannot smuggle a second request" {
         add(mut u, "a b\r\nX: y/é", "d", "1")
         u.fill(0)
         assert u.tx.to_str()?.starts_with("POST /a%20b%0D%0AX:%20y/%C3%A9 HTTP/1.1\r\n")
+    }
+}
+
+test "a new format does not touch what was queued in the old one" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", batch: 10, format: .Influx })?
+        u.log.append(aorta.route.Format.code(.Json), "t", "d", "1")
+        u.log.append(aorta.route.Format.code(.Json), "t", "d", "2")
+        add(mut u, "t", "d", "m a=1 1")
+        u.fill(0)
+        assert wrote(mut u)? == "t#1=[1,2] t#2=m a=1 1"
     }
 }

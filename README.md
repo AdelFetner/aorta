@@ -86,6 +86,7 @@ A device that publishes `{"temperature": 21.5, "gps": {"lat": -32.9}, "debug": 7
 - **Memory has a ceiling.** Every queue has a limit. Slow subscribers lose QoS 0 messages before they cost you the gateway, and `/metrics` counts them.
 - **TLS is real TLS.** 1.2 and 1.3 through [AWS-LC](https://github.com/aws/aws-lc), with client certificates both ways. Certificates are always checked, and there is no switch to turn that off.
 - **A stolen login reaches only its own topics**, if you write rules such as `publish = ["devices/{client}/#"]`. Passwords can be stored as hashes.
+- **Changes do not need a restart.** `SIGHUP` applies new routes, uplinks, users and certificates while everyone stays connected. If the new file has a mistake, the old one keeps running.
 - **A typo is an error.** An unknown setting stops the start and tells you which ones exist.
 
 ## What it speaks

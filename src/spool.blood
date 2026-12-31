@@ -10,8 +10,13 @@
 /// before the kernel has written it out, which spares flash storage.
 namespace aorta.spool
 
-/// Body length and checksum, then the topic's and the device's lengths.
+/// Length and checksum, then the topic's and the device's lengths.
 priv const HEAD: u64 = 12
+/// The top four bits of the length say what kind of reading it is; the rest is the length.
+priv const KIND_SHIFT: u32 = 28
+priv const LENGTH: u32 = 0x0fff_ffff
+/// Longest reading that fits, names included.
+pub const MAX_READING: u64 = 0x0fff_0000
 priv const SEGMENT: u64 = 8_388_608
 /// A confirmed segment smaller than this is kept and appended to, rather than replaced.
 priv const SMALL: u64 = 1_048_576
@@ -31,6 +36,8 @@ pub struct Rec {
     pub at: u64
     /// Where the next one starts.
     pub to: u64
+    /// What the caller passed to [[Log.append]].
+    pub kind: u8
     priv on_disk: bool
     priv base: u64
     priv topic: u64
@@ -84,6 +91,9 @@ priv fn seg_path(dir: str, from: u64) -> str {
     "$dir/$pad$digits.log"
 }
 
+/// A log without a directory.
+pub fn Log.in_memory() -> Log { Log { o: Options { max_bytes: 67_108_864 }, mem: std.bytes.Bytes.new(), chunk: std.bytes.Bytes.new() } }
+
 /// Opens the log, picking up whatever an earlier run left in the directory.
 pub fn Log.open(move o: Options) -> Log needs { std.sys.Fs } fails { std.sys.IoError } {
     let l = Log { o: move o, mem: std.bytes.Bytes.new(), chunk: std.bytes.Bytes.new() }
@@ -117,7 +127,7 @@ priv fn recover(mut l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
         let seen: u64 = 0
         while whole(data, at) {
             if from + at == cursor { found = true; before = l.logged + seen }
-            at += HEAD + std.bytes.load_u32_le(data, at).to_u64()
+            at += HEAD + length(data, at)
             seen += 1
         }
         if from + at == cursor { found = true; before = l.logged + seen }
@@ -141,13 +151,18 @@ priv fn recover(mut l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
     trim(mut l)
 }
 
+/// Covers all of a reading but the checksum itself.
+priv fn checksum(d: [u8]) -> u32 { std.hash.crc32c_from(std.hash.crc32c(d[0..4]), d[8..]) }
+
+priv fn length(d: [u8], at: u64) -> u64 { (std.bytes.load_u32_le(d, at) & LENGTH).to_u64() }
+
 /// Whether a whole, undamaged reading starts at `at`.
 priv fn whole(d: [u8], at: u64) -> bool {
     if at + HEAD > d.len() { return false }
-    let n = std.bytes.load_u32_le(d, at).to_u64()
+    let n = length(d, at)
     if n > d.len() - at - HEAD { return false }
     let names = std.bytes.load_u16_le(d, at + 8).to_u64() + std.bytes.load_u16_le(d, at + 10).to_u64()
-    names <= n && std.hash.crc32c(d[at + 8..at + HEAD + n]) == std.bytes.load_u32_le(d, at + 4)
+    names <= n && checksum(d[at..at + HEAD + n]) == std.bytes.load_u32_le(d, at + 4)
 }
 
 /// The confirmed offset and its checksum, overwritten in place.
@@ -169,13 +184,15 @@ priv fn save_cursor(mut l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
     l.saved = l.acked
 }
 
-pub fn Log.append(mut l: Log, topic: [u8], device: [u8], body: [u8]) {
+/// Adds a reading. `kind` is below 16 and comes back with [[Log.read]].
+pub fn Log.append(mut l: Log, kind: u8, topic: [u8], device: [u8], body: [u8]) {
+    if topic.len() + device.len() + body.len() > MAX_READING { l.dropped += 1; return }
     // Lengths are 16 bits. MQTT topics fit by definition; a device name that does not is cut.
     let t = topic[..std.num.min<u64>(topic.len(), 65535)]
     let d = device[..std.num.min<u64>(device.len(), 65535)]
     let at = l.mem.len()
     let n = t.len() + d.len() + body.len()
-    l.mem.push_u32_le(n.to_u32())
+    l.mem.push_u32_le(n.to_u32() | (kind.to_u32() << KIND_SHIFT))
     l.mem.push_u32_le(0)
     l.mem.push_u16_le(t.len().to_u16())
     l.mem.push_u16_le(d.len().to_u16())
@@ -183,7 +200,7 @@ pub fn Log.append(mut l: Log, topic: [u8], device: [u8], body: [u8]) {
     l.mem.push_bytes(d)
     l.mem.push_bytes(body)
     if on_disk(l) {
-        let sum = std.hash.crc32c(l.mem.view_range(at + 8, at + HEAD + n))
+        let sum = checksum(l.mem.view_range(at, at + HEAD + n))
         l.mem.put_u32_le(at + 4, sum)
     }
     l.end += HEAD + n
@@ -199,7 +216,7 @@ priv fn drop_from_memory(mut l: Log, cap: u64) {
     let at = std.num.max<u64>(l.acked, l.mem_from)
     let lost: u64 = 0
     while at < want && at < l.end {
-        at += HEAD + std.bytes.load_u32_le(l.mem, at - l.mem_from).to_u64()
+        at += HEAD + length(l.mem, at - l.mem_from)
         lost += 1
     }
     if at > l.acked {
@@ -289,7 +306,7 @@ pub fn Log.read(mut l: Log, from: u64) -> Option<Rec> needs { std.sys.Fs } {
 
 priv fn rec(d: [u8], i: u64, at: u64, on_disk: bool) -> Rec {
     Rec {
-        at, to: at + HEAD + std.bytes.load_u32_le(d, i).to_u64(), on_disk, base: i + HEAD
+        at, to: at + HEAD + length(d, i), kind: (std.bytes.load_u32_le(d, i) >> KIND_SHIFT).to_u8(), on_disk, base: i + HEAD
         topic: std.bytes.load_u16_le(d, i + 8).to_u64(), device: std.bytes.load_u16_le(d, i + 10).to_u64()
     }
 }
@@ -311,7 +328,7 @@ priv fn load(mut l: Log, at: u64) -> bool needs { std.sys.Fs } fails { std.sys.I
             if whole(l.chunk, 0) { return true }
             if l.chunk.len() < HEAD { return false }
             // One reading longer than a chunk.
-            want = HEAD + std.bytes.load_u32_le(l.chunk, 0).to_u64()
+            want = HEAD + length(l.chunk, 0)
             if want <= l.chunk.len() || want > s.to - at { return false }
         }
         return false

@@ -49,76 +49,13 @@ priv fn start() -> u8 needs { aorta.server.Io, std.tasks.Tasks } fails { aorta.c
             }
         }
     }
-    let text = if file.is_empty() { "[mqtt]\nlisten = \"127.0.0.1:1883\"\n" } else { std.sys.Fs.read_text(file)? }
-    let cfg = aorta.config.parse(text)?
-    // Certificates are part of the configuration, so a bad one is found here and not at 3 in the morning.
-    let own: Option<aorta.tls.Context> = match cfg.tls {
-        .Some(f) => .Some(context("[tls]", f, true)?)
-        .None => .None
-    }
-    let theirs: Vec<Option<aorta.tls.Context>> = []
-    for i in 0..cfg.uplink_tls.len() {
-        theirs.push(match cfg.uplink_tls[i] {
-            .Some(f) => .Some(context("uplink ${cfg.uplinks[i].name}", f, false)?)
-            .None => .None
-        })
-    }
+    let plan = aorta.setup.load(file)?
     if check {
-        std.sys.Stdio.write_out("${if file.is_empty() { "the default configuration" } else { file }} is fine: ${cfg.routes.len()} routes, ${cfg.uplinks.len()} uplinks\n")?
+        std.sys.Stdio.write_out("${if file.is_empty() { "the default configuration" } else { file }} is fine: ${plan.cfg.routes.len()} routes, ${plan.cfg.uplinks.len()} uplinks\n")?
         return 0
     }
-    let aorta.config.Settings { mqtt, anonymous, users, max_conns, limits, spool_dir, spool_max, fsync, uplinks, routes, http, coap, http_prefix, coap_prefix, modbus, mqtt_tls, http_tls, origins, strangers, .. } = move cfg
-
-    let ups: Vec<aorta.uplink.Uplink> = []
-    for u in move uplinks {
-        let dir = if spool_dir.is_empty() { "" } else { std.path.join(spool_dir, u.name) }
-        let log = aorta.spool.Log.open(aorta.spool.Options { dir: move dir, max_bytes: spool_max, fsync })?
-        if log.pending() > 0 { std.sys.Stdio.eprintln("aorta: ${log.pending()} readings for ${u.name} are left from last time") }
-        ups.push(aorta.uplink.Uplink.new(move u, move log))
-    }
-    let filters: Vec<str> = []
-    let rs: Vec<aorta.route.Route> = []
-    for r in move routes {
-        let aorta.config.Rule { from, route } = move r
-        filters.push(move from)
-        rs.push(move route)
-    }
-    let key = std.crypto.SipKey.random()?
-    let max_body = limits.max_packet
-    let b = aorta.broker.Broker.new(key, move limits, move users, anonymous, aorta.flow.Flows.new(move rs, move ups))
-    b.strangers = move strangers
-    for i in 0..filters.len() { b.add_route(filters[i], i.to_u32()) }
-    let w = aorta.server.World {
-        b: move b, http: aorta.http.Server.new(max_body), recent: aorta.coap.Recent.new(key)
-        devices: [aorta.modbus.Device.new(move m) for m in move modbus]
-        version: VERSION.clone(), past: std.VecDeque.new(), tls: own, uplink_tls: move theirs
-    }
-    aorta.server.run(aorta.server.Config { mqtt, mqtt_tls, http, http_tls, coap, origins: move origins, http_prefix: move http_prefix, coap_prefix: move coap_prefix, max_conns }, mut w)?
+    aorta.server.run(move plan, file, VERSION)?
     0
-}
-
-/// Where Linux distributions and macOS keep the authorities everyone trusts.
-priv const ROOTS: [str; 5] = [
-    "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem"
-    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"
-]
-
-priv fn system_roots() -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    if std.sys.Env.var("SSL_CERT_FILE") is .Some(p) { return std.sys.Fs.read(p)? }
-    for p in ROOTS { if std.sys.Fs.exists(p) ?? false { return std.sys.Fs.read(p)? } }
-    []
-}
-
-priv fn context(whose: str, f: aorta.config.Files, server: bool) -> aorta.tls.Context
-    needs { std.sys.Fs, std.sys.Env, aorta.tls.Native } fails { aorta.config.BadConfig, std.sys.IoError }
-{
-    let cert: Vec<u8> = if f.cert.is_empty() { [] } else { std.sys.Fs.read(f.cert)? }
-    let key: Vec<u8> = if f.key.is_empty() { [] } else { std.sys.Fs.read(f.key)? }
-    let ca: Vec<u8> = if !f.ca.is_empty() { std.sys.Fs.read(f.ca)? } else if server { [] } else { system_roots()? }
-    if server && !f.ca.is_empty() && ca.is_empty() { fail aorta.config.BadConfig { why: "$whose: ${f.ca} is empty" } }
-    try { if server { aorta.tls.Context.server(cert, key, ca)? } else { aorta.tls.Context.client(cert, key, ca)? } } catch {
-        aorta.tls.Refused { why } => fail aorta.config.BadConfig { why: "$whose: $why" }
-    }
 }
 
 priv fn passwd() -> u8 needs { std.sys.Stdio, std.sys.Random, aorta.tls.Native } fails { std.sys.IoError, std.os.Errno } {

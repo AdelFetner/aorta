@@ -31,7 +31,7 @@ priv fn queue(r: aorta.route.Route, mut log: aorta.spool.Log, topic: [u8], paylo
 {
     let n: u64 = 0
     r.apply(topic, payload, wall_ms, mut w) { x =>
-        log.append(x.topic, x.device, x.body)
+        log.append(r.format.code(), x.topic, x.device, x.body)
         n += 1
     }?
     n

@@ -17,7 +17,12 @@ pub enum Format {
     Influx
 }
 
+/// How a format is written down in the queue.
+pub fn Format.code(f: Format) -> u8 { match f { .Raw => 0, .Json => 1, .ThingsBoard => 2, .Influx => 3 } }
+pub fn Format.from_code(c: u8) -> Format { match c { 1 => .Json, 2 => .ThingsBoard, 3 => .Influx, _ => .Raw } }
+
 /// One piece of a template: text, or a part of the topic.
+@derive(Eq)
 priv enum Piece {
     Text(str)
     /// The n-th level, counting from 1.
@@ -26,6 +31,7 @@ priv enum Piece {
     Device
 }
 
+@derive(Eq)
 pub struct Template {
     priv pieces: Vec<Piece>
 }

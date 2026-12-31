@@ -2,7 +2,7 @@ namespace aorta.spool
 
 priv fn disk(max_bytes: u64, max_memory: u64) -> Options { Options { dir: "/q", max_bytes, max_memory } }
 
-priv fn add(mut l: Log, n: u64) { l.append("t/$n", "d", "body-$n") }
+priv fn add(mut l: Log, n: u64) { l.append((n % 16).to_u8(), "t/$n", "d", "body-$n") }
 
 /// Everything not handed out yet, as body numbers, and hands it out.
 priv fn drain(mut l: Log) -> Vec<u64> needs { std.sys.Fs } {
@@ -10,7 +10,7 @@ priv fn drain(mut l: Log) -> Vec<u64> needs { std.sys.Fs } {
     while l.read(l.next) is .Some(r) {
         let b = std.bytes.to_str(l.body(r)) ?? ""
         let n = std.num.parse_u64(b[5..]) ?? 0
-        assert l.topic(r).eq("t/$n") && l.device(r).eq("d")
+        assert r.kind.to_u64() == n % 16 && l.topic(r).eq("t/$n") && l.device(r).eq("d")
         out.push(n)
         l.next = r.to
     }
