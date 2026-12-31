@@ -15,8 +15,8 @@ Send `SIGHUP` to apply a changed file to a running gateway. Uplinks and devices 
 | `anonymous` | `true` without users | Whether clients may connect without a login |
 | `max_connections` | `65536` | |
 | `max_packet_kb` | `1024` | Larger packets are refused |
-| `max_queued` | `1000` | Messages kept per client that is away or slow |
-| `session_hours` | `24` | How long an MQTT 3 session outlives its connection |
+| `max_queued`, `max_queued_kb` | `1000`, `16384` | Messages kept per client that is away or slow, in number and in size |
+| `session_hours` | `24` | How long a session outlives its connection. MQTT 5 clients may ask for less |
 | `max_keep_alive` | `0` | Longest keep-alive an MQTT 5 client may use, in seconds. 0 leaves it to them |
 | `publish`, `subscribe` | everything | What clients without a login may do. See below |
 
@@ -168,6 +168,8 @@ If the server gets a new certificate later, aorta stops and says so, since that 
 | `max_mb` | `1024`, or `64` in memory | Per uplink. Past it, the oldest readings go first |
 | `fsync` | `false` | Force every write to the device. Survives a power cut, not only a crash, and costs speed |
 
+If the disk stops taking readings, because it is full for example, aorta keeps what is on it, holds up to 64 MB more in memory, and says so in the log and in `/health`. Those last ones do not survive a restart.
+
 ## `[[uplink]]`: where readings go
 
 | Setting | Default | |
@@ -189,6 +191,18 @@ If the server gets a new certificate later, aorta stops and says so, since that 
 | `headers` | `[]` | HTTP: extra headers, as `"Name: value"` |
 
 There is no batching delay to set. Whatever piled up while the last message was on its way goes out together.
+
+### When the cloud says no
+
+| | |
+|---|---|
+| HTTP 400, 413, 414 and 422 | The batch is halved until the bad reading stands alone. That one is left out |
+| Any other HTTP error or a redirect | Nothing is lost. aorta waits, longer each time or as long as `Retry-After` says, and tries again |
+| MQTT 5 "bad topic" and "bad payload format" | The message is left out |
+| Any other MQTT 5 refusal, such as "over the quota" | aorta connects again after a while and repeats it |
+| The connection ends over the same reading three times | aorta tries the next one. If the cloud takes it, the first is left out. If not, the cloud is the problem, and nothing is lost |
+
+The log says when a reading is left out, and `/metrics` counts them in `aorta_uplink_rejected_total`.
 
 ## `[[route]]`: what goes where
 

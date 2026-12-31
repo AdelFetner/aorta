@@ -41,6 +41,10 @@ pub fn Filter.pass(mut f: Filter, topic: [u8], device: [u8], values: [u8], ts: u
     f.id.push_byte(0xff)
     f.id.push_bytes(device)
     let r = f.rules
+    if f.bytes > MAX_BYTES {
+        f.last.clear()
+        f.bytes = 0
+    }
     if f.last.index_of_slice_opt(f.id) is .Some(at) {
         let was = f.last.values_view()[at].ts
         // A clock that was set back, or a reading that comes late, is no reason to keep quiet.
@@ -57,10 +61,6 @@ pub fn Filter.pass(mut f: Filter, topic: [u8], device: [u8], values: [u8], ts: u
             x.values.push_bytes(values)
         }
         return true
-    }
-    if f.bytes > MAX_BYTES {
-        f.last.clear()
-        f.bytes = 0
     }
     // What an entry costs besides its text.
     f.bytes += f.id.len() + values.len() + 128

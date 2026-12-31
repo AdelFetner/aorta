@@ -3,7 +3,7 @@ namespace aorta.uplink
 priv fn up_with(move cfg: Config) -> Uplink needs { std.sys.Fs } fails { std.sys.IoError } {
     let u = Uplink.new(move cfg, aorta.spool.Log.open(aorta.spool.Options {})?)
     u.dialing(0)
-    u.connected(0)
+    u.connected(0, false)
     if u.cfg.proto is .Mqtt {
         u.tx.clear()
         u.rx.push_bytes(b"\x20\x02\x00\x00")
@@ -76,7 +76,7 @@ test "what was not confirmed is sent again after a reconnect" {
         u.lost("connection closed", 100)
         assert !u.wants_dial(100) && u.wants_dial(600)
         u.dialing(600)
-        u.connected(600)
+        u.connected(600, false)
         u.tx.clear()
         u.rx.push_bytes(b"\x20\x02\x00\x00")
         u.input(600)?
@@ -110,7 +110,7 @@ test "commands from the cloud are renamed and acknowledged" {
             aorta.spool.Log.open(aorta.spool.Options {})?
         )
         u.dialing(0)
-        u.connected(0)
+        u.connected(0, false)
         u.rx.push_bytes(b"\x20\x02\x00\x00")
         u.input(0)?
         assert wrote(mut u)? == "<1> <8>"
@@ -127,7 +127,7 @@ test "a refused login and a dead server are noticed" {
         let u = Uplink.new(Config { name: "c" }, aorta.spool.Log.open(aorta.spool.Options {})?)
         u.dialing(0)
         assert (try u.tick(15_000)) is .Ok(_) && (try u.tick(15_001)) is .Err(_)
-        u.connected(0)
+        u.connected(0, false)
         u.rx.push_bytes(b"\x20\x02\x00\x05")
         assert (try u.input(0)) is .Err(_)
         let v = up_with(Config { name: "c" })?
@@ -242,5 +242,102 @@ test "a new format does not touch what was queued in the old one" {
         add(mut u, "t", "d", "m a=1 1")
         u.fill(0)
         assert wrote(mut u)? == "t#1=[1,2] t#2=m a=1 1"
+    }
+}
+
+/// Ends the connection and opens the next one, with the login behind it.
+priv fn again(mut u: Uplink, why: str, now: u64) needs { std.sys.Fs } fails { Broken } {
+    u.lost(why, now)
+    u.dialing(now)
+    u.connected(now, false)
+    u.tx.clear()
+    if u.cfg.proto is .Mqtt {
+        u.rx.push_bytes(b"\x20\x02\x00\x00")
+        u.input(now)?
+    }
+}
+
+test "one reading that ends every connection is left out, once the next one proves it" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", window: 10, batch: 5 })?
+        for k in 0..4 { add(mut u, "t", "", "$k") }
+        let tries: u64 = 0
+        while u.rejected == 0 && tries < 10 {
+            u.fill(tries)
+            // The server hangs up on anything with reading 0 in it, and takes the rest.
+            let out = wrote(mut u)?
+            if out.contains("0") {
+                again(mut u, "connection closed", tries)?
+                tries += 1
+            } else {
+                puback(mut u, u.next_id - 1)?
+            }
+        }
+        assert u.rejected == 1 && u.delivered == 1 && tries == 4 && u.log.pending() == 2
+        u.fill(20)
+        assert wrote(mut u)?.contains("2")
+    }
+}
+
+test "a server that hangs up on everything loses nothing" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c" })?
+        for k in 0..4 { add(mut u, "t", "", "$k") }
+        for n in 0..50 {
+            u.fill(n)
+            assert !wrote(mut u)?.is_empty()
+            again(mut u, "connection closed", n)?
+        }
+        assert u.log.pending() == 4 && u.rejected == 0 && u.backoff_ms == u.cfg.retry_max_ms
+    }
+}
+
+test "MQTT 5: over the quota is not delivered, and too large is left out" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c" })?
+        u.cfg.version = 5
+        u.max_message = 60
+        add(mut u, "t", "", "small")
+        add(mut u, "t", "", "a reading that is too large, since the server takes only 60 bytes")
+        u.fill(0)
+        assert u.inflight.len() == 2 && u.error.contains("larger")
+        u.tx.clear()
+        aorta.mqtt.push_ack(mut u.rx, aorta.mqtt.PUBACK, u.next_id - 1, 0x97, true)
+        assert (try u.input(1)) is .Err(_)
+        u.lost("quota", 1)
+        assert u.log.pending() == 2 && u.rejected == 0
+    }
+}
+
+test "a missing confirmation is noticed though the server still talks" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", timeout_ms: 5000 })?
+        add(mut u, "t", "", "x")
+        u.fill(0)
+        for ms in 1..6 {
+            u.rx.push_bytes(b"\xd0\x00")
+            u.input(ms * 1000)?
+            if ms < 6 { u.tick(ms * 1000 - 999)? }
+        }
+        assert (try u.tick(5001)) is .Err(_)
+    }
+}
+
+test "HTTP: a redirect is not a delivery, and waiting means not even connecting" {
+    provide { std.sys.MemFs } {
+        let u = up_with(Config { name: "c", proto: .Http })?
+        add(mut u, "", "", "x")
+        for (code, kept) in [("302 Found", true), ("404 Not Found", true), ("503 Busy\r\nRetry-After: 60", true), ("400 Bad Request", false)] {
+            u.hold_until = 0
+            u.fill(0)
+            answer(mut u, "HTTP/1.1 $code\r\nContent-Length: 0\r\n\r\n")?
+            assert (u.log.pending() == 1) == kept && !u.error.is_empty()
+            if code.contains("Retry") {
+                u.lost("connection closed", 2)
+                assert !u.wants_dial(59_000) && u.wake_at(3) >= 60_000 && u.wants_dial(60_002)
+                u.connected(60_002, false)
+            }
+        }
+        assert u.rejected == 1
     }
 }
