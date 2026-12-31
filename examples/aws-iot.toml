@@ -1,5 +1,6 @@
 # MQTT devices on the local network to AWS IoT Core, with a client certificate.
 # Create a thing, download its certificate and key, and allow it to publish to site-1/*.
+# Written from the documentation, and not tried against a real account yet.
 [mqtt]
 listen = "0.0.0.0:1883"
 
