@@ -898,6 +898,17 @@ priv fn complain(mut d: Desk, w: World, i: u64, now: u64) needs { Io } {
     d.links[i].quiet_until = now + 60_000
 }
 
+/// Says what is wrong with a machine that is connected, such as a register it refuses.
+priv fn grumble(mut d: Desk, w: World, i: u64, now: u64) needs { Io } {
+    let k = device_at(w, i)
+    if !w.devices[k].is_modbus() || !(far_state(w, i) is .Up) || now < d.links[i].quiet_until { return }
+    let why = w.devices[k].error()
+    if why.is_empty() || why == d.links[i].said { return }
+    say("${far_name(w, i)}: $why")
+    d.links[i].said = move why
+    d.links[i].quiet_until = now + 60_000
+}
+
 priv fn far_ready(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, i: u64, now: u64) needs { Io } {
     if far_state(w, i) is .Dialing {
         if (try net.finish_connect(key)) is .Err(e) {
@@ -912,7 +923,7 @@ priv fn far_ready(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aor
             read_device(mut net, mut w, key, k, now)
         }
         if ended.len() > 0 { return lose(mut d, mut net, mut w, i, ended, now) }
-        if is_uplink(w, i) { complain(mut d, w, i, now) }
+        if is_uplink(w, i) { complain(mut d, w, i, now) } else { grumble(mut d, w, i, now) }
     }
     if far_state(w, i) is .Up && !d.links[i].was_up {
         d.links[i].was_up = true
@@ -992,6 +1003,7 @@ priv fn run_devices(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, questi
         if w.devices[k].wants_dial(now) { dial(mut d, mut net, mut w, base + k, questions, now) }
         if (try w.devices[k].step(now, w.b.flows.wall_ms)) is .Err(e) { lose(mut d, mut net, mut w, base + k, e.why, now) }
         publish_device(mut w, k, now)
+        grumble(mut d, w, base + k, now)
         if d.links[base + k].key is .Some(key) && w.devices[k].has_output() {
             if send_device(mut net, mut w, key, k) is .Gone(why) { lose(mut d, mut net, mut w, base + k, why, now) }
         }

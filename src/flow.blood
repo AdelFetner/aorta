@@ -20,26 +20,30 @@ pub struct Flows {
     pub news: Vec<str> = []
     priv scratch: aorta.route.Reading
     pub sparkplug: aorta.sparkplug.Nodes
-    /// The message being published, if it was Sparkplug: as JSON, and when it was taken.
+    /// The readings in the message being published, if it was Sparkplug, as JSON.
     priv plain: std.bytes.Bytes
-    priv plain_ts: Option<u64> = .None
+    priv taken: Vec<aorta.sparkplug.Taken> = []
 }
 
 /// Reads a Sparkplug message before the routes see it, and before anyone asks: names are only sent
 /// once. Answers whether it was one.
 pub fn Flows.translate(mut f: Flows, topic: [u8], payload: [u8]) -> bool {
-    f.plain_ts = .None
+    f.taken.clear()
     if !aorta.sparkplug.is_topic(topic) { return false }
     f.plain.clear()
     match (try f.sparkplug.read(topic, payload, f.wall_ms, mut f.plain)) {
-        .Ok(ts) => { f.plain_ts = ts }
+        .Ok(readings) => { f.taken = move readings }
         .Err(_) => { f.unreadable += 1 }
     }
     true
 }
 
-/// What [[Flows.translate]] made of the last message, or nothing.
-pub fn Flows.translation(f: Flows) -> [u8] from { f } { if f.plain_ts is .Some(_) { f.plain } else { f.plain.view_range(0, 0) } }
+/// The newest reading that [[Flows.translate]] found in the last message, or nothing.
+pub fn Flows.translation(f: Flows) -> [u8] from { f } {
+    if f.taken.is_empty() { return f.plain.view_range(0, 0) }
+    let last = f.taken[f.taken.len() - 1]
+    f.plain.view_range(last.from, last.to)
+}
 
 pub fn Flows.new(key: std.crypto.SipKey, move uplinks: Vec<aorta.uplink.Uplink>) -> Flows {
     Flows { routes: [], uplinks: move uplinks, scratch: aorta.route.Reading.new(), sparkplug: aorta.sparkplug.Nodes.new(key), plain: std.bytes.Bytes.new() }
@@ -58,9 +62,11 @@ pub fn Flows.offer(mut f: Flows, route: u32, topic: [u8], payload: [u8], transla
     let i = route.to_u64()
     let u = f.routes[i].uplink.to_u64()
     if translated && !(f.routes[i].format is .Raw) {
-        let .Some(ts) = f.plain_ts else { return }
         let plain = std.mem.take(mut f.plain)
-        run(mut f, i, u, topic, plain, ts)
+        for k in 0..f.taken.len() {
+            let x = f.taken[k]
+            run(mut f, i, u, topic, plain.view_range(x.from, x.to), x.ts)
+        }
         f.plain = move plain
         return
     }

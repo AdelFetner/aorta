@@ -136,7 +136,10 @@ pub struct Device {
     pub polls: u64 = 0
     pub errors: u64 = 0
     pub writes: u64 = 0
+    /// What is wrong, or empty when the last poll found nothing.
     pub error: str = ""
+    /// What the poll under way ran into.
+    priv fault: str = ""
     priv blocks: Vec<Block>
     /// The block to read next, or the number of blocks between polls.
     priv at: u64
@@ -255,6 +258,7 @@ pub fn Device.connected(mut d: Device, now: u64) {
     if !d.again {
         d.at = d.blocks.len()
         d.misses = 0
+        d.error = ""
     }
     d.again = false
     d.asked = .Nothing
@@ -264,14 +268,17 @@ pub fn Device.connected(mut d: Device, now: u64) {
 }
 
 pub fn Device.lost(mut d: Device, why: str, now: u64) {
+    // Only the loss that was asked for is excused, not a device that then cannot be reached.
+    let excused = d.again && d.state is .Up
     d.state = .Down
-    if d.again {
+    if excused {
         d.rx.clear()
         d.tx.clear()
         d.sent = 0
         d.retry_at = now
         return
     }
+    d.again = false
     d.error = why.clone()
     d.errors += 1
     d.rx.clear()
@@ -313,7 +320,7 @@ pub fn Device.step(mut d: Device, now: u64) fails { Broken } {
                     d.rest_limit = d.rest_until + 2000
                 }
                 d.rx.clear()
-                if d.asked is .Write { fail_write(mut d, "no answer") } else { skip_unit(mut d) }
+                if d.asked is .Write { give_up_writes(mut d) } else { d.fault = d.error.clone(); skip_unit(mut d) }
                 done(mut d, now)
                 if d.cfg.rtu && !line {
                     // Over TCP there is a better way to be rid of a late answer: a new connection.
@@ -332,6 +339,16 @@ priv fn units(d: Device) -> u64 {
     let n: u64 = 0
     for i in 0..d.blocks.len() { if i == 0 || d.blocks[i].unit != d.blocks[i - 1].unit { n += 1 } }
     n
+}
+
+/// A write got no answer. What else waits for that unit would only be late, so it fails as well.
+priv fn give_up_writes(mut d: Device) {
+    let unit = d.want_unit
+    fail_write(mut d, "no answer")
+    for _ in 0..d.queue.len() {
+        let same = if d.queue.front() is .Some(w) { w.unit == unit } else { false }
+        if same { fail_write(mut d, "the device does not answer") } else if d.queue.pop_front() is .Some(w) { d.queue.push_back(move w) }
+    }
 }
 
 /// Passes over what is left to read from a unit that is silent.
@@ -355,6 +372,7 @@ priv fn ask(mut d: Device, now: u64) {
         d.next_poll += d.cfg.every_ms
         if d.next_poll <= now { d.next_poll = now + d.cfg.every_ms }
         d.bodies.clear()
+        d.fault = ""
         d.at = 0
     }
     let pdu: Vec<u8> = []
@@ -456,6 +474,7 @@ pub fn Device.input(mut d: Device, now: u64) fails { Broken } {
             if refused is .Some(why) {
                 d.errors += 1
                 d.error = "unit ${d.want_unit} refused ${d.blocks[k].count} at ${d.blocks[k].from}: $why"
+                d.fault = d.error.clone()
             } else {
                 let bytes = d.rx.byte(f.from + 2).to_u64()
                 let count = d.blocks[k].count
@@ -479,6 +498,8 @@ pub fn Device.input(mut d: Device, now: u64) fails { Broken } {
 /// After the last block, hands out what the poll found.
 priv fn finish_poll(mut d: Device) {
     if d.at < d.blocks.len() { return }
+    // Whatever was wrong before is over, or this poll ran into it again.
+    d.error = std.mem.take(mut d.fault)
     let split = d.cfg.topic.contains("{unit}")
     let whole = std.bytes.Bytes.new()
     for (unit, body) in std.mem.take(mut d.bodies) {

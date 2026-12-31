@@ -93,6 +93,10 @@ priv struct Metric {
     name: Option<str> = .None
     alias: Option<u64> = .None
     kind: u32 = 0
+    /// When it was taken, if it says so itself.
+    ts: Option<u64> = .None
+    /// It is from before, and only comes now.
+    old: bool = false
     null: bool = false
     /// The field its value came in, or 0.
     value: Field = Field { number: 0, bits: 0, from: 0, to: 0 }
@@ -107,6 +111,8 @@ priv fn metric(b: [u8]) -> Metric fails { Bad } {
         match f.number {
             1 => { m.name = .Some(text(b[f.from..f.to])) }
             2 => { m.alias = .Some(f.bits) }
+            3 => { m.ts = .Some(f.bits) }
+            5 => { m.old = f.bits != 0 }
             4 => { m.kind = f.bits.to_u32() }
             7 => { m.null = f.bits != 0 }
             10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 => { m.value = f }
@@ -143,12 +149,32 @@ priv fn push_value(b: [u8], m: Metric, kind: u32, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Reads one message. A reading goes to `out` as a JSON object, and the time it was taken comes back.
-/// `None` means that there is nothing in it to pass on.
-pub fn Nodes.read(mut n: Nodes, topic: [u8], payload: [u8], now_ms: u64, mut out: std.bytes.Bytes) -> Option<u64> fails { Bad } {
+/// A reading in the text that [[Nodes.read]] writes: `[from, to)`, a JSON object.
+@derive(Copy, Eq, Show)
+pub struct Taken {
+    pub ts: u64
+    pub from: u64
+    pub to: u64
+}
+
+/// A value of the message being read.
+priv struct Entry {
+    label: str
+    kind: u32
+    metric: Metric
+    from: u64
+    to: u64
+    ts: u64
+    order: u64
+}
+
+/// Reads one message, and answers the readings in it, which it adds to `out`. That is one with every
+/// value, as a rule. A device that catches up after an outage sends several values of the same thing,
+/// and those become a reading for each time.
+pub fn Nodes.read(mut n: Nodes, topic: [u8], payload: [u8], now_ms: u64, mut out: std.bytes.Bytes) -> Vec<Taken> fails { Bad } {
     let kind = aorta.route.level(topic, 3)
     let birth = kind.eq("NBIRTH") || kind.eq("DBIRTH")
-    if !birth && !kind.eq("NDATA") && !kind.eq("DDATA") { return .None }
+    if !birth && !kind.eq("NDATA") && !kind.eq("DDATA") { return [] }
     let group = aorta.route.level(topic, 2)
     let name = aorta.route.level(topic, 4)
     let id = group.to_vec()
@@ -162,7 +188,7 @@ pub fn Nodes.read(mut n: Nodes, topic: [u8], payload: [u8], now_ms: u64, mut out
         n.bytes += id.len() + 256
         n.nodes.insert(id.clone(), Node { names: std.SecureMap.with_key<u64, Known>(n.key) })
     }
-    let slot = n.nodes.index_of_slice_opt(id) ?? return .None
+    let slot = n.nodes.index_of_slice_opt(id) ?? return []
     // A node that is born again starts from nothing, and so do its devices.
     if kind.eq("NBIRTH") { n.nodes.with_value_mut(slot) { mut x => x.names.clear() } }
 
@@ -170,6 +196,9 @@ pub fn Nodes.read(mut n: Nodes, topic: [u8], payload: [u8], now_ms: u64, mut out
     let missing = false
     let at: u64 = 0
     let learned: u64 = 0
+    let entries: Vec<Entry> = []
+    let seen = std.SecureMap.with_key<str, bool>(n.key)
+    let split = false
     while next(payload, mut at)? is .Some(f) {
         if f.number == 1 && f.bits > 0 { ts = f.bits }
         if f.number != 2 { continue }
@@ -191,10 +220,10 @@ pub fn Nodes.read(mut n: Nodes, topic: [u8], payload: [u8], now_ms: u64, mut out
         } }
         // Controls of the node itself, such as "Node Control/Rebirth", and its counter are not readings.
         if label.starts_with("Node Control/") || label == "bdSeq" { continue }
-        out.push_byte(if out.is_empty() { '{' } else { ',' })
-        aorta.route.push_json_text(std.bytes.of_str(label), mut out)
-        out.push_byte(':')
-        push_value(b, m, kind, mut out)
+        if m.old || seen.contains(label) { split = true }
+        seen.insert(label.clone(), true)
+        let order = entries.len()
+        entries.push(Entry { label: move label, kind, from: f.from, to: f.to, ts: m.ts ?? 0, order, metric: move m })
     }
     n.bytes += learned
     if missing && now_ms >= n.nodes.values_view()[slot].asked_ms + PATIENCE_MS {
@@ -205,9 +234,29 @@ pub fn Nodes.read(mut n: Nodes, topic: [u8], payload: [u8], now_ms: u64, mut out
         t.push_bytes(name)
         n.wanted.push(move t)
     }
-    if out.is_empty() { return .None }
+    if entries.is_empty() { return [] }
+    // The message's own time is the usual one. Values with their own need it only when they differ.
+    for e in mut entries { if !split || e.ts == 0 { e.ts = ts } }
+    if split { entries.sort_by { a, b => let o = a.ts.cmp(b.ts); if o is .Equal { a.order.cmp(b.order) } else { o } } }
+    let readings: Vec<Taken> = []
+    seen.clear()
+    let from = out.len()
+    for i in 0..entries.len() {
+        if i > 0 && (entries[i].ts != entries[i - 1].ts || seen.contains(entries[i].label)) {
+            out.push_byte('}')
+            readings.push(Taken { ts: entries[i - 1].ts, from, to: out.len() })
+            from = out.len()
+            seen.clear()
+        }
+        if split { seen.insert(entries[i].label.clone(), true) }
+        out.push_byte(if out.len() == from { '{' } else { ',' })
+        aorta.route.push_json_text(std.bytes.of_str(entries[i].label), mut out)
+        out.push_byte(':')
+        push_value(payload[entries[i].from..entries[i].to], entries[i].metric, entries[i].kind, mut out)
+    }
     out.push_byte('}')
-    .Some(ts)
+    readings.push(Taken { ts: entries[entries.len() - 1].ts, from, to: out.len() })
+    readings
 }
 
 /// The message that asks a node to repeat its birth: `Node Control/Rebirth` set to true.
