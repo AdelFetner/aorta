@@ -598,6 +598,28 @@ def test_websocket(tmp):
     a.stop()
 
 
+def test_dashboard(tmp):
+    page = Path(__file__).parent.parent / "web/index.html"
+    web = free_port()
+    a = Aorta(tmp, uplink("mqtt://127.0.0.1:1") + f'[http]\nlisten = "127.0.0.1:{web}"\n')
+    assert http(web, "GET", "/")[1] == page.read_text(), "run web/embed.py"
+    live = lambda: json.loads(http(web, "GET", "/live")[1])
+    live()
+    c = Client(a.port, "dev")
+    c.publish("devices/d/telemetry", '{"t": "\u00e9\\"<b>"}', 1)
+    c.publish("raw", b"\xff\x00", 1)
+    assert until(lambda: len(live()["topics"]) == 2)
+    j = live()
+    t = {x["topic"]: x for x in j["topics"]}
+    assert json.loads(t["devices/d/telemetry"]["payload"]) == {"t": '\u00e9"<b>'} and t["raw"]["count"] == 1
+    assert j["counters"]["received"] == 2 and j["uplinks"][0]["pending"] == 1 and not j["uplinks"][0]["up"]
+    a.stop()
+    b = Aorta(tmp, f'[http]\nlisten = "127.0.0.1:{web}"\n[[user]]\nname = "all"\npassword = "p"\n[[user]]\nname = "some"\npassword = "p"\nsubscribe = ["x/#"]\n')
+    basic = lambda u: {"Authorization": "Basic " + base64.b64encode(f"{u}:p".encode()).decode()}
+    assert [http(web, "GET", "/live", None, h)[0] for h in ({}, basic("some"), basic("all"))] == [401, 403, 200]
+    b.stop()
+
+
 def test_hashed_passwords_and_rules(tmp):
     web = free_port()
     line = subprocess.run([BIN, "passwd"], input=b"hunter2\n", capture_output=True, check=True).stdout.decode().strip()

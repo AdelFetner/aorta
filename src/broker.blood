@@ -177,6 +177,18 @@ priv struct Kept {
     expires: u64
 }
 
+/// The last message on a topic, for whoever is watching the dashboard.
+pub struct Latest {
+    pub payload: Vec<u8>
+    pub count: u64
+    pub at_ms: u64
+}
+
+priv const WATCH_TOPICS: u64 = 1000
+priv const WATCH_BYTES: u64 = 1024
+/// How long after the last look the recording goes on.
+priv const WATCH_MS: u64 = 10_000
+
 pub struct Broker {
     pub conns: Vec<Conn>
     /// Connections with something in `tx` since the server last looked.
@@ -195,6 +207,9 @@ pub struct Broker {
     priv groups: Vec<Group> = []
     priv free_groups: Vec<u32> = []
     priv group_ids: std.SecureMap<Vec<u8>, u32>
+    /// Empty, and free of cost, while nobody watches.
+    pub latest: std.SecureMap<Vec<u8>, Latest>
+    priv watch_until: u64 = 0
     priv ids: std.bytes.Bytes
     priv free_conns: Vec<u32>
     priv sessions: Vec<Session>
@@ -221,7 +236,7 @@ pub fn Broker.new(key: std.crypto.SipKey, move limits: Limits, move users: Vec<U
         trie: aorta.trie.Trie.new(key)
         cache: std.SecureMap.with_key<Vec<u8>, Vec<aorta.trie.Target>>(key)
         retained: std.SecureMap.with_key<Vec<u8>, Kept>(key)
-        known: std.SecureMap.with_key<Vec<u8>, bool>(key), group_ids: std.SecureMap.with_key<Vec<u8>, u32>(key), ids: std.bytes.Bytes.new()
+        latest: std.SecureMap.with_key<Vec<u8>, Latest>(key), known: std.SecureMap.with_key<Vec<u8>, bool>(key), group_ids: std.SecureMap.with_key<Vec<u8>, u32>(key), ids: std.bytes.Bytes.new()
         hits: [], props: std.bytes.Bytes.new(), anon_seq: 0
     }
 }
@@ -352,6 +367,7 @@ priv fn blank_session() -> Session { Session { queue: std.VecDeque.new() } }
 /// Moves deadlines along: silent clients, expired sessions and delayed wills. Call it every second
 /// or so.
 pub fn Broker.tick(mut b: Broker, now: u64) {
+    if now >= b.watch_until && b.latest.len() > 0 { b.latest.clear() }
     for i in 0..b.conns.len() {
         if !b.conns[i].live || b.conns[i].closing { continue }
         // A connection that never says CONNECT gets ten seconds.
@@ -362,6 +378,32 @@ pub fn Broker.tick(mut b: Broker, now: u64) {
         if !b.sessions[i].used || b.sessions[i].conn != NONE { continue }
         if b.sessions[i].will_at <= now { fire_will(mut b, i.to_u32(), now) }
         if b.sessions[i].expires <= now { end_session(mut b, i.to_u32(), now) }
+    }
+}
+
+/// Someone is looking: note the last message of every topic from here on.
+pub fn Broker.watch(mut b: Broker, now: u64) { b.watch_until = now + WATCH_MS }
+
+/// Whether a user, or a stranger, may see every topic.
+pub fn Broker.may_watch(b: Broker, user: [u8]) -> bool {
+    let rules = b.strangers.subscribe.clone()
+    for x in b.users { if user.eq(x.name) { rules = x.access.subscribe.clone() } }
+    let .Some(rs) = rules else { return true }
+    for r in rs { if r == "#" { return true } }
+    false
+}
+
+priv fn note(mut b: Broker, topic: [u8], payload: [u8], now: u64) {
+    let short = payload[..std.num.min<u64>(payload.len(), WATCH_BYTES)]
+    if b.latest.index_of_slice_opt(topic) is .Some(at) {
+        b.latest.with_value_mut(at) { mut l =>
+            l.payload.clear()
+            l.payload.push_bytes(short)
+            l.count += 1
+            l.at_ms = now
+        }
+    } else if b.latest.len() < WATCH_TOPICS {
+        b.latest.insert(topic.to_vec(), Latest { payload: short.to_vec(), count: 1, at_ms: now })
     }
 }
 
@@ -876,6 +918,7 @@ pub fn Broker.publish(mut b: Broker, topic: [u8], payload: [u8], retain: bool, n
 }
 
 priv fn publish(mut b: Broker, topic: [u8], payload: [u8], props: [u8], how: Pub, now: u64) {
+    if now < b.watch_until { note(mut b, topic, payload, now) }
     if how.retain {
         if payload.is_empty() {
             let _ = b.retained.remove(topic.to_vec())

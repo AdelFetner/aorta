@@ -91,7 +91,7 @@ priv fn start() -> u8 needs { aorta.server.Io, std.tasks.Tasks } fails { aorta.c
     let w = aorta.server.World {
         b: move b, http: aorta.http.Server.new(max_body), recent: aorta.coap.Recent.new(key)
         devices: [aorta.modbus.Device.new(move m) for m in move modbus]
-        tls: own, uplink_tls: move theirs
+        version: VERSION.clone(), past: std.VecDeque.new(), tls: own, uplink_tls: move theirs
     }
     aorta.server.run(aorta.server.Config { mqtt, mqtt_tls, http, http_tls, coap, origins: move origins, http_prefix: move http_prefix, coap_prefix: move coap_prefix, max_conns }, mut w)?
     0

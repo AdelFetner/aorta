@@ -48,7 +48,12 @@ A client whose name contains `/`, `+` or `#` gets nothing from such a rule. As s
 | `prefix` | `""` | Put in front of the path to make the topic |
 | `origins` | `[]` | HTTP only: other web sites whose pages may use this gateway, such as `"https://app.example.com"`, or `"*"` |
 
-`POST /plant/1` publishes the body on `plant/1`. HTTP also answers `GET /health` and `GET /metrics`, without a login. Browsers can speak MQTT over a WebSocket at `/mqtt`. Pages from other sites are refused unless they are in `origins`, so that a web page cannot use a visitor's browser to reach the gateway on their network.
+`POST /plant/1` publishes the body on `plant/1`. HTTP also answers:
+
+- `GET /`: the dashboard. When there are users, it asks for the login of one who may subscribe to everything.
+- `GET /health`: `ok` or `degraded`, and which uplink or device is away and why. No login.
+- `GET /metrics`: counters for Prometheus. No login.
+ Browsers can speak MQTT over a WebSocket at `/mqtt`. Pages from other sites are refused unless they are in `origins`, so that a web page cannot use a visitor's browser to reach the gateway on their network.
 
 CoAP has no logins, so it cannot be combined with `anonymous = false`.
 

@@ -28,6 +28,10 @@ pub struct World {
     pub http: aorta.http.Server
     pub recent: aorta.coap.Recent
     pub coap_messages: u64 = 0
+    pub version: str = ""
+    /// Messages received in each of the last seconds, newest last, and the total before.
+    pub past: std.VecDeque<u64>
+    pub past_total: u64 = 0
     /// HTTP requests whose login has to be checked, with their `Authorization`.
     pub http_asked: Vec<(u32, Vec<u8>)> = []
     pub started_ms: u64 = 0
@@ -89,6 +93,8 @@ priv struct Desk {
 pub layer Io = { std.sys.Host, aorta.tls.Native }
 
 priv const TICK_MS: u64 = 1000
+/// Seconds of history the dashboard opens with.
+priv const PAST: u64 = 120
 priv const HTTP_IDLE_MS: u64 = 60_000
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -220,6 +226,9 @@ priv fn turn(
             next_tick = now + TICK_MS
             ticks += 1
             w.b.tick(now)
+            w.past.push_back(w.b.stats.received - w.past_total)
+            w.past_total = w.b.stats.received
+            if w.past.len() > PAST { let _ = w.past.pop_front() }
             for i in 0..w.b.flows.uplinks.len() {
                 if (try w.b.flows.uplinks[i].tick(now)) is .Err(e) { lose(mut d, mut net, mut w, i, e.why, now) }
                 if ticks % 5 == 0 { w.b.flows.uplinks[i].log.checkpoint() }
@@ -390,6 +399,18 @@ priv fn respond(mut w: World, r: aorta.http.Request, cfg: Config, now: u64) -> a
     match r.method {
         .Other => aorta.http.Reply { status: 405 }
         .Get | .Head => {
+            if r.path.is_empty() {
+                return aorta.http.Reply { status: 200, kind: "text/html; charset=utf-8", body: aorta.page.INDEX.clone() }
+            }
+            if r.path.view_of().eq("live") {
+                let login = if r.refused { aorta.broker.Login.Bad } else { logged_in(w.b, r.auth) }
+                if login is .Asked { return aorta.http.Reply { status: 0 } }
+                if !(login is .Good) { return aorta.http.Reply { status: 401 } }
+                let name: Vec<u8> = if basic(r.auth) is .Some((user, _)) { user.clone() } else { [] }
+                if !w.b.may_watch(name) { return aorta.http.Reply { status: 403 } }
+                w.b.watch(now)
+                return aorta.http.Reply { status: 200, kind: "application/json", body: aorta.status.live(w, now) }
+            }
             if r.path.view_of().eq("health") {
                 return aorta.http.Reply { status: 200, kind: "application/json", body: aorta.status.health(w) }
             }
