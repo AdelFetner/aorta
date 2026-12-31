@@ -200,14 +200,14 @@ function update(now) {
   $('f-dev').textContent = num(c.connections)
   if (received > 0) { const h = $('hero'); h.classList.remove('beat'); void h.offsetWidth; h.classList.add('beat') }
 
-  const down = [...live.uplinks.filter(u => !u.up && !u.idle), ...live.modbus.filter(m => !m.up)]
+  const down = [...live.uplinks.filter(u => !u.up && !u.idle), ...live.machines.filter(m => !m.up)]
   $('state').textContent = down.length ? `✕ ${down.map(d => d.name).join(', ')} down` : '✓ All good'
   const cards = live.uplinks.map(u => card(u.name, u.up, u.idle, `${u.to}, ${u.format}`, u.error, [
     ['Readings a second', rate(per(u.delivered, last?.ups[u.name]?.delivered ?? u.delivered))], ['Waiting', num(u.pending)],
     ['Delivered', num(u.delivered)], ['On disk or in memory', size(u.pending_bytes)],
     ...(u.rejected ? [['Refused by the cloud', num(u.rejected)]] : []), ...(u.dropped ? [['Dropped', num(u.dropped)]] : [])]))
   if (!cards.length) cards.push(el('div', 'No clouds yet. Add an [[uplink]] and a [[route]] to the configuration to send readings somewhere.', 'none'))
-  cards.push(...live.modbus.map(m => card(m.name, m.up, false, `Modbus at ${m.address}, to ${m.topic}`, m.error, [['Polls', num(m.polls)], ['Errors', num(m.errors)]])))
+  cards.push(...live.machines.map(m => card(m.name, m.up, false, `${m.kind} at ${m.address}, to ${m.topic}`, m.error, [['Readings', num(m.readings)], ['Errors', num(m.errors)], ...(m.writes ? [['Written', num(m.writes)]] : [])])))
   $('far').replaceChildren(...cards)
 
   const seen = new Set()

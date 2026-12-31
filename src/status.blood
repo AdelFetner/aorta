@@ -19,11 +19,11 @@ pub fn health(w: aorta.server.World) -> str {
         out.push_u64(u.log.pending())
         out.push_byte('}')
     }
-    out.push_bytes("],\"modbus\":[")
+    out.push_bytes("],\"machines\":[")
     first = true
     for d in w.devices {
-        if !is_up(d.state) { all = false }
-        item(mut out, mut first, d.cfg.name, is_up(d.state), d.error)
+        if !is_up(d.state()) { all = false }
+        item(mut out, mut first, d.name(), is_up(d.state()), d.error())
         out.push_byte('}')
     }
     out.push_bytes("]}\n")
@@ -107,17 +107,19 @@ pub fn metrics(w: aorta.server.World, now: u64) -> str {
         }
     }
     if w.devices.len() > 0 {
-        metric(mut out, "modbus_up", "gauge", "Whether the device is connected.")
-        for d in w.devices { out.push_str("aorta_modbus_up{device=\"${d.cfg.name}\"} ${if is_up(d.state) { "1" } else { "0" }}\n") }
-        metric(mut out, "modbus_polls_total", "counter", "Finished polls.")
-        for d in w.devices { out.push_str("aorta_modbus_polls_total{device=\"${d.cfg.name}\"} ${d.polls}\n") }
-        metric(mut out, "modbus_writes_total", "counter", "Registers and coils written on command.")
-        for d in w.devices { out.push_str("aorta_modbus_writes_total{device=\"${d.cfg.name}\"} ${d.writes}\n") }
-        metric(mut out, "modbus_errors_total", "counter", "Refused requests and lost connections.")
-        for d in w.devices { out.push_str("aorta_modbus_errors_total{device=\"${d.cfg.name}\"} ${d.errors}\n") }
+        metric(mut out, "machine_up", "gauge", "Whether the machine is connected.")
+        for d in w.devices { out.push_str("aorta_machine_up{${labels(d)}} ${if is_up(d.state()) { "1" } else { "0" }}\n") }
+        metric(mut out, "machine_readings_total", "counter", "Finished polls, or changes reported.")
+        for d in w.devices { out.push_str("aorta_machine_readings_total{${labels(d)}} ${d.counts().0}\n") }
+        metric(mut out, "machine_writes_total", "counter", "Values written on command.")
+        for d in w.devices { out.push_str("aorta_machine_writes_total{${labels(d)}} ${d.counts().1}\n") }
+        metric(mut out, "machine_errors_total", "counter", "Refused requests and lost connections.")
+        for d in w.devices { out.push_str("aorta_machine_errors_total{${labels(d)}} ${d.counts().2}\n") }
     }
     out.to_str() ?? ""
 }
+
+priv fn labels(m: aorta.machine.Machine) -> str { "kind=\"${m.kind()}\",machine=\"${m.name()}\"" }
 
 priv fn key(mut out: std.bytes.Bytes, name: str) {
     out.push_byte(',')
@@ -175,17 +177,20 @@ pub fn live(w: aorta.server.World, now: u64) -> str {
         for (name, v) in facts { number(mut out, name, v) }
         out.push_byte('}')
     }
-    out.push_bytes("],\"modbus\":[")
+    out.push_bytes("],\"machines\":[")
     for i in 0..w.devices.len() {
         let d = w.devices[i]
         if i > 0 { out.push_byte(',') }
-        out.push_bytes(if is_up(d.state) { "{\"up\":true" } else { "{\"up\":false" })
-        text(mut out, "name", d.cfg.name)
-        text(mut out, "address", if d.cfg.serial.path.is_empty() { "${d.cfg.host}:${d.cfg.port}" } else { d.cfg.serial.path.clone() })
-        text(mut out, "topic", d.cfg.topic)
-        text(mut out, "error", d.error)
-        number(mut out, "polls", d.polls)
-        number(mut out, "errors", d.errors)
+        out.push_bytes(if is_up(d.state()) { "{\"up\":true" } else { "{\"up\":false" })
+        text(mut out, "name", d.name())
+        text(mut out, "kind", if d.is_modbus() { "Modbus" } else { "OPC UA" })
+        text(mut out, "address", d.place())
+        text(mut out, "topic", d.topic())
+        text(mut out, "error", d.error())
+        let (readings, writes, errors) = d.counts()
+        number(mut out, "readings", readings)
+        number(mut out, "writes", writes)
+        number(mut out, "errors", errors)
         out.push_byte('}')
     }
     out.push_bytes("],\"topics\":[")

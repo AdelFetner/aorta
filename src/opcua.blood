@@ -1,0 +1,980 @@
+/// OPC UA over its binary protocol: opens a session with one server, subscribes to nodes, and turns
+/// their changes into JSON readings. Writes nodes on command.
+///
+/// A pure state machine, like the broker and the uplinks. Messages are neither signed nor encrypted
+/// (security policy None), so this belongs on a trusted network.
+namespace aorta.opcua
+
+@derive(Eq)
+pub struct Node {
+    pub name: str
+    pub id: NodeId
+    /// Whether commands may write it.
+    pub write: bool = false
+}
+
+@derive(Eq)
+pub enum Key {
+    Number(u32)
+    Text(str)
+    /// 16 bytes, as they go over the wire.
+    Guid(Vec<u8>)
+    Opaque(Vec<u8>)
+}
+
+@derive(Eq)
+pub struct NodeId {
+    pub space: u16
+    pub key: Key
+}
+
+@derive(Eq)
+pub struct Config {
+    pub name: str
+    pub host: str
+    pub port: u16 = 4840
+    /// The whole `opc.tcp://` address, which the server wants to hear.
+    pub url: str
+    pub user: str = ""
+    pub password: str = ""
+    pub every_ms: u64 = 1000
+    pub topic: str
+    pub nodes: Vec<Node>
+    pub timeout_ms: u64 = 10_000
+}
+
+/// `ns=2;s=Machine.Temperature`, `i=2258`, `ns=1;g=...` or `ns=1;b=...`.
+pub fn NodeId.parse(text: str) -> Option<NodeId> {
+    let rest = text.clone()
+    let space: u16 = 0
+    if rest.starts_with("ns=") {
+        let semi = rest.find(";") ?? return .None
+        let n = std.num.parse_u64(rest[3..semi]) ?? return .None
+        if n > 65_535 { return .None }
+        space = n.to_u16()
+        rest = rest[semi + 1..].clone()
+    }
+    if rest.len() < 3 || rest.byte(1) != '=' { return .None }
+    let value = rest[2..].clone()
+    let key: Key = match rest.byte(0) {
+        'i' => {
+            let n = std.num.parse_u64(value) ?? return .None
+            if n > 0xffff_ffff { return .None }
+            .Number(n.to_u32())
+        }
+        's' => .Text(move value)
+        'g' => .Guid(guid_bytes(value) ?? return .None)
+        'b' => {
+            let b: Option<Vec<u8>> = try std.enc.base64_decode_vec(value, .Standard)
+            .Opaque(b ?? return .None)
+        }
+        _ => return .None
+    }
+    .Some(NodeId { space, key: move key })
+}
+
+/// The first three groups of a GUID travel with their low byte first.
+priv const GUID_ORDER: [u64; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+
+priv fn guid_bytes(text: str) -> Option<Vec<u8>> {
+    let digits = text.replace("-", "")
+    let b: Option<Vec<u8>> = try hex_bytes(digits)
+    let raw = b ?? return .None
+    if raw.len() != 16 { return .None }
+    .Some([raw[k] for k in GUID_ORDER])
+}
+
+priv fn hex_bytes(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded(text)?
+    out.into_vec()
+}
+
+// Writing
+
+priv fn put_text(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_bytes(s)
+}
+
+/// A string that is not there.
+priv fn put_null(mut out: std.bytes.Bytes) { out.push_u32_le(0xffff_ffff) }
+
+priv fn put_number(mut out: std.bytes.Bytes, space: u16, n: u32) {
+    if space == 0 && n < 256 {
+        out.push_byte(0)
+        out.push_byte(n.to_u8())
+    } else if space < 256 && n < 65_536 {
+        out.push_byte(1)
+        out.push_byte(space.to_u8())
+        out.push_u16_le(n.to_u16())
+    } else {
+        out.push_byte(2)
+        out.push_u16_le(space)
+        out.push_u32_le(n)
+    }
+}
+
+priv fn put_node(mut out: std.bytes.Bytes, id: NodeId) {
+    match id.key {
+        .Number(n) => put_number(mut out, id.space, n)
+        .Text(s) => {
+            out.push_byte(3)
+            out.push_u16_le(id.space)
+            put_text(mut out, s)
+        }
+        .Guid(b) => {
+            out.push_byte(4)
+            out.push_u16_le(id.space)
+            out.push_bytes(b)
+        }
+        .Opaque(b) => {
+            out.push_byte(5)
+            out.push_u16_le(id.space)
+            put_text(mut out, b)
+        }
+    }
+}
+
+// Reading
+
+@derive(Copy, Eq, Show)
+pub struct Bad {}
+
+/// Reads forward through one message and refuses to leave it.
+@derive(Copy)
+priv struct Reader { at: u64, end: u64 }
+
+priv fn skip(mut r: Reader, n: u64) -> u64 fails { Bad } {
+    if r.end - r.at < n { fail Bad {} }
+    let from = r.at
+    r.at += n
+    from
+}
+
+priv fn u8_at(b: [u8], mut r: Reader) -> u8 fails { Bad } { b[skip(mut r, 1)?] }
+priv fn u16_at(b: [u8], mut r: Reader) -> u16 fails { Bad } { std.bytes.load_u16_le(b, skip(mut r, 2)?) }
+priv fn u32_at(b: [u8], mut r: Reader) -> u32 fails { Bad } { std.bytes.load_u32_le(b, skip(mut r, 4)?) }
+priv fn u64_at(b: [u8], mut r: Reader) -> u64 fails { Bad } { std.bytes.load_u64_le(b, skip(mut r, 8)?) }
+
+/// A string or byte string. One that is not there reads as empty.
+priv fn text_at(b: [u8], mut r: Reader) -> [u8] from { b } fails { Bad } {
+    let n = u32_at(b, mut r)?
+    if n == 0xffff_ffff { return b[0..0] }
+    let from = skip(mut r, n.to_u64())?
+    b[from..from + n.to_u64()]
+}
+
+/// How many elements follow. Each takes at least a byte, which bounds what a peer can claim.
+priv fn count_at(b: [u8], mut r: Reader) -> u64 fails { Bad } {
+    let n = u32_at(b, mut r)?
+    if n == 0xffff_ffff { return 0 }
+    if n.to_u64() > r.end - r.at { fail Bad {} }
+    n.to_u64()
+}
+
+/// Passes over a node id, and answers its number when it has one.
+priv fn node_at(b: [u8], mut r: Reader) -> u32 fails { Bad } {
+    let kind = u8_at(b, mut r)?
+    let n: u32 = 0
+    match kind & 0x0f {
+        0 => { n = u8_at(b, mut r)?.to_u32() }
+        1 => { let _ = u8_at(b, mut r)?; n = u16_at(b, mut r)?.to_u32() }
+        2 => { let _ = u16_at(b, mut r)?; n = u32_at(b, mut r)? }
+        3 | 5 => { let _ = u16_at(b, mut r)?; let _ = text_at(b, mut r)? }
+        4 => { let _ = skip(mut r, 18)? }
+        _ => fail Bad {}
+    }
+    // Expanded ids carry a namespace name and a server.
+    if kind & 0x80 != 0 { let _ = text_at(b, mut r)? }
+    if kind & 0x40 != 0 { let _ = u32_at(b, mut r)? }
+    n
+}
+
+priv fn skip_diagnostic(b: [u8], mut r: Reader, depth: u64) fails { Bad } {
+    if depth > 10 { fail Bad {} }
+    let mask = u8_at(b, mut r)?
+    let words: [u8; 4] = [1, 2, 4, 8]
+    for bit in words { if mask & bit != 0 { let _ = u32_at(b, mut r)? } }
+    if mask & 16 != 0 { let _ = text_at(b, mut r)? }
+    if mask & 32 != 0 { let _ = u32_at(b, mut r)? }
+    if mask & 64 != 0 { skip_diagnostic(b, mut r, depth + 1)? }
+}
+
+/// Passes over a localized text and answers its text.
+priv fn localized_at(b: [u8], mut r: Reader) -> [u8] from { b } fails { Bad } {
+    let mask = u8_at(b, mut r)?
+    if mask & 1 != 0 { let _ = text_at(b, mut r)? }
+    if mask & 2 != 0 { return text_at(b, mut r)? }
+    b[0..0]
+}
+
+priv fn skip_extension(b: [u8], mut r: Reader) fails { Bad } {
+    let _ = node_at(b, mut r)?
+    if u8_at(b, mut r)? != 0 { let _ = text_at(b, mut r)? }
+}
+
+/// The service result of a response, after passing over its header.
+priv fn header_at(b: [u8], mut r: Reader) -> u32 fails { Bad } {
+    let _ = skip(mut r, 12)?
+    let status = u32_at(b, mut r)?
+    skip_diagnostic(b, mut r, 0)?
+    for _ in 0..count_at(b, mut r)? { let _ = text_at(b, mut r)? }
+    skip_extension(b, mut r)?
+    status
+}
+
+/// Writes one value of a built-in type as JSON. Structures become null: their shape is only known
+/// to the server.
+priv fn scalar_json(b: [u8], mut r: Reader, kind: u8, depth: u64, mut out: std.bytes.Bytes) fails { Bad } {
+    match kind {
+        1 => out.push_bytes(if u8_at(b, mut r)? != 0 { "true" } else { "false" })
+        2 => out.push_i64(u8_at(b, mut r)?.to_i8().to_i64())
+        3 => out.push_u64(u8_at(b, mut r)?.to_u64())
+        4 => out.push_i64(u16_at(b, mut r)?.to_i16().to_i64())
+        5 => out.push_u64(u16_at(b, mut r)?.to_u64())
+        6 => out.push_i64(u32_at(b, mut r)?.to_i32().to_i64())
+        7 => out.push_u64(u32_at(b, mut r)?.to_u64())
+        8 => out.push_i64(u64_at(b, mut r)?.to_i64())
+        9 => out.push_u64(u64_at(b, mut r)?)
+        10 => {
+            let v = std.f32.from_bits(u32_at(b, mut r)?)
+            if v.is_finite() { out.push_str("$v") } else { out.push_bytes("null") }
+        }
+        11 => {
+            let v = std.f64.from_bits(u64_at(b, mut r)?)
+            if v.is_finite() { out.push_str("$v") } else { out.push_bytes("null") }
+        }
+        12 | 16 => aorta.route.push_json_text(clean(text_at(b, mut r)?), mut out)
+        13 => push_time(u64_at(b, mut r)?.to_i64(), mut out)
+        14 => {
+            let from = skip(mut r, 16)?
+            out.push_byte('"')
+            for k in 0..16 {
+                if k == 4 || k == 6 || k == 8 || k == 10 { out.push_byte('-') }
+                out.push_hex(b[from + GUID_ORDER[k]].to_u64(), 2, .Lower)
+            }
+            out.push_byte('"')
+        }
+        15 => {
+            out.push_byte('"')
+            out.push_str(std.enc.base64_str(text_at(b, mut r)?, .Standard))
+            out.push_byte('"')
+        }
+        17 | 18 => { let _ = node_at(b, mut r)?; out.push_bytes("null") }
+        19 => out.push_u64(u32_at(b, mut r)?.to_u64())
+        20 => { let _ = u16_at(b, mut r)?; aorta.route.push_json_text(clean(text_at(b, mut r)?), mut out) }
+        21 => aorta.route.push_json_text(clean(localized_at(b, mut r)?), mut out)
+        22 => { skip_extension(b, mut r)?; out.push_bytes("null") }
+        23 => { if data_value(b, mut r, depth + 1, mut out)?.0 == 0 { out.push_bytes("null") } }
+        24 => { let _ = variant_json(b, mut r, depth + 1, mut out)? }
+        25 => { skip_diagnostic(b, mut r, 0)?; out.push_bytes("null") }
+        _ => fail Bad {}
+    }
+}
+
+priv fn clean(s: [u8]) -> Vec<u8> { if std.bytes.is_valid_utf8(s) { s.to_vec() } else { std.bytes.of_str(std.text.from_utf8_lossy(s)) } }
+
+/// 100-nanosecond steps since 1601, as RFC 3339 text.
+priv fn push_time(t: i64, mut out: std.bytes.Bytes) {
+    if t <= 116_444_736_000_000_000 || t >= 2_650_467_743_990_000_000 { out.push_bytes("null"); return }
+    let ns = (t - 116_444_736_000_000_000) * 100
+    if ns < 0 { out.push_bytes("null"); return }
+    out.push_byte('"')
+    out.push_str(std.time.format_rfc3339(std.time.Timestamp { ns }))
+    out.push_byte('"')
+}
+
+/// Writes a variant as JSON and answers its type: the built-in type, plus 0x80 for an array.
+priv fn variant_json(b: [u8], mut r: Reader, depth: u64, mut out: std.bytes.Bytes) -> u8 fails { Bad } {
+    if depth > 8 { fail Bad {} }
+    let head = u8_at(b, mut r)?
+    let kind = head & 0x3f
+    if kind == 0 { out.push_bytes("null"); return 0 }
+    if head & 0x80 == 0 {
+        scalar_json(b, mut r, kind, depth, mut out)?
+        return kind
+    }
+    // An array of several dimensions stays flat.
+    out.push_byte('[')
+    for k in 0..count_at(b, mut r)? {
+        if k > 0 { out.push_byte(',') }
+        scalar_json(b, mut r, kind, depth, mut out)?
+    }
+    out.push_byte(']')
+    if head & 0x40 != 0 { for _ in 0..count_at(b, mut r)? { let _ = u32_at(b, mut r)? } }
+    kind | 0x80
+}
+
+/// Writes a data value as JSON. Answers its type, or 0 when there is none, and its status.
+priv fn data_value(b: [u8], mut r: Reader, depth: u64, mut out: std.bytes.Bytes) -> (u8, u32) fails { Bad } {
+    let mask = u8_at(b, mut r)?
+    let kind: u8 = if mask & 1 != 0 { variant_json(b, mut r, depth, mut out)? } else { 0 }
+    let status: u32 = if mask & 2 != 0 { u32_at(b, mut r)? } else { 0 }
+    if mask & 4 != 0 { let _ = u64_at(b, mut r)? }
+    if mask & 16 != 0 { let _ = u16_at(b, mut r)? }
+    if mask & 8 != 0 { let _ = u64_at(b, mut r)? }
+    if mask & 32 != 0 { let _ = u16_at(b, mut r)? }
+    (kind, status)
+}
+
+// The client
+
+// Numbers of the binary encodings of requests and responses.
+priv const OPEN_CHANNEL: u32 = 446
+priv const CLOSE_CHANNEL: u32 = 452
+priv const CREATE_SESSION: u32 = 461
+priv const ACTIVATE_SESSION: u32 = 467
+priv const CLOSE_SESSION: u32 = 473
+priv const WRITE: u32 = 673
+priv const CREATE_ITEMS: u32 = 751
+priv const CREATE_SUBSCRIPTION: u32 = 787
+priv const PUBLISH: u32 = 826
+/// Every response is numbered three above its request.
+priv const RESPONSE: u32 = 3
+
+priv const POLICY_NONE: str = "http://opcfoundation.org/UA/SecurityPolicy#None"
+priv const CHANNEL_MS: u32 = 3_600_000
+priv const MAX_MESSAGE: u64 = 16_777_216
+/// Publish requests kept waiting at the server, so that it can always answer.
+priv const WAITING: u64 = 2
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Hello
+    Channel
+    Session
+    Activate
+    Subscribe
+    Items
+    Running
+}
+
+/// What a write in progress belongs to.
+priv struct Write { request: u32, name: str }
+
+pub struct Client {
+    pub cfg: Config
+    pub state: aorta.uplink.State = .Down
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub sent: u64 = 0
+    pub retry_at: u64 = 0
+    pub ready: Vec<aorta.modbus.Message> = []
+    pub polls: u64 = 0
+    pub errors: u64 = 0
+    pub writes: u64 = 0
+    pub error: str = ""
+    priv phase: Phase = .Hello
+    priv backoff_ms: u64 = 0
+    priv heard_ms: u64 = 0
+    priv since_ms: u64 = 0
+    priv renew_at: u64 = 0
+    priv wall_ms: u64 = 0
+    priv channel: u32 = 0
+    priv token: u32 = 0
+    priv sequence: u32 = 0
+    priv request: u32 = 0
+    /// The session's secret, encoded as it came.
+    priv auth: Vec<u8> = []
+    priv subscription: u32 = 0
+    /// Notifications to confirm with the next publish request.
+    priv acks: Vec<u32> = []
+    priv keep_alive_ms: u64 = 0
+    /// The parts of a message that comes in several chunks.
+    priv parts: std.bytes.Bytes
+    /// The type each node was last seen with, which writes have to match.
+    priv types: Vec<u8> = []
+    priv pending: Vec<Write> = []
+}
+
+pub fn Client.new(move cfg: Config) -> Client {
+    let types: Vec<u8> = [0 for _ in cfg.nodes]
+    Client { cfg: move cfg, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), parts: std.bytes.Bytes.new(), types: move types }
+}
+
+pub fn Client.command_topics(c: Client) -> Vec<str> {
+    for n in c.cfg.nodes { if n.write { return ["${c.cfg.topic}/set"] } }
+    []
+}
+
+pub fn Client.wants_dial(c: Client, now: u64) -> bool { c.state is .Down && now >= c.retry_at }
+
+pub fn Client.wake_at(c: Client) -> u64 {
+    match c.state {
+        .Down => c.retry_at
+        .Up => std.num.min<u64>(c.renew_at, c.heard_ms + c.keep_alive_ms)
+        _ => c.since_ms + c.cfg.timeout_ms
+    }
+}
+
+pub fn Client.dialing(mut c: Client, now: u64) {
+    c.state = .Dialing
+    c.since_ms = now
+}
+
+pub fn Client.connected(mut c: Client, now: u64) {
+    // Only a subscription that works counts as up.
+    c.state = .Greeting
+    c.phase = .Hello
+    c.since_ms = now
+    c.heard_ms = now
+    c.rx.clear()
+    c.tx.clear()
+    c.sent = 0
+    c.parts.clear()
+    c.channel = 0
+    c.token = 0
+    c.sequence = 0
+    c.request = 0
+    c.auth = [0, 0]
+    c.acks.clear()
+    c.renew_at = std.u64.MAX
+    // HEL: protocol version 0, buffer sizes, no limits on what we take, and the address.
+    c.tx.push_bytes("HELF")
+    c.tx.push_u32_le((32 + c.cfg.url.len()).to_u32())
+    for v in [0u32, 65_536, 65_536, MAX_MESSAGE.to_u32(), 0] { c.tx.push_u32_le(v) }
+    put_text(mut c.tx, c.cfg.url)
+}
+
+pub fn Client.lost(mut c: Client, why: str, now: u64) {
+    c.state = .Down
+    c.error = why.clone()
+    c.errors += 1
+    c.rx.clear()
+    c.tx.clear()
+    c.sent = 0
+    for w in std.mem.take(mut c.pending) { report(mut c, w.name, .Some("the connection was lost")) }
+    c.backoff_ms = std.num.min<u64>(std.num.max<u64>(c.backoff_ms * 2, 500), 30_000)
+    c.retry_at = now + c.backoff_ms
+}
+
+/// Notices a server that went away, and renews the channel in time.
+pub fn Client.step(mut c: Client, now: u64, wall_ms: u64) fails { aorta.modbus.Broken } {
+    c.wall_ms = wall_ms
+    let late = "no answer within ${c.cfg.timeout_ms / 1000} s"
+    match c.state {
+        .Down => ()
+        .Up => {
+            if now >= c.heard_ms + c.keep_alive_ms { fail aorta.modbus.Broken { why: "the server went silent" } }
+            if now >= c.renew_at {
+                c.renew_at = std.u64.MAX
+                open_channel(mut c, 1)
+            }
+        }
+        _ => { if now >= c.since_ms + c.cfg.timeout_ms { fail aorta.modbus.Broken { why: move late } } }
+    }
+}
+
+/// Starts a message and answers where it begins. [[seal]] ends it.
+priv fn start(mut c: Client, kind: str, service: u32) -> u64 {
+    let at = c.tx.len()
+    c.tx.push_str(kind)
+    c.tx.push_u32_le(0)
+    c.tx.push_u32_le(c.channel)
+    if kind == "OPNF" {
+        put_text(mut c.tx, POLICY_NONE)
+        put_null(mut c.tx)
+        put_null(mut c.tx)
+    } else {
+        c.tx.push_u32_le(c.token)
+    }
+    c.sequence = c.sequence.wrapping_add(1)
+    c.request = c.request.wrapping_add(1)
+    c.tx.push_u32_le(c.sequence)
+    c.tx.push_u32_le(c.request)
+    put_number(mut c.tx, 0, service)
+    // The request header: whose session, when, which request, no diagnostics, and a time limit.
+    c.tx.push_bytes(c.auth)
+    c.tx.push_u64_le(c.wall_ms * 10_000 + 116_444_736_000_000_000)
+    c.tx.push_u32_le(c.request)
+    c.tx.push_u32_le(0)
+    put_null(mut c.tx)
+    c.tx.push_u32_le(if service == PUBLISH { 0 } else { c.cfg.timeout_ms.to_u32() })
+    c.tx.push_byte(0)
+    c.tx.push_byte(0)
+    c.tx.push_byte(0)
+    at
+}
+
+priv fn seal(mut c: Client, at: u64) { c.tx.put_u32_le(at + 4, (c.tx.len() - at).to_u32()) }
+
+/// `renew` is 0 for a new channel and 1 to extend the one that is open.
+priv fn open_channel(mut c: Client, renew: u32) {
+    // The channel exists before any session, and does not name one.
+    let auth = std.mem.replace(mut c.auth, [0, 0])
+    let at = start(mut c, "OPNF", OPEN_CHANNEL)
+    c.auth = move auth
+    c.tx.push_u32_le(0)
+    c.tx.push_u32_le(renew)
+    c.tx.push_u32_le(1) // neither signed nor encrypted
+    put_null(mut c.tx)
+    c.tx.push_u32_le(CHANNEL_MS)
+    seal(mut c, at)
+}
+
+priv fn push_f64_le(mut out: std.bytes.Bytes, v: f64) { out.push_u64_le(v.to_bits()) }
+
+priv fn create_session(mut c: Client) {
+    let at = start(mut c, "MSGF", CREATE_SESSION)
+    put_text(mut c.tx, "urn:aorta:gateway")
+    put_text(mut c.tx, "urn:aorta")
+    c.tx.push_byte(2) // a name without a language
+    put_text(mut c.tx, "aorta")
+    c.tx.push_u32_le(1) // we are a client
+    put_null(mut c.tx)
+    put_null(mut c.tx)
+    c.tx.push_u32_le(0)
+    put_null(mut c.tx)
+    put_text(mut c.tx, c.cfg.url)
+    put_text(mut c.tx, "aorta ${c.cfg.name}")
+    // Some servers insist on a nonce even when nothing is signed. It protects nothing here.
+    put_text(mut c.tx, std.bytes.Bytes.zeroed(32))
+    put_null(mut c.tx)
+    push_f64_le(mut c.tx, 120_000.0)
+    c.tx.push_u32_le(0)
+    seal(mut c, at)
+}
+
+priv fn activate(mut c: Client, policy: [u8]) {
+    let at = start(mut c, "MSGF", ACTIVATE_SESSION)
+    put_null(mut c.tx)
+    put_null(mut c.tx)
+    c.tx.push_u32_le(0)
+    c.tx.push_u32_le(0)
+    let token = std.bytes.Bytes.new()
+    put_text(mut token, policy)
+    if !c.cfg.user.is_empty() {
+        put_text(mut token, c.cfg.user)
+        put_text(mut token, c.cfg.password)
+        put_null(mut token)
+    }
+    put_number(mut c.tx, 0, if c.cfg.user.is_empty() { 321 } else { 324 })
+    c.tx.push_byte(1)
+    put_text(mut c.tx, token)
+    put_null(mut c.tx)
+    put_null(mut c.tx)
+    seal(mut c, at)
+}
+
+priv fn create_subscription(mut c: Client) {
+    let at = start(mut c, "MSGF", CREATE_SUBSCRIPTION)
+    push_f64_le(mut c.tx, c.cfg.every_ms.to_f64())
+    // It says something at least every ten seconds or so, and dies when we are gone for a minute.
+    let quiet = std.num.max<u64>(10_000 / c.cfg.every_ms, 1)
+    c.tx.push_u32_le((quiet * 6).to_u32())
+    c.tx.push_u32_le(quiet.to_u32())
+    c.tx.push_u32_le(0)
+    c.tx.push_byte(1)
+    c.tx.push_byte(0)
+    seal(mut c, at)
+}
+
+priv fn create_items(mut c: Client) {
+    let at = start(mut c, "MSGF", CREATE_ITEMS)
+    c.tx.push_u32_le(c.subscription)
+    c.tx.push_u32_le(2)
+    c.tx.push_u32_le(c.cfg.nodes.len().to_u32())
+    for i in 0..c.cfg.nodes.len() {
+        put_node(mut c.tx, c.cfg.nodes[i].id)
+        c.tx.push_u32_le(13) // its value
+        put_null(mut c.tx)
+        c.tx.push_u16_le(0)
+        put_null(mut c.tx)
+        c.tx.push_u32_le(2) // report changes
+        c.tx.push_u32_le(i.to_u32())
+        push_f64_le(mut c.tx, c.cfg.every_ms.to_f64())
+        c.tx.push_bytes([0, 0, 0])
+        c.tx.push_u32_le(1) // the newest value is enough
+        c.tx.push_byte(1)
+    }
+    seal(mut c, at)
+}
+
+priv fn publish(mut c: Client) {
+    let at = start(mut c, "MSGF", PUBLISH)
+    let acks = std.mem.take(mut c.acks)
+    c.tx.push_u32_le(acks.len().to_u32())
+    for n in acks {
+        c.tx.push_u32_le(c.subscription)
+        c.tx.push_u32_le(n)
+    }
+    seal(mut c, at)
+}
+
+/// Says goodbye, so that the server frees the session at once.
+pub fn Client.goodbye(mut c: Client) {
+    if c.state is .Down | .Dialing || c.phase is .Hello | .Channel | .Session { return }
+    let at = start(mut c, "MSGF", CLOSE_SESSION)
+    c.tx.push_byte(1)
+    seal(mut c, at)
+    let end = start(mut c, "CLOF", CLOSE_CHANNEL)
+    seal(mut c, end)
+}
+
+pub fn Client.input(mut c: Client, now: u64) fails { aorta.modbus.Broken } {
+    c.heard_ms = now
+    let rx = std.mem.take(mut c.rx)
+    let at: u64 = 0
+    let r = try {
+        while rx.len() - at >= 8 {
+            let size = std.bytes.load_u32_le(rx, at + 4).to_u64()
+            if size < 8 || size > MAX_MESSAGE { fail aorta.modbus.Broken { why: "that is not an OPC UA server" } }
+            if rx.len() - at < size { break }
+            chunk(mut c, rx.view_range(at, at + size), now)?
+            at += size
+        }
+    }
+    rx.consume(at)
+    c.rx = move rx
+    if r is .Err(e) { fail e }
+}
+
+priv fn chunk(mut c: Client, b: [u8], now: u64) fails { aorta.modbus.Broken } {
+    let kind = b[0..3]
+    let r = Reader { at: 8, end: b.len() }
+    try {
+        if kind.eq("ACK") {
+            if !(c.phase is .Hello) { fail Bad {} }
+            c.phase = .Channel
+            open_channel(mut c, 0)
+            return
+        }
+        if kind.eq("ERR") {
+            let status = u32_at(b, mut r)?
+            let why = std.text.from_utf8_lossy(text_at(b, mut r)?)
+            fail aorta.modbus.Broken { why: "the server gave up: ${meaning(status)}${if why.is_empty() { "" } else { ", $why" }}" }
+        }
+        if kind.eq("OPN") {
+            let _ = u32_at(b, mut r)?
+            for _ in 0..3 { let _ = text_at(b, mut r)? }
+        } else if kind.eq("MSG") {
+            let _ = skip(mut r, 8)?
+        } else {
+            fail Bad {}
+        }
+        let _ = u32_at(b, mut r)?
+        let request = u32_at(b, mut r)?
+        match b[3] {
+            'F' => {
+                if c.parts.is_empty() { message(mut c, b[r.at..], request, now)? } else {
+                    let whole = std.mem.take(mut c.parts)
+                    whole.push_bytes(b[r.at..])
+                    message(mut c, whole, request, now)?
+                }
+            }
+            'C' => {
+                if c.parts.len() + b.len() > MAX_MESSAGE { fail Bad {} }
+                c.parts.push_bytes(b[r.at..])
+            }
+            // The server changed its mind halfway.
+            'A' => c.parts.clear()
+            _ => fail Bad {}
+        }
+    } catch {
+        Bad {} => fail aorta.modbus.Broken { why: "the server sent something that is not OPC UA" }
+        aorta.modbus.Broken { why } => fail aorta.modbus.Broken { why }
+    }
+}
+
+priv fn is_bad(status: u32) -> bool { status >= 0x8000_0000 }
+
+/// Handles one whole response.
+priv fn message(mut c: Client, b: [u8], request: u32, now: u64) fails { Bad, aorta.modbus.Broken } {
+    let r = Reader { at: 0, end: b.len() }
+    let kind = node_at(b, mut r)?
+    let status = header_at(b, mut r)?
+    for i in 0..c.pending.len() {
+        if c.pending[i].request != request { continue }
+        // The service can fail as a whole, or for the one node it was about.
+        let result = if is_bad(status) { status } else if kind == WRITE + RESPONSE && count_at(b, mut r)? == 1 { u32_at(b, mut r)? } else { 0x8001_0000 }
+        let w = c.pending.remove(i) ?? return
+        if is_bad(result) { c.errors += 1 } else { c.writes += 1 }
+        report(mut c, w.name, if is_bad(result) { .Some(meaning(result)) } else { .None })
+        return
+    }
+    if c.phase is .Running && is_bad(status) {
+        // Too many publish requests: one fewer is waiting, and that is fine.
+        if status == 0x8078_0000 { return }
+        fail aorta.modbus.Broken { why: "the server ended the subscription: ${meaning(status)}" }
+    }
+    if is_bad(status) { fail aorta.modbus.Broken { why: "${step_name(c.phase)} failed: ${meaning(status)}" } }
+    match kind {
+        449 => { // the channel is open
+            let _ = u32_at(b, mut r)?
+            c.channel = u32_at(b, mut r)?
+            c.token = u32_at(b, mut r)?
+            let _ = skip(mut r, 8)?
+            let life = u32_at(b, mut r)?.to_u64()
+            c.renew_at = now + std.num.max<u64>(life * 3 / 4, 1000)
+            if c.phase is .Channel {
+                c.phase = .Session
+                create_session(mut c)
+            }
+        }
+        464 => { // there is a session
+            if !(c.phase is .Session) { fail Bad {} }
+            let _ = node_at(b, mut r)?
+            let from = r.at
+            let _ = node_at(b, mut r)?
+            let auth = b[from..r.at].to_vec()
+            let _ = skip(mut r, 8)?
+            let _ = text_at(b, mut r)?
+            let _ = text_at(b, mut r)?
+            let policy = choose_policy(c, b, mut r)?
+            c.auth = move auth
+            c.phase = .Activate
+            activate(mut c, policy)
+        }
+        470 => { // the login was good
+            if !(c.phase is .Activate) { fail Bad {} }
+            c.phase = .Subscribe
+            create_subscription(mut c)
+        }
+        790 => { // there is a subscription
+            if !(c.phase is .Subscribe) { fail Bad {} }
+            c.subscription = u32_at(b, mut r)?
+            let every = std.f64.from_bits(u64_at(b, mut r)?)
+            let _ = u32_at(b, mut r)?
+            let quiet = u32_at(b, mut r)?
+            if !(every >= 0.0 && every < 1.0e9) { fail Bad {} }
+            c.keep_alive_ms = std.num.min<u64>((every * quiet.to_f64()).to_u64(), 3_600_000) + c.cfg.timeout_ms
+            c.phase = .Items
+            create_items(mut c)
+        }
+        754 => { // the nodes are watched
+            if !(c.phase is .Items) { fail Bad {} }
+            let n = count_at(b, mut r)?
+            if n != c.cfg.nodes.len() { fail Bad {} }
+            let good: u64 = 0
+            c.error = ""
+            for i in 0..n {
+                let result = u32_at(b, mut r)?
+                let _ = skip(mut r, 16)?
+                skip_extension(b, mut r)?
+                if is_bad(result) {
+                    c.errors += 1
+                    c.error = "cannot watch ${c.cfg.nodes[i].name}: ${meaning(result)}"
+                } else { good += 1 }
+            }
+            if good == 0 { fail aorta.modbus.Broken { why: c.error.clone() } }
+            c.phase = .Running
+            c.state = .Up
+            c.backoff_ms = 0
+            for _ in 0..WAITING { publish(mut c) }
+        }
+        829 => { // something changed, or nothing did
+            if !(c.phase is .Running) { fail Bad {} }
+            notified(mut c, b, mut r)?
+            publish(mut c)
+        }
+        _ => ()
+    }
+}
+
+/// Finds the endpoint without security and the way to log in there, and answers its policy id.
+priv fn choose_policy(c: Client, b: [u8], mut r: Reader) -> Vec<u8> fails { Bad, aorta.modbus.Broken } {
+    let want: u32 = if c.cfg.user.is_empty() { 0 } else { 1 }
+    let open = false
+    let secret = false
+    for _ in 0..count_at(b, mut r)? {
+        let _ = text_at(b, mut r)?
+        let _ = text_at(b, mut r)?
+        let _ = text_at(b, mut r)?
+        let _ = localized_at(b, mut r)?
+        let _ = u32_at(b, mut r)?
+        let _ = text_at(b, mut r)?
+        let _ = text_at(b, mut r)?
+        for _ in 0..count_at(b, mut r)? { let _ = text_at(b, mut r)? }
+        let _ = text_at(b, mut r)?
+        let mode = u32_at(b, mut r)?
+        let _ = text_at(b, mut r)?
+        for _ in 0..count_at(b, mut r)? {
+            let id = text_at(b, mut r)?
+            let kind = u32_at(b, mut r)?
+            let _ = text_at(b, mut r)?
+            let _ = text_at(b, mut r)?
+            let policy = text_at(b, mut r)?
+            if mode != 1 || kind != want { continue }
+            if want == 1 && !policy.is_empty() && !policy.eq(POLICY_NONE) { secret = true; continue }
+            return id.to_vec()
+        }
+        if mode == 1 { open = true }
+        let _ = text_at(b, mut r)?
+        let _ = u8_at(b, mut r)?
+    }
+    fail aorta.modbus.Broken { why: if secret {
+        "the server wants the password encrypted, which aorta cannot do yet"
+    } else if !open {
+        "the server only accepts signed or encrypted connections, which aorta cannot do yet"
+    } else if want == 0 {
+        "the server does not let anyone in without a login; set user and password"
+    } else {
+        "the server does not take user names"
+    } }
+}
+
+/// Reads the notifications of a publish response, and makes one reading of what changed.
+priv fn notified(mut c: Client, b: [u8], mut r: Reader) fails { Bad, aorta.modbus.Broken } {
+    let _ = u32_at(b, mut r)?
+    for _ in 0..count_at(b, mut r)? { let _ = u32_at(b, mut r)? }
+    let _ = u8_at(b, mut r)?
+    let number = u32_at(b, mut r)?
+    let _ = u64_at(b, mut r)?
+    let body = std.bytes.Bytes.new()
+    let some = false
+    for _ in 0..count_at(b, mut r)? {
+        some = true
+        let kind = node_at(b, mut r)?
+        if u8_at(b, mut r)? != 1 { continue }
+        let n = u32_at(b, mut r)?.to_u64()
+        let from = skip(mut r, n)?
+        let q = Reader { at: from, end: from + n }
+        // The subscription itself ended.
+        if kind == 820 { fail aorta.modbus.Broken { why: "the server ended the subscription: ${meaning(u32_at(b, mut q)?)}" } }
+        if kind != 811 { continue }
+        for _ in 0..count_at(b, mut q)? {
+            let i = u32_at(b, mut q)?.to_u64()
+            let value = std.bytes.Bytes.new()
+            let (type_, status) = data_value(b, mut q, 0, mut value)?
+            if i >= c.cfg.nodes.len() { continue }
+            if type_ != 0 { c.types[i] = type_ }
+            if is_bad(status) {
+                c.errors += 1
+                c.error = "${c.cfg.nodes[i].name}: ${meaning(status)}"
+                continue
+            }
+            if type_ == 0 { continue }
+            body.push_byte(if body.is_empty() { '{' } else { ',' })
+            body.push_byte('"')
+            body.push_str(c.cfg.nodes[i].name)
+            body.push_bytes("\":")
+            body.push_bytes(value)
+        }
+    }
+    if some { c.acks.push(number) }
+    if !body.is_empty() {
+        body.push_byte('}')
+        c.polls += 1
+        c.ready.push(aorta.modbus.Message { topic: c.cfg.topic.clone(), body: body.into_vec() })
+    }
+}
+
+priv fn step_name(p: Phase) -> str {
+    match p {
+        .Hello | .Channel => "opening the channel"
+        .Session => "opening a session"
+        .Activate => "the login"
+        .Subscribe | .Items => "subscribing"
+        .Running => "the subscription"
+    }
+}
+
+/// The status codes an operator is likely to meet, in words.
+pub fn meaning(status: u32) -> str {
+    match status >> 16 {
+        0x8002 => "the server had an internal error"
+        0x8004 => "the server has no room for this"
+        0x800a => "it timed out"
+        0x800b => "the server does not support this"
+        0x800c => "the server is shutting down"
+        0x8010 => "too many nodes at once"
+        0x8013 => "a security check failed"
+        0x801f => "this user may not do that"
+        0x8020 | 0x8021 => "the login is wrong"
+        0x8025 | 0x8026 => "the session is over"
+        0x8028 => "there is no such subscription"
+        0x8033 | 0x8034 => "there is no such node"
+        0x803a => "the node cannot be read"
+        0x803b => "the node cannot be written"
+        0x803c => "the value is out of range"
+        0x8055 => "the server refuses unencrypted connections"
+        0x8056 => "the server has too many sessions"
+        0x8074 => "the value has the wrong type"
+        0x8083 => "the server does not know this url"
+        _ => "status ${std.enc.hex_str([(status >> 24).to_u8(), (status >> 16).to_u8(), (status >> 8).to_u8(), status.to_u8()])}"
+    }
+}
+
+// Commands
+
+/// Takes a command such as `{"setpoint": 21.5}`. Each write is answered on `<topic>/set/result`.
+pub fn Client.command(mut c: Client, payload: [u8]) {
+    let r = try {
+        let cur = std.json.Cursor.new(payload.trim_ascii())
+        while cur.next_field()? is .Some(f) {
+            let at = c.cfg.nodes.len()
+            for i in 0..c.cfg.nodes.len() { if c.cfg.nodes[i].write && f.key_raw.eq(c.cfg.nodes[i].name) { at = i } }
+            let name = std.text.from_utf8_lossy(f.key_raw)
+            if at == c.cfg.nodes.len() { report(mut c, name, .Some("there is nothing to write by that name")); continue }
+            if !(c.state is .Up) || c.pending.len() >= 256 { report(mut c, name, .Some("the server is away or busy")); continue }
+            let value = std.bytes.Bytes.new()
+            if c.types[at] == 0 { report(mut c, name, .Some("its type is not known until it has been read once")); continue }
+            if !encode(c.types[at], f.value, mut value) { report(mut c, name, .Some("the value does not fit")); continue }
+            let from = start(mut c, "MSGF", WRITE)
+            c.tx.push_u32_le(1)
+            put_node(mut c.tx, c.cfg.nodes[at].id)
+            c.tx.push_u32_le(13)
+            put_null(mut c.tx)
+            c.tx.push_byte(1)
+            c.tx.push_byte(c.types[at])
+            c.tx.push_bytes(value)
+            seal(mut c, from)
+            c.pending.push(Write { request: c.request, name: move name })
+        }
+    }
+    if r is .Err(_) { report(mut c, "command", .Some("that is not a JSON object")) }
+}
+
+priv fn report(mut c: Client, name: str, why: Option<str>) {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(if why is .None { "{\"ok\":true,\"written\":{" } else { "{\"ok\":false,\"written\":{},\"failed\":{" })
+    // Names came from a JSON key, still escaped, or from the configuration, which needs no escaping.
+    body.push_byte('"')
+    body.push_str(name)
+    body.push_bytes("\":")
+    if why is .Some(w) { aorta.route.push_json_text(w, mut body); body.push_bytes("}}") } else { body.push_bytes("true},\"failed\":{}}") }
+    c.ready.push(aorta.modbus.Message { topic: "${c.cfg.topic}/set/result", body: body.into_vec() })
+}
+
+/// Encodes a JSON value as a built-in type. `false` when it cannot be stored as it is.
+priv fn encode(kind: u8, v: std.json.Cursor, mut out: std.bytes.Bytes) -> bool {
+    match kind {
+        1 => { out.push_byte(if (v.as_bool() ?? return false) { 1 } else { 0 }); true }
+        12 => { put_text(mut out, v.as_str() ?? return false); true }
+        10 => {
+            let x = (v.as_f64() ?? return false).to_f32()
+            out.push_u32_le(x.to_bits())
+            x.is_finite()
+        }
+        11 => { push_f64_le(mut out, v.as_f64() ?? return false); true }
+        2 | 4 | 6 | 8 => {
+            let n = v.as_i64() ?? whole(v) ?? return false
+            let (lo, hi): (i64, i64) = match kind { 2 => (-128, 127), 4 => (-32_768, 32_767), 6 => (-2_147_483_648, 2_147_483_647), _ => (std.i64.MIN, std.i64.MAX) }
+            if n < lo || n > hi { return false }
+            push_low(mut out, n.to_u64(), match kind { 2 => 1, 4 => 2, 6 => 4, _ => 8 })
+            true
+        }
+        3 | 5 | 7 | 9 => {
+            let signed = whole(v) ?? -1
+            let n: u64 = v.as_u64() ?? (if signed >= 0 { signed.to_u64() } else { return false })
+            let hi: u64 = match kind { 3 => 255, 5 => 65_535, 7 => 4_294_967_295, _ => std.u64.MAX }
+            if n > hi { return false }
+            push_low(mut out, n, match kind { 3 => 1, 5 => 2, 7 => 4, _ => 8 })
+            true
+        }
+        _ => false
+    }
+}
+
+/// `5.0` is a whole number too.
+priv fn whole(v: std.json.Cursor) -> Option<i64> {
+    let x: f64 = v.as_f64() ?? return .None
+    let n = x.round()
+    if n == x && x > -9.0e15 && x < 9.0e15 { .Some(n.to_i64()) } else { .None }
+}
+
+/// The lowest `bytes` bytes of `n`, low byte first.
+priv fn push_low(mut out: std.bytes.Bytes, n: u64, bytes: u64) {
+    for k in 0..bytes { out.push_byte((n >> (8 * k)).to_u8()) }
+}

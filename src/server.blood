@@ -28,7 +28,7 @@ pub struct Config {
 /// Everything the loop drives.
 pub struct World {
     pub b: aorta.broker.Broker
-    pub devices: Vec<aorta.modbus.Device>
+    pub devices: Vec<aorta.machine.Machine>
     pub http: aorta.http.Server
     pub recent: aorta.coap.Recent
     pub coap_messages: u64 = 0
@@ -47,7 +47,7 @@ pub struct World {
     pub uplink_tls: Vec<Option<aorta.tls.Context>> = []
 }
 
-/// The socket side of an uplink or a Modbus device.
+/// The socket side of an uplink or a machine.
 priv struct Link {
     key: Option<aorta.wire.Key> = .None
     /// Addresses the host name stands for, and which one to try next.
@@ -84,7 +84,7 @@ priv enum Answer {
 priv struct Desk {
     mqtt: Vec<aorta.wire.Key> = []
     http: Vec<aorta.wire.Key> = []
-    /// Uplinks first, then Modbus devices.
+    /// Uplinks first, then machines.
     links: Vec<Link>
     epoch: u32 = 0
     coap: Option<aorta.wire.Key> = .None
@@ -93,7 +93,7 @@ priv struct Desk {
     datagram: std.bytes.Bytes
     /// HTTP connections with an answer to write.
     http_dirty: Vec<u32> = []
-    /// When a Modbus device next needs attention.
+    /// When a machine next needs attention.
     devices_due: u64 = 0
 }
 
@@ -121,7 +121,7 @@ pub fn run(move plan: aorta.setup.Plan, file: str, version: str) needs { Io, std
     let aorta.setup.Plan { cfg: s, tls, uplink_tls } = move plan
     let cfg = config_of(s, file)
     let key = std.crypto.SipKey.random()?
-    let aorta.config.Settings { limits, users, anonymous, strangers, uplinks, routes, modbus, .. } = move s
+    let aorta.config.Settings { limits, users, anonymous, strangers, uplinks, routes, machines, .. } = move s
     let max_body = limits.max_packet
     let ups: Vec<aorta.uplink.Uplink> = []
     for u in move uplinks {
@@ -130,7 +130,7 @@ pub fn run(move plan: aorta.setup.Plan, file: str, version: str) needs { Io, std
     }
     let w = World {
         b: aorta.broker.Broker.new(key, move limits, move users, anonymous, aorta.flow.Flows.new([], move ups))
-        devices: [aorta.modbus.Device.new(move m) for m in move modbus]
+        devices: [aorta.machine.Machine.new(move m) for m in move machines]
         http: aorta.http.Server.new(max_body), recent: aorta.coap.Recent.new(key)
         version: version.clone(), past: std.VecDeque.new(), tls, uplink_tls: move uplink_tls
     }
@@ -304,6 +304,11 @@ priv fn turn(
         w.b.flows.uplinks[i].log.sync()
         w.b.flows.uplinks[i].log.checkpoint()
     }
+    let base = w.b.flows.uplinks.len()
+    for k in 0..w.devices.len() {
+        w.devices[k].goodbye()
+        if d.links[base + k].key is .Some(key) && w.devices[k].has_output() { let _ = send_device(mut net, mut w, key, k) }
+    }
 }
 
 // Reloading
@@ -333,7 +338,7 @@ priv fn reload(mut cfg: Config, mut d: Desk, mut net: aorta.wire.Wires, mut w: W
     let fixed = cfg.mqtt == next.mqtt && cfg.mqtt_tls == next.mqtt_tls && cfg.http == next.http && cfg.http_tls == next.http_tls
         && cfg.coap == next.coap && cfg.spool == next.spool && w.b.limits == s.limits
     if !fixed { say("new addresses, limits and [spool] settings wait for a restart; the rest applies now") }
-    let aorta.config.Settings { users, anonymous, strangers, uplinks, routes, modbus, .. } = move s
+    let aorta.config.Settings { users, anonymous, strangers, uplinks, routes, machines, .. } = move s
     cfg.origins = next.origins.clone()
     cfg.http_prefix = next.http_prefix.clone()
     cfg.coap_prefix = next.coap_prefix.clone()
@@ -346,7 +351,7 @@ priv fn reload(mut cfg: Config, mut d: Desk, mut net: aorta.wire.Wires, mut w: W
     d.epoch += 1
     let was = w.b.flows.uplinks.len()
     let old: Vec<Option<aorta.uplink.Uplink>> = each_some(std.mem.take(mut w.b.flows.uplinks))
-    let old_devices: Vec<Option<aorta.modbus.Device>> = each_some(std.mem.take(mut w.devices))
+    let old_devices: Vec<Option<aorta.machine.Machine>> = each_some(std.mem.take(mut w.devices))
     let old_links: Vec<Option<Link>> = each_some(std.mem.take(mut d.links))
     let kept: u64 = 0
     for u in move uplinks {
@@ -387,18 +392,18 @@ priv fn reload(mut cfg: Config, mut d: Desk, mut net: aorta.wire.Wires, mut w: W
             if x.log.pending() > 0 { say("uplink ${x.cfg.name} is gone, with ${x.log.pending()} readings ${if x.log.is_durable() { "left on disk" } else { "lost" }}") }
         }
     }
-    for m in move modbus {
+    for m in move machines {
         let k = old_devices.len()
         for j in 0..old_devices.len() { if old_devices[j] is .Some(x) { if x.cfg == m { k = j } } }
         if k == old_devices.len() {
-            w.devices.push(aorta.modbus.Device.new(move m))
+            w.devices.push(aorta.machine.Machine.new(move m))
             d.links.push(Link {})
             continue
         }
         let .Some(x) = std.mem.replace(mut old_devices[k], .None) else { continue }
         let link = std.mem.replace(mut old_links[was + k], .None) ?? Link {}
         kept += 1
-        if x.state is .Dialing && link.key is .None { x.lost("reloading", now) }
+        if x.state() is .Dialing && link.key is .None { x.lost("reloading", now) }
         if link.key is .Some(key) { net.reassign(key, aorta.wire.Role { kind: .Far, peer: (w.b.flows.uplinks.len() + w.devices.len()).to_u32() }) }
         w.devices.push(move x)
         d.links.push(move link)
@@ -671,11 +676,11 @@ priv fn answer_coap(mut d: Desk, net: aorta.wire.Wires) needs { Io } {
 priv fn is_uplink(w: World, i: u64) -> bool { i < w.b.flows.uplinks.len() }
 priv fn device_at(w: World, i: u64) -> u64 { i - w.b.flows.uplinks.len() }
 
-priv fn far_host(w: World, i: u64) -> str { if is_uplink(w, i) { w.b.flows.uplinks[i].cfg.host.clone() } else { w.devices[device_at(w, i)].cfg.host.clone() } }
-priv fn far_port(w: World, i: u64) -> u16 { if is_uplink(w, i) { w.b.flows.uplinks[i].cfg.port } else { w.devices[device_at(w, i)].cfg.port } }
-priv fn far_state(w: World, i: u64) -> aorta.uplink.State { if is_uplink(w, i) { w.b.flows.uplinks[i].state } else { w.devices[device_at(w, i)].state } }
+priv fn far_host(w: World, i: u64) -> str { if is_uplink(w, i) { w.b.flows.uplinks[i].cfg.host.clone() } else { w.devices[device_at(w, i)].host() } }
+priv fn far_port(w: World, i: u64) -> u16 { if is_uplink(w, i) { w.b.flows.uplinks[i].cfg.port } else { w.devices[device_at(w, i)].port() } }
+priv fn far_state(w: World, i: u64) -> aorta.uplink.State { if is_uplink(w, i) { w.b.flows.uplinks[i].state } else { w.devices[device_at(w, i)].state() } }
 priv fn far_name(w: World, i: u64) -> str {
-    if is_uplink(w, i) { "uplink ${w.b.flows.uplinks[i].cfg.name}" } else { "modbus ${w.devices[device_at(w, i)].cfg.name}" }
+    if is_uplink(w, i) { "uplink ${w.b.flows.uplinks[i].cfg.name}" } else { "${w.devices[device_at(w, i)].kind()} ${w.devices[device_at(w, i)].name()}" }
 }
 
 priv fn far_connected(mut d: Desk, mut w: World, i: u64, now: u64) {
@@ -691,7 +696,7 @@ priv fn far_connected(mut d: Desk, mut w: World, i: u64, now: u64) {
 /// Starts connecting, by way of the resolver when there is a host name.
 priv fn dial(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, questions: std.sync.Channel<Question>, now: u64) needs { Io } {
     if is_uplink(w, i) { w.b.flows.uplinks[i].dialing(now) } else { let k = device_at(w, i); w.devices[k].dialing(now) }
-    if !is_uplink(w, i) && !w.devices[device_at(w, i)].cfg.serial.path.is_empty() { return open_line(mut d, mut net, mut w, i, now) }
+    if !is_uplink(w, i) && !w.devices[device_at(w, i)].line().path.is_empty() { return open_line(mut d, mut net, mut w, i, now) }
     let host = far_host(w, i)
     let literal: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_bytes("$host:${far_port(w, i)}")
     if literal is .Some(a) { return connect(mut d, mut net, mut w, i, a, now) }
@@ -707,13 +712,13 @@ priv fn dial(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, quest
 /// A serial line is ready as soon as it is open.
 priv fn open_line(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, now: u64) needs { Io } {
     let k = device_at(w, i)
-    let path = w.devices[k].cfg.serial.path.clone()
-    let r: Result<aorta.wire.Key, str> = try { .Ok(net.add_line(w.devices[k].cfg.serial, aorta.wire.Role { kind: .Far, peer: i.to_u32() })?) } catch {
+    let line = w.devices[k].line()
+    let r: Result<aorta.wire.Key, str> = try { .Ok(net.add_line(line, aorta.wire.Role { kind: .Far, peer: i.to_u32() })?) } catch {
         std.os.Errno { code } => .Err((std.os.Errno { code }).message())
         std.sys.IoError { kind, .. } => .Err(kind.message())
     }
     match r {
-        .Err(why) => lose(mut d, mut net, mut w, i, "cannot open $path: $why", now)
+        .Err(why) => lose(mut d, mut net, mut w, i, "cannot open ${line.path}: $why", now)
         .Ok(key) => {
             d.links[i].key = .Some(key)
             far_connected(mut d, mut w, i, now)
@@ -763,7 +768,7 @@ priv fn lose(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, why: 
     } else {
         let k = device_at(w, i)
         w.devices[k].lost(why, now)
-        retry_at = w.devices[k].retry_at
+        retry_at = w.devices[k].retry_at()
         d.devices_due = 0
     }
     if retry_at > now && (d.links[i].was_up || d.links[i].said != why) {
@@ -792,6 +797,11 @@ priv fn far_ready(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aor
         d.links[i].was_up = true
         d.links[i].said = ""
         say("${far_name(w, i)} is up")
+        // It may be up and still not have everything it was asked to read.
+        if !is_uplink(w, i) && !w.devices[device_at(w, i)].is_modbus() {
+            let why = w.devices[device_at(w, i)].error()
+            if !why.is_empty() { say("${far_name(w, i)}: $why") }
+        }
     }
 }
 
@@ -808,7 +818,8 @@ priv fn read_uplink(mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key
 }
 
 priv fn read_device(mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, k: u64, now: u64) -> str needs { Io } {
-    match net.receive(key, mut w.devices[k].rx) {
+    let flow = if w.devices[k].is_modbus() { net.receive(key, mut w.devices[k].modbus[0].rx) } else { net.receive(key, mut w.devices[k].opcua[0].rx) }
+    match flow {
         .Done => { if (try w.devices[k].input(now)) is .Err(e) { return e.why.clone() } }
         .Wait => ()
         .Gone(why) => return why.clone()
@@ -819,7 +830,7 @@ priv fn read_device(mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key
 
 /// Publishes the readings and results a device has ready.
 priv fn publish_device(mut w: World, k: u64, now: u64) {
-    for m in std.mem.take(mut w.devices[k].ready) { w.b.publish(std.bytes.of_str(m.topic), m.body, false, now) }
+    for m in w.devices[k].take_ready() { w.b.publish(std.bytes.of_str(m.topic), m.body, false, now) }
 }
 
 /// Hands commands to the machines they are for.
@@ -847,15 +858,20 @@ priv fn set_taps(mut w: World) {
     w.b.set_taps(move topics)
 }
 
-/// Lets every Modbus device do what is due, and notes when the next one is.
+priv fn send_device(mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, k: u64) -> aorta.wire.Flow needs { Io } {
+    if w.devices[k].is_modbus() { return net.send(key, mut w.devices[k].modbus[0].tx, mut w.devices[k].modbus[0].sent) }
+    net.send(key, mut w.devices[k].opcua[0].tx, mut w.devices[k].opcua[0].sent)
+}
+
+/// Lets every machine do what is due, and notes when the next one is.
 priv fn run_devices(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, questions: std.sync.Channel<Question>, now: u64) needs { Io } {
     let base = w.b.flows.uplinks.len()
     for k in 0..w.devices.len() {
         if w.devices[k].wants_dial(now) { dial(mut d, mut net, mut w, base + k, questions, now) }
-        if (try w.devices[k].step(now)) is .Err(e) { lose(mut d, mut net, mut w, base + k, e.why, now) }
+        if (try w.devices[k].step(now, w.b.flows.wall_ms)) is .Err(e) { lose(mut d, mut net, mut w, base + k, e.why, now) }
         publish_device(mut w, k, now)
-        if d.links[base + k].key is .Some(key) && !w.devices[k].tx.is_empty() {
-            if net.send(key, mut w.devices[k].tx, mut w.devices[k].sent) is .Gone(why) { lose(mut d, mut net, mut w, base + k, why, now) }
+        if d.links[base + k].key is .Some(key) && w.devices[k].has_output() {
+            if send_device(mut net, mut w, key, k) is .Gone(why) { lose(mut d, mut net, mut w, base + k, why, now) }
         }
     }
     let due = now + TICK_MS

@@ -3,7 +3,7 @@
 
 Needs only Python 3 and a built aorta: python3 tests/e2e.py [build/aorta] [name...]
 """
-import base64, json, os, random, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
+import asyncio, base64, importlib.util, json, os, random, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -544,6 +544,111 @@ topic = "meter/{{unit}}"
     a.stop()
 
 
+class OpcServer:
+    """The reference Python OPC UA server, on a loop of its own."""
+
+    def __init__(self, port, users=None):
+        self.port, self.users, self.loop = port, users, asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        self.do(self.up())
+
+    def do(self, work):
+        return asyncio.run_coroutine_threadsafe(work, self.loop).result(20)
+
+    async def up(self):
+        import asyncua
+        from asyncua.server.user_managers import UserManager
+        from asyncua.crypto.permission_rules import User, UserRole
+        users = self.users
+
+        class Logins(UserManager):
+            def get_user(self, iserver, username=None, password=None, certificate=None):
+                return User(role=UserRole.User) if not users or users.get(username) == password else None
+
+        s = self.s = asyncua.Server(user_manager=Logins())
+        await s.init()
+        s.set_endpoint(f"opc.tcp://127.0.0.1:{self.port}/plant")
+        s.set_security_policy([asyncua.ua.SecurityPolicyType.NoSecurity])
+        ns = await s.register_namespace("urn:plant")
+        oven = await s.nodes.objects.add_object(ns, "Oven")
+        T = asyncua.ua.VariantType
+        self.nodes = {}
+        for name, value, kind in [("Temp", 21.5, T.Double), ("Count", 7, T.UInt16), ("Label", 'a "b"', T.String), ("Fixed", 1, T.Int32)]:
+            self.nodes[name] = n = await oven.add_variable_with_id(asyncua.ua.NodeId(f"Oven.{name}", ns), asyncua.ua.QualifiedName(name, ns), asyncua.ua.Variant(value, kind))
+            if name != "Fixed":
+                await n.set_writable()
+        self.ns = ns
+        await s.start()
+
+    def set(self, name, value, kind="Double"):
+        import asyncua
+        self.do(self.nodes[name].write_value(value, getattr(asyncua.ua.VariantType, kind)))
+
+    def get(self, name):
+        return self.do(self.nodes[name].read_value())
+
+    def stop(self):
+        self.do(self.s.stop())
+
+
+def opc_conf(port, extra=""):
+    reads = "".join(f'[[opcua.read]]\nname = "{n.lower()}"\nnode = "ns=2;s=Oven.{n}"\nwrite = true\n' for n in ("Temp", "Count", "Label", "Fixed", "Nope"))
+    return f'''
+[[opcua]]
+name = "oven"
+url = "opc.tcp://127.0.0.1:{port}/plant"
+every_ms = 100
+timeout_ms = 3000
+{extra}
+{reads}'''
+
+
+def test_opcua(tmp):
+    if not importlib.util.find_spec("asyncua"):
+        return "skipped, for want of pip install asyncua"
+    port = free_port()
+    s = OpcServer(port)
+    assert s.ns == 2
+    a = Aorta(tmp, opc_conf(port))
+    c = Client(a.port, "panel")
+    c.subscribe("opcua/oven/#")
+    s.set("Temp", 99.25)
+    now = lambda: [json.loads(b) for t, b in c.heard if t == "opcua/oven"]
+    assert until(lambda: now() and now()[-1].get("temp") == 99.25), c.heard
+    done = lambda: [json.loads(b) for t, b in c.heard if t.endswith("/result")]
+    c.publish("opcua/oven/set", '{"temp": 5, "count": 300, "label": "ok"}', 1)
+    assert until(lambda: len(done()) == 3), c.heard
+    assert all(d["ok"] for d in done()), done()
+    assert (s.get("Temp"), s.get("Count"), s.get("Label")) == (5.0, 300, "ok")
+    c.publish("opcua/oven/set", '{"count": 70000}', 1)
+    c.publish("opcua/oven/set", '{"fixed": 2}', 1)
+    assert until(lambda: len(done()) == 5) and not done()[3]["ok"] and not done()[4]["ok"], done()
+    assert s.get("Fixed") == 1
+    assert "cannot watch nope: there is no such node" in (Path(tmp) / "log").read_text()
+    # The server goes away and comes back.
+    s.stop()
+    n = len(now())
+    s2 = OpcServer(port)
+    assert until(lambda: len(now()) > n, 15), c.heard[-3:]
+    a.stop()
+    s2.stop()
+
+
+def test_opcua_login(tmp):
+    if not importlib.util.find_spec("asyncua"):
+        return "skipped, for want of pip install asyncua"
+    port = free_port()
+    s = OpcServer(port, {"aorta": "secret"})
+    a = Aorta(tmp, opc_conf(port, 'user = "aorta"\npassword = "wrong"'))
+    log = lambda: (Path(tmp) / "log").read_text()
+    assert until(lambda: "login" in log()) and "is up" not in log()
+    a.file.write_text(a.file.read_text().replace("wrong", "secret"))
+    a.p.send_signal(signal.SIGHUP)
+    assert until(lambda: "is up" in log())
+    a.stop()
+    s.stop()
+
+
 def http(port, method, path, body=None, headers={}):
     import http.client
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -571,7 +676,7 @@ def test_http_and_coap_ingest(tmp):
     time.sleep(0.1)
     assert c.heard == [("web/plant/1", b"21"), ("web/a b", b"x"), ("t", b"5")], c.heard
     status, body = http(web, "GET", "/health")
-    assert status == 200 and json.loads(body) == {"status": "ok", "uplinks": [], "modbus": []}
+    assert status == 200 and json.loads(body) == {"status": "ok", "uplinks": [], "machines": []}
     status, body = http(web, "GET", "/metrics")
     m = dict(l.rsplit(" ", 1) for l in body.splitlines() if not l.startswith("#"))
     assert m["aorta_messages_received_total"] == "3" and m["aorta_connections"] == "1" and m["aorta_coap_messages_total"] == "2"
@@ -839,11 +944,11 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory(prefix="aorta-") as tmp:
             t = time.time()
             try:
-                f(tmp)
+                name = f"{name} ({said})" if (said := f(tmp)) else name
                 return name, None, time.time() - t
             except Exception as e:
                 import traceback
-                return name, traceback.format_exc() + "--- aorta said:\n" + (Path(tmp) / "log").read_text()[-2000:], time.time() - t
+                return name, traceback.format_exc() + "--- aorta said:\n" + ((Path(tmp) / "log").read_text()[-2000:] if (Path(tmp) / "log").exists() else ""), time.time() - t
             finally:
                 subprocess.run(["pkill", "-9", "-f", f"^{BIN} {tmp}/"], check=False)
 
