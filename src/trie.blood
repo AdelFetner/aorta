@@ -1,0 +1,169 @@
+/// Who wants a topic: subscriptions and routes, found by walking the topic's levels.
+///
+/// One hash map holds every edge, keyed by the parent node and the level's text, so a lookup
+/// allocates nothing and a million device topics cost one entry per distinct level.
+namespace aorta.trie
+
+/// One interested party. `owner` is whatever the caller indexes by.
+@derive(Copy, Eq, Show)
+pub struct Target {
+    pub owner: u32
+    pub qos: u8 = 0
+    /// Caller-defined bits.
+    pub flags: u8 = 0
+}
+
+priv struct Node {
+    parent: u32
+    /// Children in total, and whether `+` and `#` are among them.
+    kids: u32 = 0
+    plus: u32 = 0
+    hash: u32 = 0
+    /// The text of the edge from the parent, to remove it by.
+    level: Vec<u8> = []
+    targets: Vec<Target> = []
+}
+
+pub struct Trie {
+    priv edges: std.SecureMap<Vec<u8>, u32>
+    priv nodes: Vec<Node>
+    priv free: Vec<u32>
+    priv key: std.bytes.Bytes
+    priv count: u64
+}
+
+pub fn Trie.new(key: std.crypto.SipKey) -> Trie {
+    Trie {
+        edges: std.SecureMap.with_key<Vec<u8>, u32>(key)
+        nodes: [Node { parent: 0 }]
+        free: []
+        key: std.bytes.Bytes.new()
+        count: 0
+    }
+}
+
+/// How many targets are stored.
+pub fn Trie.len(t: Trie) -> u64 { t.count }
+
+priv fn level_end(s: [u8], at: u64) -> u64 { s.find_byte(at, s.len(), '/') }
+
+priv fn child(mut t: Trie, node: u32, level: [u8]) -> Option<u32> {
+    if t.nodes[node.to_u64()].kids == 0 { return .None }
+    t.key.clear()
+    t.key.push_u32_le(node)
+    t.key.push_bytes(level)
+    match t.edges.index_of_slice_opt(t.key) {
+        .Some(i) => .Some(t.edges.values_view()[i])
+        .None => .None
+    }
+}
+
+priv fn grow(mut t: Trie, node: u32, level: [u8]) -> u32 {
+    if child(mut t, node, level) is .Some(n) { return n }
+    let fresh = Node { parent: node, level: level.to_vec() }
+    let id: u32 = match (try t.free.pop()) {
+        .Ok(i) => { t.nodes[i.to_u64()] = move fresh; i }
+        .Err(_) => { t.nodes.push(move fresh); (t.nodes.len() - 1).to_u32() }
+    }
+    let key: Vec<u8> = []
+    key.push_u32_le(node)
+    key.push_bytes(level)
+    t.edges.insert(move key, id)
+    t.nodes[node.to_u64()].kids += 1
+    if level.eq("+") { t.nodes[node.to_u64()].plus = id }
+    if level.eq("#") { t.nodes[node.to_u64()].hash = id }
+    id
+}
+
+/// Adds `target` under a valid filter, or replaces the one its owner already had there.
+/// Answers whether it is new.
+pub fn Trie.insert(mut t: Trie, filter: [u8], target: Target) -> bool {
+    let node: u32 = 0
+    let at: u64 = 0
+    loop {
+        let end = level_end(filter, at)
+        node = grow(mut t, node, filter[at..end])
+        if end == filter.len() { break }
+        at = end + 1
+    }
+    let n = node.to_u64()
+    for i in 0..t.nodes[n].targets.len() {
+        if t.nodes[n].targets[i].owner == target.owner {
+            t.nodes[n].targets[i] = target
+            return false
+        }
+    }
+    t.nodes[n].targets.push(target)
+    t.count += 1
+    true
+}
+
+/// Removes `owner` from `filter`, and every node that leaves empty. Answers whether it was there.
+pub fn Trie.remove(mut t: Trie, filter: [u8], owner: u32) -> bool {
+    let node: u32 = 0
+    let at: u64 = 0
+    loop {
+        let end = level_end(filter, at)
+        let .Some(next) = child(mut t, node, filter[at..end]) else { return false }
+        node = next
+        if end == filter.len() { break }
+        at = end + 1
+    }
+    let n = node.to_u64()
+    let found = false
+    for i in 0..t.nodes[n].targets.len() {
+        if t.nodes[n].targets[i].owner == owner {
+            let _ = try t.nodes[n].targets.swap_remove(i)
+            found = true
+            break
+        }
+    }
+    if !found { return false }
+    t.count -= 1
+    while node != 0 && t.nodes[node.to_u64()].kids == 0 && t.nodes[node.to_u64()].targets.is_empty() {
+        let parent = t.nodes[node.to_u64()].parent
+        let level = std.mem.take(mut t.nodes[node.to_u64()].level)
+        let key: Vec<u8> = []
+        key.push_u32_le(parent)
+        key.push_bytes(level)
+        let _ = t.edges.remove(key)
+        t.nodes[parent.to_u64()].kids -= 1
+        if level.view_of().eq("+") { t.nodes[parent.to_u64()].plus = 0 }
+        if level.view_of().eq("#") { t.nodes[parent.to_u64()].hash = 0 }
+        t.free.push(node)
+        node = parent
+    }
+    true
+}
+
+/// Appends everyone interested in `topic` to `out`. An owner with overlapping filters shows up
+/// once per filter.
+pub fn Trie.lookup(mut t: Trie, topic: [u8], mut out: Vec<Target>) {
+    walk(mut t, 0, topic, 0, topic.len() > 0 && topic[0] == '$', mut out)
+}
+
+priv fn collect(t: Trie, node: u32, mut out: Vec<Target>) {
+    for x in t.nodes[node.to_u64()].targets { out.push(x) }
+}
+
+/// `at` is where the next level starts; past the end of `topic` there are none left.
+priv fn walk(mut t: Trie, node: u32, topic: [u8], at: u64, dollar: bool, mut out: Vec<Target>) {
+    let here = node
+    let from = at
+    let guarded = dollar
+    loop {
+        let hash = t.nodes[here.to_u64()].hash
+        if hash != 0 && !guarded { collect(t, hash, mut out) }
+        if from > topic.len() {
+            collect(t, here, mut out)
+            return
+        }
+        let end = level_end(topic, from)
+        let plus = t.nodes[here.to_u64()].plus
+        if plus != 0 && !guarded { walk(mut t, plus, topic, end + 1, false, mut out) }
+        let .Some(next) = child(mut t, here, topic[from..end]) else { return }
+        here = next
+        from = end + 1
+        guarded = false
+    }
+}

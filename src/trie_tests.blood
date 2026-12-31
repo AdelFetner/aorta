@@ -1,0 +1,87 @@
+namespace aorta.trie
+
+priv fn empty() -> Trie { Trie.new(std.crypto.SipKey.from_bytes(b"0123456789abcdef")) }
+
+priv fn owners(mut t: Trie, topic: str) -> Vec<u32> {
+    let hits: Vec<Target> = []
+    t.lookup(topic, mut hits)
+    let out: Vec<u32> = [h.owner for h in hits]
+    out.sort()
+    out
+}
+
+test "exact, single-level and multi-level filters" {
+    let t = empty()
+    let filters: [str; 7] = ["a/b", "a/+", "a/#", "#", "+/b", "a", "/"]
+    for i in 0..filters.len() {
+        assert t.insert(filters[i], Target { owner: i.to_u32() + 1 })
+    }
+    assert owners(mut t, "a/b") == [1, 2, 3, 4, 5]
+    assert owners(mut t, "a") == [3, 4, 6]
+    assert owners(mut t, "a/b/c") == [3, 4]
+    assert owners(mut t, "/") == [4, 7]
+    assert owners(mut t, "$$SYS/b") == []
+}
+
+test "a second subscription replaces the first" {
+    let t = empty()
+    assert t.insert("a/b", Target { owner: 1, qos: 0 })
+    assert !t.insert("a/b", Target { owner: 1, qos: 2 })
+    let hits: Vec<Target> = []
+    t.lookup("a/b", mut hits)
+    assert hits.len() == 1 && hits[0].qos == 2 && t.len() == 1
+}
+
+test "removing everything leaves nothing behind" {
+    let t = empty()
+    let fs: [str; 5] = ["a/b/c/d", "a/b/+", "a/#", "+/x", "a/b"]
+    for f in fs { assert t.insert(f, Target { owner: 9 }) }
+    assert !t.remove("a/b/c", 9) && !t.remove("a/b", 8) && !t.remove("zzz", 9)
+    for f in fs { assert t.remove(f, 9) }
+    assert t.len() == 0 && t.edges.len() == 0 && t.nodes.len() == t.free.len() + 1
+    assert owners(mut t, "a/b") == []
+}
+
+/// The trie must agree with checking every filter one by one.
+test "agrees with matching one filter at a time" (seed: u64, mut t: std.Tape) {
+    let words: [str; 6] = ["a", "b", "c", "", "+", "$$s"]
+    let names: [str; 5] = ["a", "b", "c", "", "$$s"]
+    let trie = empty()
+    let live: Vec<Vec<u8>> = []
+    for i in 0..40 {
+        let f = std.bytes.Bytes.new()
+        for l in 0..(t.pick(4) + 1) {
+            if l > 0 { f.push_byte('/') }
+            f.push_str(words[t.pick(6)])
+        }
+        if t.pick(4) == 0 { f.push_str("/#") }
+        if !aorta.mqtt.valid_filter(f) { continue }
+        let _ = trie.insert(f, Target { owner: live.len().to_u32() })
+        live.push(f.view_of().to_vec())
+        // Take an earlier one out now and then.
+        if i % 5 == 4 && live.len() > 0 {
+            let k = t.pick(live.len())
+            if live[k].len() > 0 {
+                assert trie.remove(live[k], k.to_u32())
+                live[k] = []
+            }
+        }
+    }
+    for _ in 0..30 {
+        let topic = std.bytes.Bytes.new()
+        for l in 0..(t.pick(4) + 1) {
+            if l > 0 { topic.push_byte('/') }
+            topic.push_str(names[t.pick(5)])
+        }
+        if topic.is_empty() { continue }
+        let want: Vec<u32> = []
+        for k in 0..live.len() {
+            if live[k].len() > 0 && aorta.mqtt.matches(live[k], topic) { want.push(k.to_u32()) }
+        }
+        let hits: Vec<Target> = []
+        trie.lookup(topic, mut hits)
+        let got: Vec<u32> = [h.owner for h in hits]
+        got.sort()
+        assert got == want
+    }
+}
