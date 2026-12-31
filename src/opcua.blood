@@ -706,7 +706,8 @@ priv fn create_session(mut c: Client) needs { aorta.uacrypt.Native } fails { aor
     // Some servers insist on a nonce even when nothing is signed.
     put_text(mut c.tx, aorta.uacrypt.random(32)?)
     if secure(c) { put_text(mut c.tx, c.cfg.cert) } else { put_null(mut c.tx) }
-    push_f64_le(mut c.tx, 120_000.0)
+    // How long the session outlives silence. At a slow pace there may be nothing to say for long.
+    push_f64_le(mut c.tx, std.num.max<u64>(120_000, c.cfg.every_ms * 3).to_f64())
     c.tx.push_u32_le(0)
     seal(mut c, at)?
 }
@@ -1098,6 +1099,7 @@ priv fn notified(mut c: Client, b: [u8], mut r: Reader) fails { Bad, aorta.modbu
                 c.error = "${c.cfg.nodes[i].name}: ${meaning(status)}"
                 continue
             }
+            if c.error.starts_with("${c.cfg.nodes[i].name}: ") { c.error = "" }
             if type_ == 0 { continue }
             body.push_byte(if body.is_empty() { '{' } else { ',' })
             body.push_byte('"')
