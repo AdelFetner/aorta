@@ -8,6 +8,8 @@ priv const USAGE: str = """
 
     usage: aorta [options] [config.toml]
 
+      passwd       read a password from standard input and print its hash,
+                   to use as a password in the configuration
       --check      read the configuration, say what is wrong with it, and exit
       --version    print the version
       --help       print this
@@ -39,6 +41,7 @@ priv fn start() -> u8 needs { aorta.server.Io, std.tasks.Tasks } fails { aorta.c
         match a {
             "--version" => { std.sys.Stdio.write_out("aorta $VERSION\n")?; return 0 }
             "--help" | "-h" => { std.sys.Stdio.write_out(USAGE)?; return 0 }
+            "passwd" => return passwd()?
             "--check" => { check = true }
             _ => {
                 if a.starts_with("-") || !file.is_empty() { return complain("did not expect \"$a\"; try --help") }
@@ -64,7 +67,7 @@ priv fn start() -> u8 needs { aorta.server.Io, std.tasks.Tasks } fails { aorta.c
         std.sys.Stdio.write_out("${if file.is_empty() { "the default configuration" } else { file }} is fine: ${cfg.routes.len()} routes, ${cfg.uplinks.len()} uplinks\n")?
         return 0
     }
-    let aorta.config.Settings { mqtt, anonymous, users, max_conns, limits, spool_dir, spool_max, fsync, uplinks, routes, http, coap, http_prefix, coap_prefix, modbus, mqtt_tls, http_tls, origins, .. } = move cfg
+    let aorta.config.Settings { mqtt, anonymous, users, max_conns, limits, spool_dir, spool_max, fsync, uplinks, routes, http, coap, http_prefix, coap_prefix, modbus, mqtt_tls, http_tls, origins, strangers, .. } = move cfg
 
     let ups: Vec<aorta.uplink.Uplink> = []
     for u in move uplinks {
@@ -83,6 +86,7 @@ priv fn start() -> u8 needs { aorta.server.Io, std.tasks.Tasks } fails { aorta.c
     let key = std.crypto.SipKey.random()?
     let max_body = limits.max_packet
     let b = aorta.broker.Broker.new(key, move limits, move users, anonymous, aorta.flow.Flows.new(move rs, move ups))
+    b.strangers = move strangers
     for i in 0..filters.len() { b.add_route(filters[i], i.to_u32()) }
     let w = aorta.server.World {
         b: move b, http: aorta.http.Server.new(max_body), recent: aorta.coap.Recent.new(key)
@@ -115,4 +119,16 @@ priv fn context(whose: str, f: aorta.config.Files, server: bool) -> aorta.tls.Co
     try { if server { aorta.tls.Context.server(cert, key, ca)? } else { aorta.tls.Context.client(cert, key, ca)? } } catch {
         aorta.tls.Refused { why } => fail aorta.config.BadConfig { why: "$whose: $why" }
     }
+}
+
+priv fn passwd() -> u8 needs { std.sys.Stdio, std.sys.Random, aorta.tls.Native } fails { std.sys.IoError, std.os.Errno } {
+    let typed = std.sys.Stdio.read_all_bytes(4096)?
+    let word = typed.view_of()
+    let end = word.find_byte(0, word.len(), '\n')
+    if end == 0 { return complain("the password is empty") }
+    let salt: [u8; 16] = [0; 16]
+    let random = std.sys.Random.bytes(16)?
+    for i in 0..16 { salt[i] = random[i] }
+    std.sys.Stdio.write_out("${aorta.tls.hash_password(word[..end], salt)}\n")?
+    0
 }

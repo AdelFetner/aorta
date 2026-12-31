@@ -11,6 +11,7 @@ pub struct Settings {
     pub mqtt: Option<std.sys.SocketAddr> = .None
     pub anonymous: bool = true
     pub users: Vec<aorta.broker.User> = []
+    pub strangers: aorta.broker.Access = aorta.broker.Access {}
     pub max_conns: u64 = 65_536
     pub limits: aorta.broker.Limits
     pub spool_dir: str = ""
@@ -157,7 +158,7 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
 
     let cfg = Settings { limits: aorta.broker.Limits {} }
     let m = one(doc, "mqtt")?
-    m.known(["listen", "listen_tls", "anonymous", "max_connections", "max_packet_kb", "max_queued", "session_hours"])?
+    m.known(["listen", "listen_tls", "anonymous", "max_connections", "max_packet_kb", "max_queued", "session_hours", "max_keep_alive", "publish", "subscribe"])?
     cfg.mqtt = address(m, "listen", "0.0.0.0:1883")?
     cfg.mqtt_tls = address(m, "listen_tls", "")?
     cfg.max_conns = m.number("max_connections", 65_536, 1, 1_000_000)?
@@ -165,9 +166,15 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
     cfg.limits.max_queued = m.number("max_queued", 1000, 0, 10_000_000)?
     cfg.limits.session_expiry_s = m.number("session_hours", 24, 0, 100_000)? * 3600
 
+    cfg.limits.max_keep_alive = m.number("max_keep_alive", 0, 0, 65_535)?.to_u16()
+    cfg.strangers = access(m)?
+
     for s in many(doc, "user")? {
-        s.known(["name", "password"])?
-        cfg.users.push(aorta.broker.User { name: s.required("name")?, password: s.required("password")? })
+        s.known(["name", "password", "publish", "subscribe"])?
+        let u = aorta.broker.User { name: s.required("name")?, password: s.required("password")?, access: access(s)? }
+        if u.password.starts_with("pbkdf2:") && !aorta.tls.is_hash(u.password) { bad<()>("${s.name}: password looks like a hash but is damaged; make a new one with aorta passwd")? }
+        for x in cfg.users { if x.name == u.name { bad<()>("two users are called \"${u.name}\"")? } }
+        cfg.users.push(move u)
     }
     // Listing users only makes sense when strangers stay out.
     cfg.anonymous = m.flag("anonymous", cfg.users.is_empty())?
@@ -422,4 +429,21 @@ priv fn modbus(s: Section) -> aorta.modbus.Config needs { std.sys.Env } fails { 
     }
     if m.points.is_empty() { bad<()>("${s.name}: there is nothing to read; add [[modbus.read]]")? }
     m
+}
+
+/// What someone may publish and subscribe to. Nothing written means everything.
+priv fn access(s: Section) -> aorta.broker.Access fails { BadConfig } {
+    let a = aorta.broker.Access {}
+    let keys: [str; 2] = ["publish", "subscribe"]
+    for key in keys {
+        if !s.has(key) { continue }
+        let rules = s.list(key)?
+        for r in rules {
+            if !aorta.mqtt.valid_filter(r) { bad<()>("${s.name}: \"$r\" in $key is not a valid topic filter")? }
+            let rest = r.replace("{user}", "").replace("{client}", "")
+            if rest.contains("{") { bad<()>("${s.name}: \"$r\" in $key has a placeholder that is not {user} or {client}")? }
+        }
+        if key == "publish" { a.publish = .Some(move rules) } else { a.subscribe = .Some(move rules) }
+    }
+    a
 }

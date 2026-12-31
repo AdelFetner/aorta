@@ -186,3 +186,39 @@ test "matching follows the examples in the spec" {
     ]
     for (f, t) in no { assert !matches(f, t) }
 }
+
+/// `covers` must never say yes when some topic slips through.
+test "covering agrees with matching" (seed: u64, mut t: std.Tape) {
+    let words: [str; 5] = ["a", "b", "", "+", "$$s"]
+    let make: Vec<Vec<u8>> = []
+    for _ in 0..2 {
+        let f = std.bytes.Bytes.new()
+        for l in 0..(t.pick(3) + 1) {
+            if l > 0 { f.push_byte('/') }
+            f.push_str(words[t.pick(5)])
+        }
+        if t.pick(3) == 0 { f.push_str("/#") }
+        make.push(f.into_vec())
+    }
+    let yes = covers(make[0], make[1])
+    let escaped = false
+    for i in 0..256 {
+        let topic = std.bytes.Bytes.new()
+        let n = i
+        for l in 0..(i % 4 + 1) {
+            if l > 0 { topic.push_byte('/') }
+            topic.push_str(["a", "b", "", "$$s"][n % 4])
+            n = n / 4
+        }
+        if topic.is_empty() { continue }
+        if matches(make[1], topic) && !matches(make[0], topic) { escaped = true }
+    }
+    assert !(yes && escaped)
+}
+
+test "covering, by example" {
+    let yes: [(str, str); 7] = [("#", "a/b/#"), ("a/#", "a"), ("a/+", "a/+"), ("a/+", "a/b"), ("a/b", "a/b"), ("a/#", "a/+/c"), ("+/b/#", "a/b")]
+    for (a, w) in yes { assert covers(a, w) }
+    let no: [(str, str); 7] = [("a/+", "a/#"), ("a/b", "a/+"), ("a", "a/#"), ("a/+", "a"), ("#", "$$SYS/x"), ("a/b", "a/bc"), ("+", "a/b")]
+    for (a, w) in no { assert !covers(a, w) }
+}

@@ -11,7 +11,7 @@ priv struct RawCtx { priv raw: u64 }
 priv struct RawConn { priv raw: u64 }
 
 /// The C layer in `src/native/tls.c`.
-pub extern service Native {
+pub shareable extern service Native {
     priv fn ctx(server: i32, cert: [u8], key: [u8], ca: [u8], mut err: [u8]) -> Option<RawCtx> = "aorta_tls_ctx"
     priv fn ctx_free(c: RawCtx) = "aorta_tls_ctx_free"
     priv fn conn(c: RawCtx, server: i32, host: [u8]) -> Option<RawConn> = "aorta_tls_conn"
@@ -23,6 +23,7 @@ pub extern service Native {
     priv fn take(s: RawConn, mut out: [u8]) -> i64 = "aorta_tls_take"
     priv fn goodbye(s: RawConn) = "aorta_tls_goodbye"
     priv fn why(s: RawConn, mut err: [u8]) = "aorta_tls_why"
+    priv fn pbkdf2(word: [u8], salt: [u8], rounds: u32, mut out: [u8]) -> i32 = "aorta_tls_pbkdf2"
 }
 
 @derive(Show)
@@ -130,4 +131,35 @@ pub fn Session.send(s: Session, plain: [u8], mut out: std.bytes.Bytes) -> bool n
 pub fn Session.goodbye(s: Session, mut out: std.bytes.Bytes) needs { Native } {
     Native.goodbye(s.raw)
     s.drain(mut out)
+}
+
+/// Enough work to make guessing expensive, and about 50 ms on a small computer.
+priv const ROUNDS: u32 = 100_000
+
+/// What to store instead of a password: `pbkdf2:rounds:salt:hash`.
+pub fn hash_password(word: [u8], salt: [u8; 16]) -> str needs { Native } {
+    let out: [u8; 32] = [0; 32]
+    let _ = Native.pbkdf2(word, salt, ROUNDS, mut out)
+    "pbkdf2:$ROUNDS:${std.enc.base64_str(salt, .Standard)}:${std.enc.base64_str(out, .Standard)}"
+}
+
+/// Whether `text` is something [[hash_password]] makes.
+pub fn is_hash(text: str) -> bool { parse_hash(text) is .Some(_) }
+
+priv fn parse_hash(text: str) -> Option<(u32, Vec<u8>, Vec<u8>)> {
+    let parts = text.split(":")
+    if parts.len() != 4 || parts[0] != "pbkdf2" { return .None }
+    let rounds = std.num.parse_u64(parts[1]) ?? 0
+    if rounds == 0 || rounds > 10_000_000 { return .None }
+    let salt = std.enc.base64_decode_vec(parts[2], .Standard) ?? []
+    let hash = std.enc.base64_decode_vec(parts[3], .Standard) ?? []
+    if salt.is_empty() || hash.len() != 32 { return .None }
+    .Some((rounds.to_u32(), move salt, move hash))
+}
+
+/// Slow on purpose. Keep it off the event loop.
+pub fn check_password(word: [u8], hash: str) -> bool needs { Native } {
+    let .Some((rounds, salt, want)) = parse_hash(hash) else { return false }
+    let out: [u8; 32] = [0; 32]
+    Native.pbkdf2(word, salt, rounds, mut out) == 1 && std.crypto.ct_eq(out, want)
 }

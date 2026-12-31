@@ -23,8 +23,11 @@ pub struct Request {
     pub host: Vec<u8>
     /// The client asks to go on as a WebSocket. Answer 101 to agree.
     pub upgrade: bool
+    /// This login was checked and is wrong.
+    pub refused: bool
 }
 
+/// Status 0 puts the request on hold until [[Server.checked]].
 pub struct Reply {
     pub status: u16 = 204
     pub kind: str = "text/plain; charset=utf-8"
@@ -41,6 +44,10 @@ pub struct Conn {
     /// The last answer was 101: `rx` holds what came after the request, and `tx` the answer.
     pub upgraded: bool = false
     priv greeted: bool = false
+    /// Waiting for its login to be checked, and the answer to that.
+    pub held: bool = false
+    priv refused: bool = false
+    pub gen: u32 = 0
 }
 
 pub struct Server {
@@ -48,6 +55,7 @@ pub struct Server {
     priv free: Vec<u32>
     pub max_body: u64
     pub requests: u64 = 0
+    priv gen: u32 = 0
 }
 
 pub fn Server.new(max_body: u64) -> Server { Server { conns: [], free: [], max_body } }
@@ -61,7 +69,8 @@ pub fn Server.open(mut s: Server, now: u64) -> u32 {
             (s.conns.len() - 1).to_u32()
         }
     }
-    s.conns[c.to_u64()] = Conn { live: true, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), seen_ms: now }
+    s.gen = s.gen.wrapping_add(1)
+    s.conns[c.to_u64()] = Conn { live: true, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), seen_ms: now, gen: s.gen }
     c
 }
 
@@ -77,6 +86,7 @@ priv const MAX_HEAD: u64 = 16_384
 pub fn Server.input(mut s: Server, c: u32, now: u64, handle: Request -> Reply) {
     let i = c.to_u64()
     s.conns[i].seen_ms = now
+    if s.conns[i].held { return }
     let rx = std.mem.take(mut s.conns[i].rx)
     while !s.conns[i].closing && !s.conns[i].upgraded {
         let head = rx.view_of().find(0, rx.len(), "\r\n\r\n")
@@ -107,13 +117,15 @@ pub fn Server.input(mut s: Server, c: u32, now: u64, handle: Request -> Reply) {
             if rx.len() < to { break }
             body.push_bytes(rx.view_range(from, to))
         }
-        s.conns[i].greeted = false
-        s.requests += 1
         let method = h.method
         let keep = h.keep
         let upgrade = method is .Get && h.websocket && !h.ws_key.is_empty()
         let Head { path, auth, origin, host, ws_key, ws_mqtt, .. } = move h
-        let reply = handle(Request { method, path: move path, body: move body, auth: move auth, origin: move origin, host: move host, upgrade })
+        let reply = handle(Request { method, path: move path, body: move body, auth: move auth, origin: move origin, host: move host, upgrade, refused: s.conns[i].refused })
+        if reply.status == 0 { s.conns[i].held = true; break }
+        s.conns[i].refused = false
+        s.conns[i].greeted = false
+        s.requests += 1
         if reply.status == 101 {
             s.conns[i].tx.push_bytes("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
             s.conns[i].tx.push_str(aorta.ws.accept_key(ws_key))
@@ -129,6 +141,16 @@ pub fn Server.input(mut s: Server, c: u32, now: u64, handle: Request -> Reply) {
     }
     if s.conns[i].closing { rx.clear() }
     s.conns[i].rx = move rx
+}
+
+/// The login of a held request was checked. Answers whether the request is still there to go on:
+/// then call [[Server.input]].
+pub fn Server.checked(mut s: Server, c: u32, gen: u32, good: bool) -> bool {
+    let i = c.to_u64()
+    if i >= s.conns.len() || !s.conns[i].live || s.conns[i].gen != gen || !s.conns[i].held { return false }
+    s.conns[i].held = false
+    s.conns[i].refused = !good
+    true
 }
 
 /// Which connections have been silent too long.

@@ -69,6 +69,7 @@ pub fn metrics(w: aorta.server.World, now: u64) -> str {
     plain(mut out, "messages_delivered_total", "counter", "Messages to local subscribers.", s.delivered)
     plain(mut out, "messages_dropped_total", "counter", "Messages local subscribers were too slow for.", s.dropped)
     plain(mut out, "bad_packets_total", "counter", "Connections that broke the MQTT protocol.", s.bad_packets)
+    plain(mut out, "denied_total", "counter", "Publishes and subscriptions the access rules refused.", s.denied)
     plain(mut out, "readings_total", "counter", "Readings queued for uplinks.", f.readings)
     plain(mut out, "unreadable_total", "counter", "Payloads a route could not understand.", f.unreadable)
     plain(mut out, "http_requests_total", "counter", "HTTP requests.", w.http.requests)
