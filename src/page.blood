@@ -226,7 +226,7 @@ function update(now) {
   drawTopics()
 
   const small = [['Version', live.version], ['Up for', span(live.uptime_s)], ['Sessions', num(c.sessions)], ['Subscriptions', num(c.subscriptions)], ['Retained', num(c.retained)], ['Received', num(c.received)],
-    ['Dropped for slow clients', num(c.dropped)], ['Unreadable payloads', num(c.unreadable)], ['Refused by rules', num(c.denied)]]
+    ['Dropped for slow clients', num(c.dropped)], ['Unreadable payloads', num(c.unreadable)], ['Not sent, nothing new', num(c.unchanged)], ['Refused by rules', num(c.denied)]]
   $('small').replaceChildren(...small.map(([k, v]) => { const s = el('span', k + ' '); s.append(el('b', v)); return s }))
   last = { at: now, c, out: total('delivered'), ups: Object.fromEntries(live.uplinks.map(u => [u.name, u])) }
 }

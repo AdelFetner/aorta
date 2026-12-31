@@ -324,7 +324,7 @@ priv fn plain(s: Section, key: str, name: str) fails { BadConfig } {
 }
 
 priv fn route(s: Section, uplinks: [aorta.uplink.Config]) -> Rule needs { std.sys.Env } fails { BadConfig } {
-    s.known(["from", "to", "topic", "device", "device_field", "time_field", "fields", "value_name", "measurement"])?
+    s.known(["from", "to", "topic", "device", "device_field", "time_field", "fields", "value_name", "measurement", "on_change", "deadband", "min_interval_ms", "max_interval_ms"])?
     let from = s.required("from")?
     if !aorta.mqtt.valid_filter(from) { bad<()>("${s.name}: from is not a valid topic filter")? }
     let to = s.required("to")?
@@ -342,6 +342,11 @@ priv fn route(s: Section, uplinks: [aorta.uplink.Config]) -> Rule needs { std.sy
         device_field: s.text("device_field", "")?, time_field: s.text("time_field", "")?
         value_name: s.text("value_name", "value")?, measurement: s.text("measurement", "readings")?
     }
+    let deadband = s.real("deadband", 0.0)?
+    let on_change = s.flag("on_change", deadband > 0.0)?
+    if deadband < 0.0 || (deadband > 0.0 && !on_change) { bad<()>("${s.name}: deadband must be above 0, and needs on_change")? }
+    r.rules = aorta.filter.Rules { on_change, deadband, min_ms: s.number("min_interval_ms", 0, 0, 31_536_000_000)?, max_ms: s.number("max_interval_ms", 0, 0, 31_536_000_000)? }
+    if r.rules.max_ms > 0 && (!on_change || r.rules.max_ms <= r.rules.min_ms) { bad<()>("${s.name}: max_interval_ms needs on_change, and has to be longer than min_interval_ms")? }
     plain(s, "value_name", r.value_name)?
     plain(s, "measurement", r.measurement)?
     for f in s.list("fields")? {

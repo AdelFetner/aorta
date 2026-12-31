@@ -71,6 +71,7 @@ pub fn metrics(w: aorta.server.World, now: u64) -> str {
     plain(mut out, "bad_packets_total", "counter", "Connections that broke the MQTT protocol.", s.bad_packets)
     plain(mut out, "denied_total", "counter", "Publishes and subscriptions the access rules refused.", s.denied)
     plain(mut out, "readings_total", "counter", "Readings queued for uplinks.", f.readings)
+    plain(mut out, "unchanged_total", "counter", "Readings not sent because they said nothing new.", f.unchanged)
     plain(mut out, "unreadable_total", "counter", "Payloads a route could not understand.", f.unreadable)
     plain(mut out, "http_requests_total", "counter", "HTTP requests.", w.http.requests)
     plain(mut out, "coap_messages_total", "counter", "CoAP datagrams.", w.coap_messages)
@@ -153,9 +154,9 @@ pub fn live(w: aorta.server.World, now: u64) -> str {
     out.push_byte(']')
     out.push_bytes(",\"counters\":{\"received\":")
     out.push_u64(s.received)
-    let counters: [(str, u64); 10] = [
+    let counters: [(str, u64); 11] = [
         ("received_bytes", s.received_bytes), ("delivered", s.delivered), ("dropped", s.dropped), ("denied", s.denied)
-        ("unreadable", w.b.flows.unreadable), ("readings", w.b.flows.readings), ("connections", w.b.open_conns())
+        ("unreadable", w.b.flows.unreadable), ("unchanged", w.b.flows.unchanged), ("readings", w.b.flows.readings), ("connections", w.b.open_conns())
         ("sessions", w.b.session_count()), ("subscriptions", w.b.subscriptions()), ("retained", w.b.retained_count())
     ]
     for (name, v) in counters { number(mut out, name, v) }

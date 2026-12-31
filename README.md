@@ -101,6 +101,7 @@ A device that publishes `{"temperature": 21.5, "gps": {"lat": -32.9}, "debug": 7
 ## What you can count on
 
 - **Nothing acknowledged gets lost.** With `[spool]`, a reading is on disk before its device hears that it arrived. The tests kill the process with `kill -9` four times under load and count.
+- **You do not pay for noise.** With `on_change` or `deadband = 0.5`, a route sends a reading only when something moved, and once in a while to show that the device lives.
 - **The cloud can go away.** Readings queue up on disk, in order, up to the size you set. When it is back they go out in batches.
 - **One bad reading does not block the rest.** If an HTTP cloud refuses a batch, aorta halves it until the culprit stands alone, drops that one and says so.
 - **Memory has a ceiling.** Every queue has a limit. Slow subscribers lose QoS 0 messages before they cost you the gateway, and `/metrics` counts them.

@@ -224,6 +224,28 @@ def test_reshapes_and_forwards(tmp):
     assert a.stop() == 0
 
 
+def test_only_changes_go_up(tmp):
+    cloud = MqttCloud(free_port())
+    a = Aorta(tmp, uplink(f"mqtt://127.0.0.1:{cloud.port}") + 'topic = "{device}"\nfields = ["t", "on"]\ndeadband = 0.5\nmax_interval_ms = 1500\n')
+    c = Client(a.port, "dev")
+    c.subscribe("devices/#")
+    t0 = time.time()
+    for i in range(40):
+        for d in "ab":
+            c.publish(f"devices/{d}/telemetry", json.dumps({"t": 20 + (i % 3) / 10 + (i > 20 and d == "b"), "on": True, "n": i}), 1)
+        time.sleep(0.02)
+    sent = lambda: [(t, json.loads(b)["values"]["t"]) for t, b in cloud.got]
+    assert until(lambda: len(sent()) >= 3) and time.time() - t0 < 1.4
+    assert sorted(sent()) == [("a", 20.0), ("b", 20.0), ("b", 21.0)], sent()
+    # Local subscribers get everything.
+    assert until(lambda: len(c.heard) == 80)
+    # Silence is broken once in a while.
+    time.sleep(max(0, t0 + 1.7 - time.time()))
+    c.publish("devices/a/telemetry", '{"t": 20, "on": true}', 1)
+    assert until(lambda: len(sent()) == 4)
+    a.stop()
+
+
 def test_outage_then_everything_in_order(tmp):
     cloud = MqttCloud(free_port())
     a = Aorta(tmp, uplink(f"mqtt://127.0.0.1:{cloud.port}", "batch = 50"))

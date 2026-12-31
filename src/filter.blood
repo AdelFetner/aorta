@@ -1,0 +1,121 @@
+/// Keeps readings that say nothing new from being sent: values that did not change, or that come
+/// more often than anyone needs.
+namespace aorta.filter
+
+@derive(Copy, Eq)
+pub struct Rules {
+    /// Pass a reading only when a value differs from the last one that passed.
+    pub on_change: bool = false
+    /// How far a number has to move to count as a change.
+    pub deadband: f64 = 0.0
+    /// Let at most one reading through in this long. 0 for no limit.
+    pub min_ms: u64 = 0
+    /// Let one through after this long even if nothing changed. 0 for never.
+    pub max_ms: u64 = 0
+}
+
+pub fn Rules.are_on(r: Rules) -> bool { r.on_change || r.min_ms > 0 }
+
+/// The last reading that passed from one device.
+priv struct Last { values: Vec<u8>, ts: u64 }
+
+pub struct Filter {
+    pub rules: Rules
+    priv last: std.SecureMap<Vec<u8>, Last>
+    priv bytes: u64 = 0
+    priv id: std.bytes.Bytes
+}
+
+/// What one filter may remember. Past that it starts over, which costs one extra reading per device.
+priv const MAX_BYTES: u64 = 33_554_432
+
+pub fn Filter.new(rules: Rules, key: std.crypto.SipKey) -> Filter {
+    Filter { rules, last: std.SecureMap.with_key<Vec<u8>, Last>(key), id: std.bytes.Bytes.new() }
+}
+
+/// Whether a reading should go on. `values` is everything in it but its time, which is `ts`.
+pub fn Filter.pass(mut f: Filter, topic: [u8], device: [u8], values: [u8], ts: u64) -> bool {
+    f.id.clear()
+    f.id.push_bytes(topic)
+    // No topic and no name has this byte.
+    f.id.push_byte(0xff)
+    f.id.push_bytes(device)
+    let r = f.rules
+    if f.last.index_of_slice_opt(f.id) is .Some(at) {
+        let was = f.last.values_view()[at].ts
+        // A clock that was set back, or a reading that comes late, is no reason to keep quiet.
+        if ts >= was {
+            let since = ts - was
+            let overdue = r.max_ms > 0 && since >= r.max_ms
+            if !overdue && since < r.min_ms { return false }
+            if !overdue && r.on_change && same(f.last.values_view()[at].values, values, r.deadband) { return false }
+        }
+        f.bytes = f.bytes + values.len() - f.last.values_view()[at].values.len()
+        f.last.with_value_mut(at) { mut x =>
+            x.ts = ts
+            x.values.clear()
+            x.values.push_bytes(values)
+        }
+        return true
+    }
+    if f.bytes > MAX_BYTES {
+        f.last.clear()
+        f.bytes = 0
+    }
+    // What an entry costs besides its text.
+    f.bytes += f.id.len() + values.len() + 128
+    f.last.insert(f.id.view_of().to_vec(), Last { values: values.to_vec(), ts })
+    true
+}
+
+/// Whether two texts are the same but for numbers that differ by less than `deadband`. Works on
+/// JSON and on line protocol, which both write `name`, a sign, and the value.
+pub fn same(a: [u8], b: [u8], deadband: f64) -> bool {
+    if a.eq(b) { return true }
+    if deadband <= 0.0 { return false }
+    let (i, j): (u64, u64) = (0, 0)
+    let quoted = false
+    // Whether a value can start here.
+    let value = true
+    while i < a.len() && j < b.len() {
+        if !quoted && value && (starts_number(a[i]) || starts_number(b[j])) {
+            let (x, y) = (number_end(a, i), number_end(b, j))
+            if !a[i..x].eq(b[j..y]) {
+                let (.Some(p), .Some(q)) = (number(a[i..x]), number(b[j..y])) else { return false }
+                let d = if p > q { p - q } else { q - p }
+                if !(d < deadband) { return false }
+            }
+            i = x
+            j = y
+            value = false
+            continue
+        }
+        let c = a[i]
+        if c != b[j] { return false }
+        i += 1
+        j += 1
+        if quoted && c == '\\' {
+            if i == a.len() || j == b.len() || a[i] != b[j] { return false }
+            i += 1
+            j += 1
+            continue
+        }
+        if c == '"' { quoted = !quoted }
+        value = c == ':' || c == '=' || c == '[' || c == ',' || c == ' '
+    }
+    i == a.len() && j == b.len()
+}
+
+priv fn starts_number(c: u8) -> bool { c == '-' || (c >= '0' && c <= '9') }
+
+priv fn number_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && (starts_number(b[at]) || b[at] == '.' || b[at] == 'e' || b[at] == 'E' || b[at] == '+') { at += 1 }
+    at
+}
+
+priv fn number(b: [u8]) -> Option<f64> {
+    let text: Option<str> = try std.bytes.to_str(b)
+    let v: Option<f64> = try std.num.parse_f64(text ?? return .None)
+    match v { .Some(x) if x.is_finite() => .Some(x), _ => .None }
+}
