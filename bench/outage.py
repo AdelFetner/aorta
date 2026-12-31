@@ -177,6 +177,26 @@ class Device(threading.Thread):
                         break
 
 
+class Scale(threading.Thread):
+    """Adds up the memory of the gateway and its broker, five times a second."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.steady = self.peak = 0
+
+    def run(self):
+        while True:
+            mine, total = {p.pid for p in (gw, front) if p}, 0
+            for pid in filter(str.isdigit, os.listdir("/proc")):
+                try:
+                    if os.getsid(int(pid)) in mine:
+                        total += int(Path(f"/proc/{pid}/statm").read_text().split()[1]) * os.sysconf("SC_PAGESIZE")
+                except (OSError, IndexError):
+                    pass
+            self.steady, self.peak = total, max(self.peak, total)
+            time.sleep(0.2)
+
+
 def port_up(p):
     for _ in range(600):
         try:
@@ -229,7 +249,7 @@ def telegraf(tmp):
 interval = "1s"
 flush_interval = "100ms"
 metric_batch_size = 1000
-metric_buffer_limit = 1000000
+metric_buffer_limit = 10000
 omit_hostname = true
 [[inputs.mqtt_consumer]]
 servers = ["tcp://127.0.0.1:{IN}"]
@@ -277,8 +297,8 @@ def ekuiper(tmp):
     ask("/streams", {"sql": 'CREATE STREAM d () WITH (DATASOURCE="devices/+/telemetry", FORMAT="JSON", TYPE="mqtt", CONF_KEY="in")'})
     ask("/rules", {"id": "r", "sql": "SELECT device, temperature, humidity, seq, sent_ns FROM d",
                    "actions": [{"mqtt": {"server": f"tcp://127.0.0.1:{OUT}", "topic": "telemetry", "clientId": "ek-out", "qos": 1, "sendSingle": True, "enableCache": True,
-                                         "memoryCacheThreshold": int(os.environ.get("EK_MEM", "1024")), "bufferPageSize": 256, "maxDiskCache": 1024000, "resendInterval": os.environ.get("EK_RESEND", "0s")}}],
-                   "options": {"qos": 1, "checkpointInterval": "1s", "bufferLength": 102400}})
+                                         "memoryCacheThreshold": 1024, "bufferPageSize": 256, "maxDiskCache": 1024000, "resendInterval": "1ms"}}],
+                   "options": {"qos": 1, "checkpointInterval": "1s"}})
     time.sleep(1)
     os.killpg(p.pid, signal.SIGTERM)
     p.wait()
@@ -325,7 +345,10 @@ try:
     # The probe was device 0, so its numbers start over.
     for d in devices:
         d.start()
+    scale = Scale()
+    scale.start()
     time.sleep(UP)
+    steady = scale.steady
     cloud.down()
     if MODE == "kill":
         time.sleep(DOWN / 2)
@@ -353,7 +376,7 @@ try:
         by_second[x // RATE] = by_second.get(x // RATE, 0) + 1
     by_second = dict(sorted(by_second.items()))
     print(json.dumps({"gateway": NAME, "mode": MODE, "rate": RATE, "confirmed": len(confirmed), "lost": len(lost), "lost_pct": round(100 * len(lost) / len(confirmed), 2),
-                      "extra_copies": sum(cloud.count.values()) - len(cloud.count), "waiting_when_back": waiting, "last_new_after_s": round(cloud.last - back, 1), "lost_by_second": by_second, "gateway_alive": gw.poll() is None}))
+                      "extra_copies": sum(cloud.count.values()) - len(cloud.count), "waiting_when_back": waiting, "last_new_after_s": round(cloud.last - back, 1), "rss_mb": round(steady / 2**20), "peak_rss_mb": round(scale.peak / 2**20), "lost_by_second": by_second, "gateway_alive": gw.poll() is None}))
 finally:
     for p in (gw, front):
         if p and p.poll() is None:

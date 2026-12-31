@@ -23,11 +23,15 @@ aorta reads your machines and sensors, reshapes the data and sends it to your cl
 
 ## Compared
 
-@@CHART@@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/compare-dark.svg">
+  <img alt="Readings lost in an outage with a crash, and memory used, for aorta and four other gateways. The same numbers are in the table below." src="docs/brand/compare-light.svg" width="880">
+</picture>
 
-@@TABLE@@
+<!-- bench:main -->
+<!-- /bench -->
 
-@@NOTE@@ [How it was measured, and how to repeat it](docs/benchmarks.md).
+[How it was measured, and how to repeat it](docs/benchmarks.md).
 
 ## Install
 
