@@ -34,6 +34,7 @@ pub fn Type.words(t: Type) -> u64 {
     }
 }
 
+@derive(Eq)
 pub struct Point {
     pub name: str
     pub table: Table = .Holding
@@ -47,6 +48,7 @@ pub struct Point {
     pub bit: u8 = 0
 }
 
+@derive(Eq)
 pub struct Config {
     pub name: str
     pub host: str

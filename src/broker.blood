@@ -22,6 +22,7 @@ priv const RC_BUSY: u8 = 0x89
 priv const RC_MALFORMED: u8 = 0x81
 priv const RC_PROTOCOL: u8 = 0x82
 priv const RC_SHUTDOWN: u8 = 0x8b
+priv const RC_ADMIN: u8 = 0x98
 priv const RC_KEEP_ALIVE: u8 = 0x8d
 priv const RC_TAKEN_OVER: u8 = 0x8e
 priv const RC_BAD_FILTER: u8 = 0x8f
@@ -32,11 +33,13 @@ priv const RC_TOO_BIG: u8 = 0x95
 
 /// What a client may do. Rules are topic filters where `{user}` and `{client}` stand for its own
 /// names. `None` allows everything.
+@derive(Eq)
 pub struct Access {
     pub publish: Option<Vec<str>> = .None
     pub subscribe: Option<Vec<str>> = .None
 }
 
+@derive(Eq)
 pub struct User {
     pub name: str
     /// Plain text, or a hash made by `aorta passwd`.
@@ -54,6 +57,7 @@ pub enum Login {
     Bad
 }
 
+@derive(Eq)
 pub struct Limits {
     /// Largest packet accepted, in bytes.
     pub max_packet: u64 = 1_048_576
@@ -110,6 +114,9 @@ pub struct Conn {
     /// Expanded rules. `None` allows everything.
     priv may_publish: Option<Vec<Vec<u8>>> = .None
     priv may_subscribe: Option<Vec<Vec<u8>>> = .None
+    /// Who logged in, empty for a stranger, and as what client.
+    priv user: Vec<u8> = []
+    priv client: Vec<u8> = []
     /// The last topic found allowed, because devices mostly repeat themselves.
     priv allowed_topic: Vec<u8> = []
 }
@@ -204,6 +211,7 @@ pub struct Broker {
     priv known: std.SecureMap<Vec<u8>, bool>
     /// Connections whose password the server has to check.
     pub asked: Vec<u32> = []
+    priv route_filters: Vec<Vec<u8>> = []
     priv groups: Vec<Group> = []
     priv free_groups: Vec<u32> = []
     priv group_ids: std.SecureMap<Vec<u8>, u32>
@@ -241,10 +249,42 @@ pub fn Broker.new(key: std.crypto.SipKey, move limits: Limits, move users: Vec<U
     }
 }
 
-/// Sends everything under `filter` to route number `route` too.
-pub fn Broker.add_route(mut b: Broker, filter: [u8], route: u32) {
-    let _ = b.trie.insert(filter, aorta.trie.Target { owner: route | ROUTE_BIT, flags: ROUTE })
+/// Replaces every route. Route number `i` listens to `filters[i]`.
+pub fn Broker.set_routes(mut b: Broker, move filters: Vec<Vec<u8>>) {
+    for i in 0..b.route_filters.len() { let _ = b.trie.remove(b.route_filters[i], i.to_u32() | ROUTE_BIT) }
+    b.route_filters = move filters
+    for i in 0..b.route_filters.len() {
+        let _ = b.trie.insert(b.route_filters[i], aorta.trie.Target { owner: i.to_u32() | ROUTE_BIT, flags: ROUTE })
+    }
     b.cache.clear()
+}
+
+/// Replaces who may log in and what they may do. Clients whose login is gone or changed are
+/// disconnected, and so are those with a subscription they may no longer have.
+pub fn Broker.set_users(mut b: Broker, move users: Vec<User>, anonymous: bool, move strangers: Access) {
+    let old = std.mem.replace(mut b.users, move users)
+    b.anonymous = anonymous
+    b.strangers = move strangers
+    b.known.clear()
+    for i in 0..b.conns.len() {
+        if !b.conns[i].live || b.conns[i].closing || b.conns[i].session == NONE { continue }
+        let user = b.conns[i].user.clone()
+        let access = b.strangers.clone()
+        let stays = user.is_empty() && anonymous
+        for x in b.users {
+            if !user.view_of().eq(x.name) { continue }
+            for o in old { if o.name == x.name && o.password == x.password { stays = true } }
+            access = x.access.clone()
+        }
+        let client = b.conns[i].client.clone()
+        b.conns[i].may_publish = expand(access.publish, user, client)
+        b.conns[i].may_subscribe = expand(access.subscribe, user, client)
+        b.conns[i].allowed_topic.clear()
+        for x in b.sessions[b.conns[i].session.to_u64()].subs {
+            if !may_subscribe(b.conns[i], plain_filter(x.filter)) { stays = false }
+        }
+        if !stays { hang_up(mut b, i.to_u32(), RC_ADMIN) }
+    }
 }
 
 /// Routes and sessions share the trie, so their owner numbers must not collide.
@@ -685,6 +725,8 @@ priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) 
         assigned = "aorta-${b.anon_seq}-${now}"
         id.push_bytes(assigned)
     }
+    b.conns[i].user = user.clone()
+    b.conns[i].client = id.clone()
     b.conns[i].may_publish = expand(access.publish, user, id)
     b.conns[i].may_subscribe = expand(access.subscribe, user, id)
     if q.will is .Some(x) {
@@ -756,7 +798,16 @@ priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) 
         keep_alive: if capped { cap } else { 0 }
     })
     touch(mut b, c)
-    if present { resend(mut b, s, now) }
+    if present {
+        // The rules may have changed while this client was away.
+        for x in b.sessions[k].subs.clone() {
+            if may_subscribe(b.conns[i], plain_filter(x.filter)) { continue }
+            let _ = drop_sub(mut b, x.filter, s)
+            b.sessions[k].subs.retain { y => y.filter != x.filter }
+            b.cache.clear()
+        }
+        resend(mut b, s, now)
+    }
 }
 
 /// Repeats what the client had not finished when its last connection ended, then what waited.

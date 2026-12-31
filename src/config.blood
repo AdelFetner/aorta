@@ -14,9 +14,7 @@ pub struct Settings {
     pub strangers: aorta.broker.Access = aorta.broker.Access {}
     pub max_conns: u64 = 65_536
     pub limits: aorta.broker.Limits
-    pub spool_dir: str = ""
-    pub spool_max: u64 = 1_073_741_824
-    pub fsync: bool = false
+    pub spool: Spool = Spool {}
     pub uplinks: Vec<aorta.uplink.Config> = []
     pub routes: Vec<Rule> = []
     pub http: Option<std.sys.SocketAddr> = .None
@@ -33,10 +31,19 @@ pub struct Settings {
 }
 
 /// Where certificates are. Empty paths mean none.
+@derive(Eq)
 pub struct Files {
     pub cert: str = ""
     pub key: str = ""
     pub ca: str = ""
+}
+
+@derive(Eq)
+pub struct Spool {
+    /// Empty for queues in memory only.
+    pub dir: str = ""
+    pub max_bytes: u64 = 1_073_741_824
+    pub fsync: bool = false
 }
 
 /// A route and the topics it listens to.
@@ -208,10 +215,10 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
 
     let sp = one(doc, "spool")?
     sp.known(["dir", "max_mb", "fsync"])?
-    cfg.spool_dir = sp.text("dir", "")?
-    cfg.spool_max = sp.number("max_mb", if cfg.spool_dir.is_empty() { 64 } else { 1024 }, 1, 100_000_000)? * 1_048_576
-    cfg.fsync = sp.flag("fsync", false)?
-    if cfg.fsync && cfg.spool_dir.is_empty() { bad<()>("[spool]: fsync needs a dir")? }
+    cfg.spool.dir = sp.text("dir", "")?
+    cfg.spool.max_bytes = sp.number("max_mb", if cfg.spool.dir.is_empty() { 64 } else { 1024 }, 1, 100_000_000)? * 1_048_576
+    cfg.spool.fsync = sp.flag("fsync", false)?
+    if cfg.spool.fsync && cfg.spool.dir.is_empty() { bad<()>("[spool]: fsync needs a dir")? }
 
     for s in many(doc, "uplink")? {
         let u = uplink(s)?

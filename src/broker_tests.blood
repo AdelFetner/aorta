@@ -456,3 +456,26 @@ test "a hashed login waits for its check, and only the first time" {
     r.b.checked(wrong, r.b.conns[wrong.to_u64()].gen, false, 0)
     assert heard(mut r, wrong) == [0x20, 2, 0, 5] && r.b.conns[wrong.to_u64()].closing
 }
+
+test "new rules reach clients that are already connected" {
+    let key = std.crypto.SipKey.from_bytes(b"0123456789abcdef")
+    let old: Vec<User> = [User { name: "a", password: "1" }, User { name: "b", password: "1" }, User { name: "c", password: "1" }, User { name: "d", password: "1" }]
+    let r = Rig { b: Broker.new(key, Limits {}, move old, true, aorta.flow.Flows.new([], [])) }
+    let conns: Vec<u32> = []
+    for name in ["a", "b", "c", "d", ""] {
+        let c = r.b.open(0)
+        let out = std.bytes.Bytes.new()
+        aorta.mqtt.push_connect(mut out, aorta.mqtt.Hello { client_id: "c-$name", user: name.clone(), password: if name.is_empty() { "" } else { "1" } })
+        say(mut r, c, out)
+        let _ = sub(mut r, c, "t/$name", 0)
+        conns.push(c)
+    }
+    // a keeps everything, b has a new password, c may only read elsewhere, d is gone, strangers stay.
+    let rules: Access = Access { publish: .Some(["x"]), subscribe: .Some(["other/#"]) }
+    let new: Vec<User> = [User { name: "a", password: "1", access: Access { publish: .Some(["x"]) } }, User { name: "b", password: "2" }, User { name: "c", password: "1", access: move rules }]
+    r.b.set_users(move new, true, Access {})
+    let closing: Vec<bool> = [r.b.conns[c.to_u64()].closing for c in conns]
+    assert closing == [false, true, true, true, false]
+    pub_as(mut r, conns[0], "y", "1", 0, false, 0)
+    assert r.b.stats.denied == 1
+}
