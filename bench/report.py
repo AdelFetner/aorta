@@ -54,10 +54,10 @@ def table(head, cells):
 
 
 rate = lambda f, g: f"{f['rate']:,}" + ("+" if g == "aorta" else "")
-core = lambda f: f"{100 * f['cpu']:.0f}% of a core" if f["cpu"] is not None else "could not get there"
-p99 = lambda f: f"{f['p99']:.1f} ms" if f["p99"] is not None else "could not get there"
+core = lambda f: f"{100 * f['cpu']:.0f}% of a core" if f["cpu"] is not None else "too slow"
+p99 = lambda f: f"{f['p99']:.1f} ms" if f["p99"] is not None else "too slow"
 tables = {
-    "main": table(["Lost in an outage", "Lost in an outage with a crash", "Memory", "CPU at 10,000/s", "Keeps up with"],
+    "main": table(["Lost: outage", "Lost: outage + crash", "Memory", "CPU at 10,000/s", "Keeps up with"],
                   lambda f, g: [loss(f["outage"]), loss(f["kill"]), mb(f["peak"]), core(f), rate(f, g) + "/s"]),
     "loss": table(["Cloud away", "Cloud away, and a crash"], lambda f, g: [loss(f["outage"]), loss(f["kill"])]),
     "ram": table(["While all is well", "Most, during the outage"], lambda f, g: [mb(f["ram"]), mb(f["peak"])]),

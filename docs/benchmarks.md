@@ -57,7 +57,7 @@ Fifty devices, QoS 0, four seconds at each rate, gateway on two cores and load o
 | Telegraf | 50,000/s | 100.5 ms | 50% of a core |
 | Node-RED | 40,000/s | 36.7 ms | 45% of a core |
 | eKuiper | 40,000/s | 2.6 ms | 61% of a core |
-| ThingsBoard Gateway | 4,000/s | could not get there | could not get there |
+| ThingsBoard Gateway | 4,000/s | too slow | too slow |
 
 <!-- /bench -->
 
