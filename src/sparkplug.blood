@@ -27,6 +27,8 @@ pub struct Nodes {
 
 /// What all nodes together may have remembered. Past that it starts over, and asks again.
 priv const MAX_BYTES: u64 = 67_108_864
+/// What the names in one message may add up to.
+priv const MAX_NAMES: u64 = 8_388_608
 /// How long to leave a node alone after asking.
 priv const PATIENCE_MS: u64 = 30_000
 
@@ -199,6 +201,7 @@ pub fn Nodes.read(mut n: Nodes, topic: [u8], payload: [u8], now_ms: u64, mut out
     let entries: Vec<Entry> = []
     let seen = std.SecureMap.with_key<str, bool>(n.key)
     let split = false
+    let size: u64 = 0
     while next(payload, mut at)? is .Some(f) {
         if f.number == 1 && f.bits > 0 { ts = f.bits }
         if f.number != 2 { continue }
@@ -222,6 +225,9 @@ pub fn Nodes.read(mut n: Nodes, topic: [u8], payload: [u8], now_ms: u64, mut out
         if label.starts_with("Node Control/") || label == "bdSeq" { continue }
         if m.old || seen.contains(label) { split = true }
         seen.insert(label.clone(), true)
+        // A number of two bytes can stand for a long name, so what comes out may be far larger.
+        size += label.len()
+        if size > MAX_NAMES { fail Bad {} }
         let order = entries.len()
         entries.push(Entry { label: move label, kind, from: f.from, to: f.to, ts: m.ts ?? 0, order, metric: move m })
     }
