@@ -1,0 +1,154 @@
+namespace aorta.spool
+
+priv fn disk(max_bytes: u64, max_memory: u64) -> Options { Options { dir: "/q", max_bytes, max_memory } }
+
+priv fn add(mut l: Log, n: u64) { l.append("t/$n", "d", "body-$n") }
+
+/// Everything not handed out yet, as body numbers, and hands it out.
+priv fn drain(mut l: Log) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    while l.read(l.next) is .Some(r) {
+        let b = std.bytes.to_str(l.body(r)) ?? ""
+        let n = std.num.parse_u64(b[5..]) ?? 0
+        assert l.topic(r).eq("t/$n") && l.device(r).eq("d")
+        out.push(n)
+        l.next = r.to
+    }
+    out
+}
+
+priv fn upto(a: u64, b: u64) -> Vec<u64> { [i for i in a..b] }
+
+test "memory only: in order, once, and again after a rewind" {
+    provide { std.sys.MemFs } {
+        let l = Log.open(Options {})?
+        for i in 0..5 { add(mut l, i) }
+        assert drain(mut l) == upto(0, 5) && drain(mut l) == []
+        l.rewind()
+        let .Some(r) = l.read(l.next) else { assert false; return }
+        l.ack(r.to, 1)
+        assert drain(mut l) == upto(1, 5) && l.pending() == 4
+        l.ack(l.next, 4)
+        assert l.pending() == 0 && l.pending_bytes() == 0
+    }
+}
+
+test "memory only: the oldest go first when it is full" {
+    provide { std.sys.MemFs } {
+        let l = Log.open(Options { max_bytes: 1000 })?
+        for i in 0..200 { add(mut l, i) }
+        assert l.pending_bytes() <= 1000 && l.dropped > 0
+        assert l.pending() + l.dropped == 200
+        assert drain(mut l) == upto(l.dropped, 200)
+    }
+}
+
+test "a restart brings back what the cloud had not confirmed" {
+    provide { std.sys.MemFs } {
+        let l = Log.open(disk(1_000_000, 1_000_000))?
+        for i in 0..10 { add(mut l, i) }
+        l.sync()
+        let _ = l.read(0)
+        for _ in 0..3 { if l.read(l.next) is .Some(r) { l.next = r.to } }
+        l.ack(l.next, 3)
+        l.checkpoint()
+        let again = Log.open(disk(1_000_000, 1_000_000))?
+        assert again.pending() == 7 && drain(mut again) == upto(3, 10)
+        // Without the checkpoint they come twice, but they come.
+        std.sys.Fs.remove("/q/cursor")?
+        let third = Log.open(disk(1_000_000, 1_000_000))?
+        assert drain(mut third) == upto(0, 10)
+    }
+}
+
+test "a write cut short by a crash costs only that write" {
+    provide { std.sys.MemFs } {
+        let l = Log.open(disk(1_000_000, 1_000_000))?
+        for i in 0..3 { add(mut l, i) }
+        l.sync()
+        let path = seg_path("/q", 0)
+        let whole_file = std.sys.Fs.read(path)?
+        for cut in 0..whole_file.len() {
+            std.sys.Fs.write(path, whole_file.view_of()[0..cut].to_vec())?
+            let back = Log.open(disk(1_000_000, 1_000_000))?
+            let got = drain(mut back)
+            assert got == upto(0, cut * 3 / whole_file.len())
+            // The log goes on from there.
+            add(mut back, 7)
+            back.sync()
+            back.rewind()
+            assert drain(mut back).len() == got.len() + 1
+        }
+    }
+}
+
+test "reads back from disk what no longer fits in memory" {
+    provide { std.sys.MemFs } {
+        let l = Log.open(disk(1_000_000_000, 500))?
+        for i in 0..3000 {
+            add(mut l, i)
+            if i % 7 == 0 { l.sync() }
+        }
+        assert l.mem.len() < 3000
+        assert drain(mut l) == upto(0, 3000)
+    }
+}
+
+test "a flipped bit is not delivered" {
+    provide { std.sys.MemFs } {
+        let l = Log.open(disk(1_000_000, 1_000_000))?
+        for i in 0..3 { add(mut l, i) }
+        l.sync()
+        let path = seg_path("/q", 0)
+        let data = std.sys.Fs.read(path)?
+        data[data.len() / 2] = data[data.len() / 2] ^ 1
+        std.sys.Fs.write(path, data)?
+        let back = Log.open(disk(1_000_000, 1_000_000))?
+        assert drain(mut back) == [0]
+    }
+}
+
+/// Appends, syncs, reads, confirms and crashes in any order. Nothing that was synced may be lost or
+/// reordered, and nothing confirmed at a checkpoint may come back.
+test "survives any mix of use and crashes" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let l = Log.open(disk(1_000_000_000, 400))?
+        let made: u64 = 0
+        let synced: u64 = 0
+        let confirmed: u64 = 0
+        let kept: u64 = 0
+        let handed: u64 = 0
+        for _ in 0..60 {
+            match t.pick(7) {
+                0 | 1 => { for _ in 0..(t.pick(12) + 1) { add(mut l, made); made += 1 } }
+                2 => { l.sync(); synced = made }
+                3 => {
+                    for _ in 0..t.pick(20) {
+                        // The server never hands out a reading before it is on disk.
+                        if handed >= synced { break }
+                        let .Some(r) = l.read(l.next) else { break }
+                        assert (std.bytes.to_str(l.body(r)) ?? "") == "body-$handed"
+                        l.next = r.to
+                        handed += 1
+                    }
+                }
+                4 => { l.ack(l.next, handed - confirmed); confirmed = handed }
+                5 => { l.checkpoint(); kept = confirmed }
+                _ => {
+                    l = Log.open(disk(1_000_000_000, 400))?
+                    let got = drain(mut l)
+                    // It may start earlier than the last confirmation, never later.
+                    let first = if got.len() > 0 { got[0] } else { synced }
+                    assert first >= kept && first <= confirmed || got.len() == 0 && confirmed == synced
+                    assert got == upto(first, first + got.len()) && first + got.len() == synced
+                    l.rewind()
+                    made = synced
+                    confirmed = first
+                    kept = std.num.min<u64>(kept, first)
+                    handed = first
+                }
+            }
+            assert l.pending() == made - confirmed
+        }
+    }
+}
