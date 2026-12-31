@@ -1,0 +1,287 @@
+/// The HTTP front: `POST /any/topic` publishes, and `GET /health` and `GET /metrics` say how the
+/// gateway is doing. HTTP/1.1 with keep-alive and pipelining, as a pure state machine.
+namespace aorta.http
+
+@derive(Copy, Eq, Show)
+pub enum Method {
+    Get
+    Head
+    /// POST and PUT, which mean the same here.
+    Send
+    Other
+}
+
+/// One request. `body` is empty unless `method` is `Send`.
+pub struct Request {
+    pub method: Method
+    /// Decoded, without the leading slash and the query.
+    pub path: Vec<u8>
+    pub body: Vec<u8>
+    /// The value of `Authorization`.
+    pub auth: Vec<u8>
+}
+
+pub struct Reply {
+    pub status: u16 = 204
+    pub kind: str = "text/plain; charset=utf-8"
+    pub body: str = ""
+}
+
+pub struct Conn {
+    pub live: bool = false
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub sent: u64 = 0
+    pub closing: bool = false
+    pub seen_ms: u64 = 0
+    priv greeted: bool = false
+}
+
+pub struct Server {
+    pub conns: Vec<Conn>
+    priv free: Vec<u32>
+    pub max_body: u64
+    pub requests: u64 = 0
+}
+
+pub fn Server.new(max_body: u64) -> Server { Server { conns: [], free: [], max_body } }
+pub fn Server.open_conns(s: Server) -> u64 { s.conns.len() - s.free.len() }
+
+pub fn Server.open(mut s: Server, now: u64) -> u32 {
+    let c = match (try s.free.pop()) {
+        .Ok(c) => c
+        .Err(_) => {
+            s.conns.push(Conn { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+            (s.conns.len() - 1).to_u32()
+        }
+    }
+    s.conns[c.to_u64()] = Conn { live: true, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), seen_ms: now }
+    c
+}
+
+pub fn Server.closed(mut s: Server, c: u32) {
+    if !s.conns[c.to_u64()].live { return }
+    s.conns[c.to_u64()] = Conn { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+    s.free.push(c)
+}
+
+priv const MAX_HEAD: u64 = 16_384
+
+/// Answers every whole request waiting in `c`'s `rx`, through `handle`.
+pub fn Server.input(mut s: Server, c: u32, now: u64, handle: Request -> Reply) {
+    let i = c.to_u64()
+    s.conns[i].seen_ms = now
+    let rx = std.mem.take(mut s.conns[i].rx)
+    while !s.conns[i].closing {
+        let head = rx.view_of().find(0, rx.len(), "\r\n\r\n")
+        if head == rx.len() {
+            if rx.len() > MAX_HEAD { refuse(mut s.conns[i], 431) }
+            break
+        }
+        let h = match (try read_head(rx.view_range(0, head))) {
+            .Ok(h) => h
+            .Err(e) => { refuse(mut s.conns[i], e.status); break }
+        }
+        let from = head + 4
+        let body: Vec<u8> = []
+        let to = from
+        if h.length > s.max_body { refuse(mut s.conns[i], 413); break }
+        if h.expects && !s.conns[i].greeted {
+            s.conns[i].tx.push_bytes("HTTP/1.1 100 Continue\r\n\r\n")
+            s.conns[i].greeted = true
+        }
+        if h.chunked {
+            match (try unchunk(rx, from, s.max_body, mut body)) {
+                .Ok(.Some(end)) => { to = end }
+                .Ok(.None) => break
+                .Err(e) => { refuse(mut s.conns[i], e.status); break }
+            }
+        } else {
+            to = from + h.length
+            if rx.len() < to { break }
+            body.push_bytes(rx.view_range(from, to))
+        }
+        s.conns[i].greeted = false
+        s.requests += 1
+        let method = h.method
+        let keep = h.keep
+        let Head { path, auth, .. } = move h
+        let reply = handle(Request { method, path: move path, body: move body, auth: move auth })
+        push_reply(mut s.conns[i].tx, reply, keep, method is .Head)
+        if !keep { s.conns[i].closing = true }
+        rx.consume(to)
+    }
+    if s.conns[i].closing { rx.clear() }
+    s.conns[i].rx = move rx
+}
+
+/// Which connections have been silent too long.
+pub fn Server.idle(s: Server, now: u64, limit_ms: u64) -> Vec<u32> {
+    [i.to_u32() for i in 0..s.conns.len() if s.conns[i].live && now > s.conns[i].seen_ms + limit_ms]
+}
+
+priv fn refuse(mut c: Conn, status: u16) {
+    push_reply(mut c.tx, Reply { status }, false, false)
+    c.closing = true
+}
+
+priv fn reason(status: u16) -> str {
+    match status {
+        200 => "OK"
+        204 => "No Content"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        411 => "Length Required"
+        413 => "Content Too Large"
+        431 => "Request Header Fields Too Large"
+        501 => "Not Implemented"
+        503 => "Service Unavailable"
+        505 => "HTTP Version Not Supported"
+        _ => "Error"
+    }
+}
+
+priv fn push_reply(mut out: std.bytes.Bytes, r: Reply, keep: bool, head_only: bool) {
+    out.push_bytes("HTTP/1.1 ")
+    out.push_u64(r.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason(r.status))
+    if r.status == 401 { out.push_bytes("\r\nWWW-Authenticate: Basic realm=\"aorta\"") }
+    if r.status == 405 { out.push_bytes("\r\nAllow: GET, HEAD, POST, PUT") }
+    if r.status != 204 {
+        out.push_bytes("\r\nContent-Type: ")
+        out.push_str(r.kind)
+        out.push_bytes("\r\nContent-Length: ")
+        out.push_u64(r.body.len())
+    }
+    if !keep { out.push_bytes("\r\nConnection: close") }
+    out.push_bytes("\r\n\r\n")
+    if !head_only { out.push_str(r.body) }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Bad { status: u16 }
+
+priv struct Head {
+    method: Method
+    path: Vec<u8>
+    auth: Vec<u8> = []
+    length: u64 = 0
+    chunked: bool = false
+    keep: bool
+    expects: bool = false
+}
+
+priv fn read_head(b: [u8]) -> Head fails { Bad } {
+    let line = b.find(0, b.len(), "\r\n")
+    let a = b.find_byte(0, line, ' ')
+    if a == line { fail Bad { status: 400 } }
+    let z = b.find_byte(a + 1, line, ' ')
+    if z == line { fail Bad { status: 400 } }
+    let version = b[z + 1..line]
+    let old = version.eq("HTTP/1.0")
+    if !old && !version.eq("HTTP/1.1") { fail Bad { status: 505 } }
+    let m = b[0..a]
+    let method: Method = if m.eq("POST") || m.eq("PUT") { .Send } else if m.eq("GET") { .Get } else if m.eq("HEAD") { .Head } else { .Other }
+    let h = Head { method, path: decode_path(b[a + 1..z])?, keep: !old }
+    let has_length = false
+    let at = line
+    while at < b.len() {
+        let from = at + 2
+        at = b.find(from, b.len(), "\r\n")
+        let colon = b.find_byte(from, at, ':')
+        // A name that is empty or has a space is how requests get smuggled past proxies.
+        if colon == at || colon == from || b.find_byte(from, colon, ' ') != colon { fail Bad { status: 400 } }
+        let name = b[from..colon]
+        let value = b[colon + 1..at].trim_ascii()
+        if aorta.uplink.same_name(name, "content-length") {
+            let n: u64 = 0
+            if value.is_empty() || has_length { fail Bad { status: 400 } }
+            for c in value {
+                if c < '0' || c > '9' || n > 1_000_000_000_000 { fail Bad { status: 400 } }
+                n = n * 10 + (c - '0').to_u64()
+            }
+            h.length = n
+            has_length = true
+        } else if aorta.uplink.same_name(name, "transfer-encoding") {
+            if !aorta.uplink.same_name(value, "chunked") { fail Bad { status: 501 } }
+            h.chunked = true
+        } else if aorta.uplink.same_name(name, "connection") {
+            if aorta.uplink.same_name(value, "close") { h.keep = false }
+            if aorta.uplink.same_name(value, "keep-alive") { h.keep = true }
+        } else if aorta.uplink.same_name(name, "authorization") {
+            h.auth = value.to_vec()
+        } else if aorta.uplink.same_name(name, "expect") {
+            h.expects = true
+        }
+    }
+    if h.chunked && has_length { fail Bad { status: 400 } }
+    if method is .Send && !h.chunked && !has_length { fail Bad { status: 411 } }
+    h
+}
+
+priv fn hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+}
+
+priv fn decode_path(target: [u8]) -> Vec<u8> fails { Bad } {
+    if target.is_empty() || target[0] != '/' { fail Bad { status: 400 } }
+    let out: Vec<u8> = []
+    let i: u64 = 1
+    while i < target.len() {
+        let c = target[i]
+        if c == '?' || c == '#' { break }
+        if c == '%' {
+            if i + 2 >= target.len() { fail Bad { status: 400 } }
+            let hi = hex(target[i + 1])
+            let lo = hex(target[i + 2])
+            if hi == 255 || lo == 255 { fail Bad { status: 400 } }
+            out.push(hi << 4 | lo)
+            i += 3
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    out
+}
+
+/// Joins a chunked body. Answers where it ends, or `None` when it is not all there.
+priv fn unchunk(b: [u8], from: u64, max: u64, mut out: Vec<u8>) -> Option<u64> fails { Bad } {
+    let at = from
+    loop {
+        let eol = b.find(at, b.len(), "\r\n")
+        if eol == b.len() {
+            if b.len() - at > 1024 { fail Bad { status: 400 } }
+            return .None
+        }
+        let n: u64 = 0
+        let digits: u64 = 0
+        while at + digits < eol && hex(b[at + digits]) != 255 {
+            n = n * 16 + hex(b[at + digits]).to_u64()
+            digits += 1
+            if digits > 8 { fail Bad { status: 413 } }
+        }
+        if digits == 0 || (at + digits < eol && b[at + digits] != ';' && b[at + digits] != ' ') { fail Bad { status: 400 } }
+        at = eol + 2
+        if n == 0 {
+            loop {
+                let end = b.find(at, b.len(), "\r\n")
+                if end == b.len() {
+                    if b.len() - at > MAX_HEAD { fail Bad { status: 431 } }
+                    return .None
+                }
+                let last = end == at
+                at = end + 2
+                if last { return .Some(at) }
+            }
+        }
+        if out.len() + n > max { fail Bad { status: 413 } }
+        if b.len() < at + n + 2 { return .None }
+        if b[at + n] != '\r' || b[at + n + 1] != '\n' { fail Bad { status: 400 } }
+        out.push_bytes(b[at..at + n])
+        at += n + 2
+    }
+}

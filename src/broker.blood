@@ -422,17 +422,22 @@ priv fn refuse(mut b: Broker, c: u32, v5: bool, code: u8) {
     touch(mut b, c)
 }
 
-priv fn allowed(b: Broker, rx: [u8], q: aorta.mqtt.Connect) -> bool {
-    let .Some(u) = q.user else { return b.anonymous }
-    let given: [u8] = if q.password is .Some(p) { rx[p.from..p.to] } else { rx[0..0] }
+/// Whether a login is good enough. `None` stands for a client that gave no name.
+pub fn Broker.admits(b: Broker, user: Option<[u8]>, password: [u8]) -> bool {
+    let .Some(u) = user else { return b.anonymous }
     let ok = false
     // Every entry is compared, so the time taken does not say which names exist.
     for x in b.users {
-        let name = std.crypto.ct_eq(x.name, rx[u.from..u.to])
-        let word = std.crypto.ct_eq(x.password, given)
+        let name = std.crypto.ct_eq(x.name, u)
+        let word = std.crypto.ct_eq(x.password, password)
         if name && word { ok = true }
     }
     ok || (b.anonymous && b.users.is_empty())
+}
+
+priv fn allowed(b: Broker, rx: [u8], q: aorta.mqtt.Connect) -> bool {
+    let user: Option<[u8]> = if q.user is .Some(u) { .Some(rx[u.from..u.to]) } else { .None }
+    b.admits(user, if q.password is .Some(p) { rx[p.from..p.to] } else { rx[0..0] })
 }
 
 priv fn connect(mut b: Broker, c: u32, rx: [u8], f: aorta.mqtt.Frame, now: u64) fails { aorta.mqtt.Bad } {

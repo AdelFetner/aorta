@@ -1,0 +1,317 @@
+/// Modbus TCP: polls the registers of one device and turns them into a JSON reading.
+///
+/// A pure state machine, like the broker and the uplinks. Requests go out one at a time, since
+/// many devices cannot take more.
+namespace aorta.modbus
+
+@derive(Copy, Eq, Show)
+pub enum Table {
+    Coil
+    Discrete
+    Holding
+    Input
+}
+
+@derive(Copy, Eq, Show)
+pub enum Type {
+    Bool
+    U16
+    I16
+    U32
+    I32
+    U64
+    I64
+    F32
+    F64
+}
+
+/// How many registers a value takes.
+pub fn Type.words(t: Type) -> u64 {
+    match t {
+        .Bool | .U16 | .I16 => 1
+        .U32 | .I32 | .F32 => 2
+        .U64 | .I64 | .F64 => 4
+    }
+}
+
+pub struct Point {
+    pub name: str
+    pub table: Table = .Holding
+    pub address: u16
+    pub kind: Type = .U16
+    pub scale: f64 = 1.0
+    pub offset: f64 = 0.0
+    /// Low word first, as many PLCs store 32-bit values.
+    pub swapped: bool = false
+    /// For a `Bool` in a register: which bit, 0 being the lowest.
+    pub bit: u8 = 0
+}
+
+pub struct Config {
+    pub name: str
+    pub host: str
+    pub port: u16 = 502
+    pub unit: u8 = 1
+    pub every_ms: u64 = 1000
+    pub topic: str
+    pub points: Vec<Point>
+    /// Unwanted registers to read along when that saves a request. Some devices refuse to.
+    pub max_gap: u64 = 0
+    pub timeout_ms: u64 = 2000
+}
+
+/// One request: a run of registers or bits, and the points it covers.
+priv struct Block {
+    table: Table
+    from: u64
+    count: u64
+    points: Vec<u64>
+}
+
+pub struct Device {
+    pub cfg: Config
+    pub state: aorta.uplink.State = .Down
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub sent: u64 = 0
+    pub retry_at: u64 = 0
+    /// A finished reading for the caller to publish and clear.
+    pub ready: bool = false
+    pub body: std.bytes.Bytes
+    pub polls: u64 = 0
+    pub errors: u64 = 0
+    pub error: str = ""
+    priv blocks: Vec<Block>
+    /// The block being read, or the number of blocks between polls.
+    priv at: u64
+    priv asked_ms: u64 = 0
+    priv next_poll: u64 = 0
+    priv id: u16 = 0
+    priv backoff_ms: u64 = 0
+}
+
+pub fn Device.new(move cfg: Config) -> Device {
+    let blocks = plan(cfg.points, cfg.max_gap)
+    let at = blocks.len()
+    Device { cfg: move cfg, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), blocks: move blocks, at }
+}
+
+priv fn is_bits(t: Table) -> bool { t is .Coil | .Discrete }
+
+priv fn code(t: Table) -> u8 {
+    match t { .Coil => 1, .Discrete => 2, .Holding => 3, .Input => 4 }
+}
+
+/// Groups the points into as few requests as the protocol's limits allow.
+priv fn plan(points: [Point], max_gap: u64) -> Vec<Block> {
+    let order: Vec<u64> = [i for i in 0..points.len()]
+    order.sort_by { a, b =>
+        let t = code(points[a].table).cmp(code(points[b].table))
+        if t is .Equal { points[a].address.cmp(points[b].address) } else { t }
+    }
+    let out: Vec<Block> = []
+    for i in order {
+        let from = points[i].address.to_u64()
+        let to = from + (if is_bits(points[i].table) { 1 } else { points[i].kind.words() })
+        let most: u64 = if is_bits(points[i].table) { 2000 } else { 125 }
+        let n = out.len()
+        if n > 0 && out[n - 1].table == points[i].table {
+            let end = out[n - 1].from + out[n - 1].count
+            let new_end = std.num.max<u64>(end, to)
+            if from <= end + max_gap && new_end - out[n - 1].from <= most {
+                out[n - 1].count = new_end - out[n - 1].from
+                out[n - 1].points.push(i)
+                continue
+            }
+        }
+        out.push(Block { table: points[i].table, from, count: to - from, points: [i] })
+    }
+    out
+}
+
+pub fn Device.wants_dial(d: Device, now: u64) -> bool { d.state is .Down && now >= d.retry_at }
+
+pub fn Device.wake_at(d: Device) -> u64 {
+    match d.state {
+        .Down => d.retry_at
+        .Up => if d.at == d.blocks.len() { d.next_poll } else { d.asked_ms + d.cfg.timeout_ms }
+        _ => std.u64.MAX
+    }
+}
+
+pub fn Device.dialing(mut d: Device, now: u64) {
+    d.state = .Dialing
+    d.asked_ms = now
+}
+
+pub fn Device.connected(mut d: Device, now: u64) {
+    d.state = .Up
+    d.rx.clear()
+    d.tx.clear()
+    d.sent = 0
+    d.at = d.blocks.len()
+    d.next_poll = std.num.max<u64>(d.next_poll, now)
+}
+
+pub fn Device.lost(mut d: Device, why: str, now: u64) {
+    d.state = .Down
+    d.error = why.clone()
+    d.errors += 1
+    d.rx.clear()
+    d.tx.clear()
+    d.sent = 0
+    d.at = d.blocks.len()
+    d.backoff_ms = std.num.min<u64>(std.num.max<u64>(d.backoff_ms * 2, 500), 30_000)
+    d.retry_at = now + d.backoff_ms
+}
+
+@derive(Show)
+pub struct Broken {
+    pub why: str
+}
+
+/// Starts a poll when it is due, and gives up on a device that stopped answering.
+pub fn Device.step(mut d: Device, now: u64) fails { Broken } {
+    match d.state {
+        .Dialing => { if now > d.asked_ms + d.cfg.timeout_ms * 2 { fail Broken { why: "no answer to the connection" } } }
+        .Up => {
+            if d.at < d.blocks.len() {
+                if now >= d.asked_ms + d.cfg.timeout_ms { fail Broken { why: "no answer within ${d.cfg.timeout_ms} ms" } }
+            } else if now >= d.next_poll {
+                // On a steady beat, but without a burst of polls after falling behind.
+                d.next_poll += d.cfg.every_ms
+                if d.next_poll <= now { d.next_poll = now + d.cfg.every_ms }
+                d.body.clear()
+                d.at = 0
+                ask(mut d, now)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn ask(mut d: Device, now: u64) {
+    d.id = if d.id == 65535 { 0 } else { d.id + 1 }
+    d.asked_ms = now
+    let k = d.at
+    d.tx.push_u16_be(d.id)
+    d.tx.push_u16_be(0)
+    d.tx.push_u16_be(6)
+    d.tx.push_byte(d.cfg.unit)
+    d.tx.push_byte(code(d.blocks[k].table))
+    d.tx.push_u16_be(d.blocks[k].from.to_u16())
+    d.tx.push_u16_be(d.blocks[k].count.to_u16())
+}
+
+pub fn Device.input(mut d: Device, now: u64) fails { Broken } {
+    while d.rx.len() >= 8 {
+        let n = std.bytes.load_u16_be(d.rx, 4).to_u64()
+        if std.bytes.load_u16_be(d.rx, 2) != 0 || n < 3 || n > 254 { fail Broken { why: "that is not a Modbus device" } }
+        if d.rx.len() < 6 + n { return }
+        let id = std.bytes.load_u16_be(d.rx, 0)
+        // A late answer to a request that was given up on.
+        if d.at == d.blocks.len() || id != d.id { d.rx.consume(6 + n); continue }
+        let got = d.rx.byte(7)
+        let want = code(d.blocks[d.at].table)
+        if got == want | 0x80 {
+            d.errors += 1
+            d.error = "${d.cfg.name} refused ${d.blocks[d.at].count} at ${d.blocks[d.at].from}: ${exception(d.rx.byte(8))}"
+        } else if got == want {
+            let bytes = d.rx.byte(8).to_u64()
+            let count = d.blocks[d.at].count
+            let expect = if is_bits(d.blocks[d.at].table) { (count + 7) / 8 } else { count * 2 }
+            if bytes != expect || n != bytes + 3 { fail Broken { why: "an answer of the wrong length" } }
+            decode(d.cfg, d.blocks[d.at], d.rx.view_range(9, 9 + bytes), mut d.body)
+            d.backoff_ms = 0
+        } else {
+            fail Broken { why: "an answer to another question" }
+        }
+        d.rx.consume(6 + n)
+        d.at += 1
+        if d.at < d.blocks.len() { ask(mut d, now); continue }
+        if !d.body.is_empty() {
+            d.body.push_byte('}')
+            d.polls += 1
+            d.ready = true
+        }
+    }
+}
+
+priv fn exception(c: u8) -> str {
+    match c {
+        1 => "it does not know that function"
+        2 => "there is no such address"
+        3 => "it does not take that value"
+        4 => "it failed"
+        6 => "it is busy"
+        10 | 11 => "the device behind it does not answer"
+        _ => "exception $c"
+    }
+}
+
+/// Appends the block's values to a JSON object that is still open.
+priv fn decode(cfg: Config, b: Block, data: [u8], mut out: std.bytes.Bytes) {
+    for i in b.points {
+        let p = cfg.points[i]
+        let at = p.address.to_u64() - b.from
+        let mark = out.len()
+        out.push_byte(if out.is_empty() { '{' } else { ',' })
+        out.push_byte('"')
+        out.push_str(p.name)
+        out.push_bytes("\":")
+        if is_bits(b.table) {
+            push_bool(data[at / 8] >> (at % 8).to_u8() & 1 == 1, mut out)
+        } else if !push_value(p, data[at * 2..], mut out) {
+            out.truncate(mark)
+        }
+    }
+}
+
+priv fn push_bool(v: bool, mut out: std.bytes.Bytes) { out.push_bytes(if v { "true" } else { "false" }) }
+
+/// Writes one register value, or answers `false` for one JSON has no word for, such as NaN.
+priv fn push_value(p: Point, d: [u8], mut out: std.bytes.Bytes) -> bool {
+    let raw: u64 = 0
+    let n = p.kind.words()
+    for w in 0..n {
+        let from = if p.swapped { n - 1 - w } else { w }
+        raw = raw << 16 | std.bytes.load_u16_be(d, from * 2).to_u64()
+    }
+    let plain = p.scale == 1.0 && p.offset == 0.0
+    match p.kind {
+        .Bool => { push_bool(raw >> p.bit.to_u64() & 1 == 1, mut out); return true }
+        .F32 => {
+            let v = std.f32.from_bits(raw.to_u32())
+            if !v.is_finite() { return false }
+            // The shortest text for the 32-bit value: 21.3, not 21.299999237060547.
+            if plain { out.push_str("$v"); return true }
+            return push_f64(scaled(v.to_f64(), p), mut out)
+        }
+        .F64 => return push_f64(scaled(std.f64.from_bits(raw), p), mut out)
+        .U16 | .U32 | .U64 => {
+            if plain { out.push_u64(raw); return true }
+            push_f64(scaled(raw.to_f64(), p), mut out)
+        }
+        .I16 | .I32 | .I64 => {
+            let v: i64 = match p.kind { .I16 => raw.to_i16().to_i64(), .I32 => raw.to_i32().to_i64(), _ => raw.to_i64() }
+            if plain { out.push_i64(v); return true }
+            push_f64(scaled(v.to_f64(), p), mut out)
+        }
+    }
+}
+
+/// `3 * 0.1` is 0.30000000000000004, while `3 / 10` is 0.3. Scales are nearly always a power of
+/// ten written as a fraction, so divide when the inverse is a whole number.
+priv fn scaled(v: f64, p: Point) -> f64 {
+    let inverse = 1.0 / p.scale
+    let whole = inverse.round()
+    let near = inverse - whole
+    let x = if whole > 1.0 && near < 1.0e-9 && near > -1.0e-9 { v / whole } else { v * p.scale }
+    x + p.offset
+}
+
+priv fn push_f64(v: f64, mut out: std.bytes.Bytes) -> bool {
+    if !v.is_finite() { return false }
+    out.push_str("$v")
+    true
+}

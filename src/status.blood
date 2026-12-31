@@ -1,0 +1,117 @@
+/// What `/health` and `/metrics` say.
+namespace aorta.status
+
+priv fn is_up(s: aorta.uplink.State) -> bool { s is .Up }
+
+/// `degraded` means that something aorta talks to is away. aorta itself is fine, or it would not
+/// be answering.
+pub fn health(w: aorta.server.World) -> str {
+    let all = true
+    let out = std.bytes.Bytes.new()
+    let first = true
+    out.push_bytes(",\"uplinks\":[")
+    for u in w.b.flows.uplinks {
+        // An idle HTTP uplink has no connection and needs none.
+        let up = is_up(u.state) || (u.cfg.proto is .Http && u.error.is_empty())
+        if !up { all = false }
+        item(mut out, mut first, u.cfg.name, up, u.error)
+        out.push_bytes(",\"pending\":")
+        out.push_u64(u.log.pending())
+        out.push_byte('}')
+    }
+    out.push_bytes("],\"modbus\":[")
+    first = true
+    for d in w.devices {
+        if !is_up(d.state) { all = false }
+        item(mut out, mut first, d.cfg.name, is_up(d.state), d.error)
+        out.push_byte('}')
+    }
+    out.push_bytes("]}\n")
+    "{\"status\":\"${if all { "ok" } else { "degraded" }}\"${out.to_str() ?? ""}"
+}
+
+priv fn item(mut out: std.bytes.Bytes, mut first: bool, name: str, up: bool, error: str) {
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_bytes("{\"name\":")
+    aorta.route.push_json_text(name, mut out)
+    out.push_bytes(if up { ",\"up\":true" } else { ",\"up\":false" })
+    if !up && !error.is_empty() {
+        out.push_bytes(",\"error\":")
+        aorta.route.push_json_text(error, mut out)
+    }
+}
+
+priv fn metric(mut out: std.bytes.Bytes, name: str, kind: str, help: str) {
+    out.push_str("# HELP aorta_$name $help\n# TYPE aorta_$name $kind\n")
+}
+
+priv fn plain(mut out: std.bytes.Bytes, name: str, kind: str, help: str, v: u64) {
+    metric(mut out, name, kind, help)
+    out.push_str("aorta_$name $v\n")
+}
+
+/// Prometheus text format. Names of uplinks and devices need no escaping: the configuration only
+/// allows letters, digits, `-` and `_`.
+pub fn metrics(w: aorta.server.World, now: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let s = w.b.stats
+    let f = w.b.flows
+    plain(mut out, "uptime_seconds", "gauge", "Time since the start.", (now - w.started_ms) / 1000)
+    plain(mut out, "connections", "gauge", "Open MQTT connections.", w.b.open_conns())
+    plain(mut out, "sessions", "gauge", "MQTT sessions, connected or not.", w.b.session_count())
+    plain(mut out, "subscriptions", "gauge", "Topic filters in use, routes included.", w.b.subscriptions())
+    plain(mut out, "retained_messages", "gauge", "Retained messages.", w.b.retained_count())
+    plain(mut out, "connects_total", "counter", "Accepted MQTT logins.", s.connects)
+    plain(mut out, "refused_total", "counter", "Refused MQTT logins.", s.refused)
+    plain(mut out, "messages_received_total", "counter", "Messages from devices, over any protocol.", s.received)
+    plain(mut out, "received_bytes_total", "counter", "Size of those messages.", s.received_bytes)
+    plain(mut out, "messages_delivered_total", "counter", "Messages to local subscribers.", s.delivered)
+    plain(mut out, "messages_dropped_total", "counter", "Messages local subscribers were too slow for.", s.dropped)
+    plain(mut out, "bad_packets_total", "counter", "Connections that broke the MQTT protocol.", s.bad_packets)
+    plain(mut out, "readings_total", "counter", "Readings queued for uplinks.", f.readings)
+    plain(mut out, "unreadable_total", "counter", "Payloads a route could not understand.", f.unreadable)
+    plain(mut out, "http_requests_total", "counter", "HTTP requests.", w.http.requests)
+    plain(mut out, "coap_messages_total", "counter", "CoAP datagrams.", w.coap_messages)
+
+    let gauges: [(str, str, str); 9] = [
+        ("uplink_up", "gauge", "Whether the uplink is connected.")
+        ("uplink_pending", "gauge", "Readings the cloud has not confirmed.")
+        ("uplink_delivered_total", "counter", "Readings the cloud confirmed.")
+        ("uplink_rejected_total", "counter", "Readings the cloud refused for good.")
+        ("uplink_dropped_total", "counter", "Readings dropped because the queue was full or damaged.")
+        ("uplink_messages_total", "counter", "Messages or requests sent.")
+        ("uplink_connects_total", "counter", "Connections made.")
+        ("uplink_disk_errors", "gauge", "Failed disk writes in a row.")
+        ("uplink_pending_bytes", "gauge", "Size of the unconfirmed readings.")
+    ]
+    if f.uplinks.len() > 0 {
+        for k in 0..gauges.len() {
+            let (name, kind, help) = gauges[k]
+            metric(mut out, name, kind, help)
+            for u in f.uplinks {
+                let v = match k {
+                    0 => if is_up(u.state) { 1 } else { 0 }
+                    1 => u.log.pending()
+                    2 => u.delivered
+                    3 => u.rejected
+                    4 => u.log.dropped
+                    5 => u.messages
+                    6 => u.connects
+                    7 => u.log.disk_errors
+                    _ => u.log.pending_bytes()
+                }
+                out.push_str("aorta_$name{uplink=\"${u.cfg.name}\"} $v\n")
+            }
+        }
+    }
+    if w.devices.len() > 0 {
+        metric(mut out, "modbus_up", "gauge", "Whether the device is connected.")
+        for d in w.devices { out.push_str("aorta_modbus_up{device=\"${d.cfg.name}\"} ${if is_up(d.state) { "1" } else { "0" }}\n") }
+        metric(mut out, "modbus_polls_total", "counter", "Finished polls.")
+        for d in w.devices { out.push_str("aorta_modbus_polls_total{device=\"${d.cfg.name}\"} ${d.polls}\n") }
+        metric(mut out, "modbus_errors_total", "counter", "Refused requests and lost connections.")
+        for d in w.devices { out.push_str("aorta_modbus_errors_total{device=\"${d.cfg.name}\"} ${d.errors}\n") }
+    }
+    out.to_str() ?? ""
+}

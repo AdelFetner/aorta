@@ -1,0 +1,53 @@
+namespace aorta.coap
+
+test "a POST becomes a publish and a piggybacked acknowledgement" {
+    // CON POST, id 0x1234, token "tk", Uri-Path "plant", Uri-Path "t", Content-Format 50, payload 21
+    let d: Vec<u8> = b"\x42\x02\x12\x34tk\xb5plant\x01t\x11\x32\xff21"
+    let a = answer(d, "coap/")
+    let .Publish { topic, payload, reply, id } = a else { assert false; return }
+    assert topic.view_of().eq("coap/plant/t") && d.view_of()[payload.from..payload.to].eq("21") && id == 0x1234
+    assert reply == b"\x62\x44\x12\x34tk"
+}
+
+test "a non-confirmable message gets a non-confirmable answer" {
+    let a = answer(b"\x50\x03\x00\x01\xb1t\xff1", "")
+    let .Publish { reply, .. } = a else { assert false; return }
+    assert reply == b"\x50\x44\x00\x01"
+}
+
+test "pings, refusals and noise" {
+    let cases: [([u8; 8], u64, u8); 6] = [
+        (b"\x40\x00\x00\x07\x00\x00\x00\x00", 4, 0x00) // ping
+        (b"\x40\x01\x00\x07\xb1t\x00\x00", 6, NOT_ALLOWED) // GET
+        (b"\x40\x02\x00\x07\xff1\x00\x00", 6, BAD_REQUEST) // no path
+        (b"\x40\x02\x00\x07\xb1t\xd1\x03", 8, BAD_REQUEST) // option cut short
+        (b"\x40\x02\x00\x07\xb1#\xff1", 8, BAD_REQUEST) // wildcard
+        (b"\x40\x02\x00\x07\xb1t\xff\x00", 7, BAD_REQUEST) // marker without payload
+    ]
+    for (d, n, code) in cases {
+        let .Reply(r) = answer(d[0..n], "") else { assert false; return }
+        assert r[1] == code
+    }
+    // Block1 is option 27: 11 + 16.
+    let .Reply(r) = answer(b"\x40\x02\x00\x07\xb1t\xd1\x03\x08", "") else { assert false; return }
+    assert r[1] == BAD_OPTION
+    assert answer(b"\x60\x44\x00\x07", "") is .Ignore
+    assert answer(b"GET /", "") is .Ignore
+}
+
+test "a repeated message counts once" {
+    let r = Recent.new(std.crypto.SipKey.from_bytes(b"0123456789abcdef"))
+    assert !r.seen("a:1", 7, 0) && r.seen("a:1", 7, 1000)
+    assert !r.seen("a:2", 7, 1000) && !r.seen("a:1", 8, 1000)
+    assert !r.seen("a:1", 7, 300_000)
+    for i in 0..5000 { let _ = r.seen("b", i.to_u16(), 0) }
+    assert r.keys.len() == 4096 && r.ring.len() == 4096
+}
+
+test "random datagrams never trap" (seed: u64, mut t: std.Tape) {
+    let d: Vec<u8> = [0x40 | t.pick(64).to_u8(), t.pick(5).to_u8(), 0, 1]
+    for _ in 0..t.pick(30) { d.push(if t.pick(3) == 0 { 0xb1 } else { t.pick(256).to_u8() }) }
+    if answer(d, "p/") is .Publish { topic, payload, .. } {
+        assert aorta.mqtt.valid_topic(topic) && payload.to == d.len()
+    }
+}

@@ -18,6 +18,11 @@ pub struct Settings {
     pub fsync: bool = false
     pub uplinks: Vec<aorta.uplink.Config> = []
     pub routes: Vec<Rule> = []
+    pub http: Option<std.sys.SocketAddr> = .None
+    pub coap: Option<std.sys.SocketAddr> = .None
+    pub http_prefix: str = ""
+    pub coap_prefix: str = ""
+    pub modbus: Vec<aorta.modbus.Config> = []
 }
 
 /// A route and the topics it listens to.
@@ -135,7 +140,7 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
         .Err(e) => return bad("line ${e.line}, column ${e.col}: ${e.msg}")?
     }
     let whole = Section { name: "the file", table: doc.clone() }
-    whole.known(["mqtt", "user", "spool", "uplink", "route"])?
+    whole.known(["mqtt", "http", "coap", "user", "modbus", "spool", "uplink", "route"])?
 
     let cfg = Settings { limits: aorta.broker.Limits {} }
     let m = one(doc, "mqtt")?
@@ -156,6 +161,23 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
         bad<()>("[mqtt]: anonymous is false and there is no [[user]], so nobody could connect")?
     }
 
+    let h = one(doc, "http")?
+    h.known(["listen", "prefix"])?
+    cfg.http = address(h, "listen", "")?
+    cfg.http_prefix = prefix(h)?
+    let c = one(doc, "coap")?
+    c.known(["listen", "prefix"])?
+    cfg.coap = address(c, "listen", "")?
+    cfg.coap_prefix = prefix(c)?
+    if cfg.coap is .Some(_) && !cfg.anonymous {
+        bad<()>("[coap]: CoAP has no logins here, so it needs anonymous = true in [mqtt]")?
+    }
+    for s in many(doc, "modbus")? {
+        let m = modbus(s)?
+        for other in cfg.modbus { if other.name == m.name { bad<()>("two Modbus devices are called \"${m.name}\"")? } }
+        cfg.modbus.push(move m)
+    }
+
     let sp = one(doc, "spool")?
     sp.known(["dir", "max_mb", "fsync"])?
     cfg.spool_dir = sp.text("dir", "")?
@@ -174,11 +196,7 @@ pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { BadConfig } {
 
 priv fn uplink(s: Section) -> aorta.uplink.Config needs { std.sys.Env } fails { BadConfig } {
     s.known(["name", "url", "format", "batch", "qos", "window", "client_id", "user", "password", "mqtt_version", "keep_alive", "headers", "commands", "timeout"])?
-    let name = s.required("name")?
-    for c in std.bytes.of_str(name) {
-        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
-        if !fine { bad<()>("${s.name}: name may only have letters, digits, - and _, because it also names a directory")? }
-    }
+    let name = label(s)?
     let u = aorta.uplink.Config { name: name.clone(), client_id: "aorta-$name" }
     let url = s.required("url")?
     let at = url.find("://") ?? url.len()
@@ -299,4 +317,82 @@ priv fn first_wildcard(filter: str) -> str {
         n += 1
     }
     "{topic}"
+}
+
+/// A name that is safe in a file name, a topic and a metric.
+priv fn label(s: Section) -> str needs { std.sys.Env } fails { BadConfig } {
+    let name = s.required("name")?
+    for c in std.bytes.of_str(name) {
+        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !fine { bad<()>("${s.name}: name may only have letters, digits, - and _")? }
+    }
+    name
+}
+
+priv fn prefix(s: Section) -> str needs { std.sys.Env } fails { BadConfig } {
+    let p = s.text("prefix", "")?
+    if !p.is_empty() && !aorta.mqtt.valid_topic(p) { bad<()>("${s.name}: prefix cannot have + or #")? }
+    p
+}
+
+priv fn Section.real(s: Section, key: str, or: f64) -> f64 fails { BadConfig } {
+    if !s.has(key) { return or }
+    if s.table.get_float(key) is .Some(v) && v.is_finite() { return v }
+    if s.table.get_int(key) is .Some(n) { return n.to_f64() }
+    bad("${s.name}: $key must be a number")?
+}
+
+priv fn modbus(s: Section) -> aorta.modbus.Config needs { std.sys.Env } fails { BadConfig } {
+    s.known(["name", "address", "unit", "every_ms", "timeout_ms", "topic", "max_gap", "read"])?
+    let name = label(s)?
+    let address = s.required("address")?
+    let colon = address.find(":") ?? address.len()
+    let port = if colon < address.len() { std.num.parse_u64(address[colon + 1..]) ?? 0 } else { 502 }
+    if port == 0 || port > 65535 || colon == 0 { bad<()>("${s.name}: address must be a host and maybe a port, such as \"192.168.1.10:502\"")? }
+    let topic = s.text("topic", "modbus/$name")?
+    if !aorta.mqtt.valid_topic(topic) { bad<()>("${s.name}: topic is not a valid topic")? }
+    let m = aorta.modbus.Config {
+        name: move name, host: address[..colon].clone(), port: port.to_u16(), topic: move topic
+        unit: s.number("unit", 1, 0, 255)?.to_u8(), every_ms: s.number("every_ms", 1000, 10, 86_400_000)?
+        timeout_ms: s.number("timeout_ms", 2000, 50, 60_000)?, max_gap: s.number("max_gap", 0, 0, 100)?, points: []
+    }
+    for r in many(s.table, "read")? {
+        r.known(["name", "table", "address", "type", "scale", "offset", "word_order", "bit"])?
+        let p = aorta.modbus.Point { name: r.required("name")?, address: r.number("address", 0, 0, 65_535)?.to_u16() }
+        plain(r, "name", p.name)?
+        if !r.has("address") { bad<()>("${r.name} of ${m.name}: address is missing")? }
+        p.table = match r.text("table", "holding")? {
+            "holding" => .Holding
+            "input" => .Input
+            "coil" => .Coil
+            "discrete" => .Discrete
+            _ => bad("${r.name} of ${m.name}: table must be holding, input, coil or discrete")?
+        }
+        p.kind = match r.text("type", if p.table is .Coil | .Discrete { "bool" } else { "u16" })? {
+            "bool" => .Bool
+            "u16" => .U16
+            "i16" => .I16
+            "u32" => .U32
+            "i32" => .I32
+            "u64" => .U64
+            "i64" => .I64
+            "f32" => .F32
+            "f64" => .F64
+            _ => bad("${r.name} of ${m.name}: type must be bool, u16, i16, u32, i32, u64, i64, f32 or f64")?
+        }
+        if p.table is .Coil | .Discrete && !(p.kind is .Bool) { bad<()>("${r.name} of ${m.name}: coils and discrete inputs are bool")? }
+        p.scale = r.real("scale", 1.0)?
+        p.offset = r.real("offset", 0.0)?
+        if p.scale == 0.0 { bad<()>("${r.name} of ${m.name}: scale cannot be 0")? }
+        p.swapped = match r.text("word_order", "big")? {
+            "big" => false
+            "little" => true
+            _ => bad("${r.name} of ${m.name}: word_order must be big or little")?
+        }
+        p.bit = r.number("bit", 0, 0, 15)?.to_u8()
+        if p.address.to_u64() + p.kind.words() > 65_536 { bad<()>("${r.name} of ${m.name}: address is past the end")? }
+        m.points.push(move p)
+    }
+    if m.points.is_empty() { bad<()>("${s.name}: there is nothing to read; add [[modbus.read]]")? }
+    m
 }

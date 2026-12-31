@@ -1,0 +1,72 @@
+namespace aorta.http
+
+/// Feeds `text` and answers the replies. Every request is echoed as `path=body`.
+priv fn talk(mut s: Server, c: u32, text: [u8]) -> str {
+    s.conns[c.to_u64()].rx.push_bytes(text)
+    s.input(c, 0) { r => Reply { status: 200, body: "${std.bytes.to_str(r.path) ?? "?"}=${std.bytes.to_str(r.body) ?? "?"}" } }
+    let out = s.conns[c.to_u64()].tx.to_str() ?? "?"
+    s.conns[c.to_u64()].tx.clear()
+    out
+}
+
+priv fn ok(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+
+test "requests in one packet, split anywhere, chunked or not" {
+    let text = "POST /a/b%20c?x=1 HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\n21PUT /t HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n1;e\r\nd\r\n0\r\n\r\n"
+    let raw = std.bytes.of_str(text)
+    for cut in 0..raw.len() {
+        let s = Server.new(100)
+        let c = s.open(0)
+        let first = talk(mut s, c, raw.view_of()[0..cut])
+        let second = talk(mut s, c, raw.view_of()[cut..])
+        assert "$first$second" == "${ok("a/b c=21")}${ok("t=abcd")}"
+        assert !s.conns[c.to_u64()].closing
+    }
+}
+
+test "what is refused, and that the connection ends there" {
+    let cases: [(str, str); 12] = [
+        ("GARBAGE\r\n\r\n", "400")
+        ("GET / HTTP/2.0\r\n\r\n", "505")
+        ("GET x HTTP/1.1\r\n\r\n", "400")
+        ("GET /%zz HTTP/1.1\r\n\r\n", "400")
+        ("POST /t HTTP/1.1\r\n\r\n", "411")
+        ("POST /t HTTP/1.1\r\nContent-Length: 101\r\n\r\n", "413")
+        ("POST /t HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", "400")
+        ("POST /t HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", "400")
+        ("POST /t HTTP/1.1\r\nContent-Length : 1\r\n\r\n", "400")
+        ("POST /t HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", "501")
+        ("POST /t HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n", "400")
+        ("POST /t HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n65\r\n", "413")
+    ]
+    for (text, status) in cases {
+        let s = Server.new(100)
+        let c = s.open(0)
+        assert talk(mut s, c, text).starts_with("HTTP/1.1 $status ")
+        assert s.conns[c.to_u64()].closing
+    }
+}
+
+test "a client that waits for 100 Continue hears it once" {
+    let s = Server.new(100)
+    let c = s.open(0)
+    assert talk(mut s, c, "POST /t HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n") == "HTTP/1.1 100 Continue\r\n\r\n"
+    assert talk(mut s, c, "o") == ""
+    assert talk(mut s, c, "k") == ok("t=ok")
+}
+
+test "old clients and closers get their connection closed" {
+    for text in ["GET /x HTTP/1.0\r\n\r\n", "GET /x HTTP/1.1\r\nConnection: Close\r\n\r\n"] {
+        let s = Server.new(100)
+        let c = s.open(0)
+        assert talk(mut s, c, text).contains("Connection: close") && s.conns[c.to_u64()].closing
+    }
+}
+
+test "random requests never trap" (seed: u64, mut t: std.Tape) {
+    let parts: [str; 14] = ["GET ", "POST ", "/", "%4", " HTTP/1.1", "\r\n", "\r\n\r\n", "Content-Length: 3", "Transfer-Encoding: chunked", "3\r\n", "0\r\n", "abc", ":", " "]
+    let s = Server.new(50)
+    let c = s.open(0)
+    for _ in 0..12 { if !s.conns[c.to_u64()].closing { let _ = talk(mut s, c, parts[t.pick(14)]) } }
+    assert s.conns[c.to_u64()].live
+}
