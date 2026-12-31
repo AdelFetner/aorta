@@ -367,6 +367,9 @@ priv const OAEP: [str; 3] = [POLICY_SHA256, "http://opcfoundation.org/UA/Securit
 pub const URI: str = "urn:aorta:gateway"
 priv const CHANNEL_MS: u32 = 3_600_000
 priv const MAX_MESSAGE: u64 = 16_777_216
+priv const MISSING: str = "cannot watch "
+/// How long to wait before asking again for nodes that the server did not have.
+priv const AGAIN_MS: u64 = 10_000
 /// Publish requests kept waiting at the server, so that it can always answer.
 priv const WAITING: u64 = 2
 /// Nodes in one request.
@@ -436,8 +439,13 @@ pub struct Client {
     priv inner: u64 = 0
     /// The number of the last message from the server.
     priv heard_number: Option<u32> = .None
-    /// How many nodes the server watches already.
-    priv items: u64 = 0
+    /// Which nodes are still to be asked for, which the request under way asks for, and which the
+    /// server does not have.
+    priv todo: Vec<u64> = []
+    priv asking: Vec<u64> = []
+    priv missing: Vec<u64> = []
+    /// When to ask for the missing ones again.
+    priv again_at: u64 = 0
     priv watched: u64 = 0
 }
 
@@ -489,7 +497,9 @@ pub fn Client.connected(mut c: Client, now: u64) {
     c.acks.clear()
     c.tokens.clear()
     c.heard_number = .None
-    c.items = 0
+    c.todo = [i for i in 0..c.cfg.nodes.len()]
+    c.asking.clear()
+    c.missing.clear()
     c.renew_at = std.u64.MAX
     // HEL: protocol version 0, buffer sizes, no limits on what we take, and the address.
     c.tx.push_bytes("HELF")
@@ -537,6 +547,11 @@ pub fn Client.step(mut c: Client, now: u64, wall_ms: u64) needs { aorta.uacrypt.
             if now >= c.renew_at {
                 c.renew_at = std.u64.MAX
                 open_channel(mut c, 1) catch { aorta.uacrypt.Bad {} => fail aorta.modbus.Broken { why: "cannot renew the secure channel" } }
+            }
+            // A machine may have loaded its program since.
+            if !c.missing.is_empty() && c.asking.is_empty() && now >= c.again_at {
+                c.todo = std.mem.take(mut c.missing)
+                create_items(mut c) catch { aorta.uacrypt.Bad {} => fail aorta.modbus.Broken { why: "cannot ask for the missing nodes" } }
             }
         }
         _ => { if now >= c.since_ms + c.cfg.timeout_ms { fail aorta.modbus.Broken { why: move late } } }
@@ -768,9 +783,11 @@ priv fn create_items(mut c: Client) needs { aorta.uacrypt.Native } fails { aorta
     c.tx.push_u32_le(c.subscription)
     c.tx.push_u32_le(2)
     // In small portions: servers limit both the size of a message and the nodes in it.
-    let to = std.num.min<u64>(c.items + ITEMS, c.cfg.nodes.len())
-    c.tx.push_u32_le((to - c.items).to_u32())
-    for i in c.items..to {
+    let n = std.num.min<u64>(ITEMS, c.todo.len())
+    c.asking = c.todo.view_of()[..n].to_vec()
+    c.todo = c.todo.view_of()[n..].to_vec()
+    c.tx.push_u32_le(n.to_u32())
+    for i in c.asking {
         put_node(mut c.tx, c.cfg.nodes[i].id)
         c.tx.push_u32_le(13) // its value
         put_null(mut c.tx)
@@ -968,27 +985,29 @@ priv fn message(mut c: Client, b: [u8], request: u32, now: u64) needs { aorta.ua
             if !(every >= 0.0 && every < 1.0e9) { fail Bad {} }
             c.keep_alive_ms = std.num.min<u64>((every * quiet.to_f64()).to_u64(), 3_600_000) + c.cfg.timeout_ms
             c.phase = .Items
+            c.error = ""
+            c.watched = 0
             create_items(mut c)?
         }
         754 => { // the nodes are watched
-            if !(c.phase is .Items) { fail Bad {} }
-            let to = std.num.min<u64>(c.items + ITEMS, c.cfg.nodes.len())
-            if count_at(b, mut r)? != to - c.items { fail Bad {} }
-            if c.items == 0 {
-                c.error = ""
-                c.watched = 0
-            }
-            for i in c.items..to {
+            let again = c.phase is .Running
+            if !(again || c.phase is .Items) || c.asking.is_empty() { fail Bad {} }
+            let asked = std.mem.take(mut c.asking)
+            if count_at(b, mut r)? != asked.len() { fail Bad {} }
+            for i in asked {
                 let result = u32_at(b, mut r)?
                 let _ = skip(mut r, 16)?
                 skip_extension(b, mut r)?
                 if is_bad(result) {
-                    c.errors += 1
-                    c.error = "cannot watch ${c.cfg.nodes[i].name}: ${meaning(result)}"
+                    if !again { c.errors += 1 }
+                    c.error = "$MISSING${c.cfg.nodes[i].name}: ${meaning(result)}"
+                    c.missing.push(i)
                 } else { c.watched += 1 }
             }
-            c.items = to
-            if to < c.cfg.nodes.len() { return create_items(mut c)? }
+            if !c.todo.is_empty() { return create_items(mut c)? }
+            if c.missing.is_empty() && c.error.starts_with(MISSING) { c.error = "" }
+            c.again_at = c.now_ms + AGAIN_MS
+            if again { return }
             if c.watched == 0 { fail aorta.modbus.Broken { why: c.error.clone() } }
             c.phase = .Running
             c.state = .Up
