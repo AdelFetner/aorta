@@ -252,3 +252,20 @@ test "a write that failed halfway does not cost the segment after it" {
         assert got.len() == kept && got[got.len() - 1] == 13 && got[0] == 0
     }
 }
+
+test "a restart reads long segments and readings longer than a piece" {
+    provide { std.sys.MemFs } {
+        let o = disk(1_000_000_000, 1000)
+        let l = Log.open(o.clone())?
+        let long: Vec<u8> = Vec.filled(3_000_000, 7)
+        for i in 0..30 { l.append(1, "t", "d", if i == 11 { long.view_of() } else { long.view_of()[..100_000 + i] }); l.sync() }
+        let again = Log.open(o.clone())?
+        assert again.pending() == 30
+        let at = again.next
+        for i in 0..30 {
+            let .Some(r) = again.read(at) else { assert false; return }
+            assert again.body(r).len() == (if i == 11 { 3_000_000 } else { 100_000 + i })
+            at = r.to
+        }
+    }
+}

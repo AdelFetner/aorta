@@ -515,12 +515,13 @@ priv fn seat(mut seats: Vec<aorta.wire.Key>, c: u32, key: aorta.wire.Key) {
 }
 
 priv fn read_mqtt(d: Desk, mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key, c: u32, now: u64) needs { Io } {
+    w.b.lend(c)
     match net.receive(key, mut w.b.conns[c.to_u64()].rx) {
         .Done => {
             w.b.input(c, now)
             pace(d, mut net, w, c)
         }
-        .Wait => ()
+        .Wait => w.b.idle(c)
         .Gone(_) => drop_mqtt(d, mut net, mut w, c, now)
     }
 }

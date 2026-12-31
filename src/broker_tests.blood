@@ -718,3 +718,26 @@ test "a shared message without a promise goes to someone who is there" {
     for _ in 0..4 { pub_as(mut r, p, "t", "x", 0, false, 0); pub_as(mut r, p, "t", "y", 1, false, 1) }
     assert r.b.stats.delivered == before + 8
 }
+
+test "a quiet connection holds no buffer, and half a packet survives" {
+    let r = rig()
+    let a = join(mut r, "a")
+    let _ = sub(mut r, a, "t", 0)
+    let p = std.bytes.Bytes.new()
+    aorta.mqtt.push_publish(mut p, "t", "hello", aorta.mqtt.Meta {}, "", false)
+    let i = a.to_u64()
+    r.b.lend(a)
+    r.b.conns[i].rx.push_bytes(p.view_range(0, 4))
+    r.b.input(a, r.now)
+    assert r.b.conns[i].rx.len() == 4
+    // Someone else reads into the shared buffer in between.
+    let b = join(mut r, "b")
+    r.b.lend(b)
+    r.b.conns[b.to_u64()].rx.push_bytes(b"\xc0\x00")
+    r.b.input(b, r.now)
+    assert r.b.conns[b.to_u64()].rx.cap() == 0
+    r.b.lend(a)
+    r.b.conns[i].rx.push_bytes(p.view_range(4, p.len()))
+    r.b.input(a, r.now)
+    assert publishes(heard(mut r, a))? == 1 && r.b.conns[i].rx.cap() == 0
+}
