@@ -14,10 +14,30 @@ pub struct Flows {
     /// Readings that were not sent because they said nothing new.
     pub unchanged: u64 = 0
     priv scratch: aorta.route.Reading
+    pub sparkplug: aorta.sparkplug.Nodes
+    /// The message being published, if it was Sparkplug: as JSON, and when it was taken.
+    priv plain: std.bytes.Bytes
+    priv plain_ts: Option<u64> = .None
 }
 
-pub fn Flows.new(move routes: Vec<aorta.route.Route>, move uplinks: Vec<aorta.uplink.Uplink>) -> Flows {
-    Flows { routes: move routes, uplinks: move uplinks, scratch: aorta.route.Reading.new() }
+/// Reads a Sparkplug message before the routes see it, and before anyone asks: names are only sent
+/// once. Answers whether it was one.
+pub fn Flows.translate(mut f: Flows, topic: [u8], payload: [u8]) -> bool {
+    f.plain_ts = .None
+    if !aorta.sparkplug.is_topic(topic) { return false }
+    f.plain.clear()
+    match (try f.sparkplug.read(topic, payload, f.wall_ms, mut f.plain)) {
+        .Ok(ts) => { f.plain_ts = ts }
+        .Err(_) => { f.unreadable += 1 }
+    }
+    true
+}
+
+/// What [[Flows.translate]] made of the last message, or nothing.
+pub fn Flows.translation(f: Flows) -> [u8] from { f } { if f.plain_ts is .Some(_) { f.plain } else { f.plain.view_range(0, 0) } }
+
+pub fn Flows.new(key: std.crypto.SipKey, move uplinks: Vec<aorta.uplink.Uplink>) -> Flows {
+    Flows { routes: [], uplinks: move uplinks, scratch: aorta.route.Reading.new(), sparkplug: aorta.sparkplug.Nodes.new(key), plain: std.bytes.Bytes.new() }
 }
 
 /// Replaces every route. What the filters knew starts over.
@@ -26,11 +46,23 @@ pub fn Flows.set_routes(mut f: Flows, move routes: Vec<aorta.route.Route>, key: 
     f.routes = move routes
 }
 
-/// Runs a message through one route and queues what comes out.
-pub fn Flows.offer(mut f: Flows, route: u32, topic: [u8], payload: [u8]) {
+/// Runs a message through one route and queues what comes out. `translated` says that it went
+/// through [[Flows.translate]].
+pub fn Flows.offer(mut f: Flows, route: u32, topic: [u8], payload: [u8], translated: bool) {
     let i = route.to_u64()
     let u = f.routes[i].uplink.to_u64()
-    match (try queue(f.routes[i], f.uplinks[u].cfg.proto is .Mqtt, mut f.filters[i], mut f.uplinks[u].log, topic, payload, f.wall_ms, mut f.scratch)) {
+    if translated && !(f.routes[i].format is .Raw) {
+        let .Some(ts) = f.plain_ts else { return }
+        let plain = std.mem.take(mut f.plain)
+        run(mut f, i, u, topic, plain, ts)
+        f.plain = move plain
+        return
+    }
+    run(mut f, i, u, topic, payload, f.wall_ms)
+}
+
+priv fn run(mut f: Flows, i: u64, u: u64, topic: [u8], payload: [u8], ts: u64) {
+    match (try queue(f.routes[i], f.uplinks[u].cfg.proto is .Mqtt, mut f.filters[i], mut f.uplinks[u].log, topic, payload, ts, mut f.scratch)) {
         .Ok((sent, kept, bad)) => {
             f.readings += sent
             f.unchanged += kept

@@ -1,0 +1,233 @@
+/// Sparkplug B, the format many industrial devices speak over MQTT: turns its binary payloads into
+/// JSON, so that routes treat them like any other reading.
+///
+/// Devices give each value a name once, in a "birth" message, and may use a number from then on. The
+/// names are remembered here. When one is missing, because the birth came before aorta did, the
+/// device is asked to repeat it.
+namespace aorta.sparkplug
+
+priv const PREFIX: str = "spBv1.0/"
+
+priv struct Known { name: str, kind: u32 }
+
+priv struct Node {
+    names: std.SecureMap<u64, Known>
+    /// When it was last asked for its names.
+    asked_ms: u64 = 0
+}
+
+pub struct Nodes {
+    priv key: std.crypto.SipKey
+    priv nodes: std.SecureMap<Vec<u8>, Node>
+    /// Roughly what the names take.
+    priv bytes: u64 = 0
+    /// Nodes to ask for a birth message, as topics to publish on.
+    pub wanted: Vec<Vec<u8>> = []
+}
+
+/// What all nodes together may have remembered. Past that it starts over, and asks again.
+priv const MAX_BYTES: u64 = 67_108_864
+/// How long to leave a node alone after asking.
+priv const PATIENCE_MS: u64 = 30_000
+
+pub fn Nodes.new(key: std.crypto.SipKey) -> Nodes { Nodes { key, nodes: std.SecureMap.with_key<Vec<u8>, Node>(key) } }
+
+@derive(Copy, Eq, Show)
+pub struct Bad {}
+
+pub fn is_topic(topic: [u8]) -> bool { topic.starts_with(PREFIX) }
+
+/// One field of a protobuf message.
+@derive(Copy)
+priv struct Field {
+    number: u64
+    /// The value of a number, whatever its size.
+    bits: u64
+    /// Where the bytes of anything longer are.
+    from: u64
+    to: u64
+}
+
+priv fn varint(b: [u8], mut at: u64) -> u64 fails { Bad } {
+    let v: u64 = 0
+    for k in 0..10 {
+        if at >= b.len() { fail Bad {} }
+        let c = b[at].to_u64()
+        at += 1
+        if k < 9 { v = v | ((c & 0x7f) << (7 * k)) } else { v = v | (c << 63) }
+        if c & 0x80 == 0 { return v }
+    }
+    fail Bad {}
+}
+
+/// Reads the field at `at` and moves past it. `None` at the end.
+priv fn next(b: [u8], mut at: u64) -> Option<Field> fails { Bad } {
+    if at >= b.len() { return .None }
+    let head = varint(b, mut at)?
+    let f = Field { number: head >> 3, bits: 0, from: at, to: at }
+    match head & 7 {
+        0 => { f.bits = varint(b, mut at)? }
+        1 => {
+            if b.len() - at < 8 { fail Bad {} }
+            f.bits = std.bytes.load_u64_le(b, at)
+            at += 8
+        }
+        2 => {
+            let n = varint(b, mut at)?
+            if n > b.len() - at { fail Bad {} }
+            f.from = at
+            at += n
+            f.to = at
+        }
+        5 => {
+            if b.len() - at < 4 { fail Bad {} }
+            f.bits = std.bytes.load_u32_le(b, at).to_u64()
+            at += 4
+        }
+        _ => fail Bad {}
+    }
+    .Some(f)
+}
+
+priv struct Metric {
+    name: Option<str> = .None
+    alias: Option<u64> = .None
+    kind: u32 = 0
+    null: bool = false
+    /// The field its value came in, or 0.
+    value: Field = Field { number: 0, bits: 0, from: 0, to: 0 }
+}
+
+priv fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+priv fn metric(b: [u8]) -> Metric fails { Bad } {
+    let m = Metric {}
+    let at: u64 = 0
+    while next(b, mut at)? is .Some(f) {
+        match f.number {
+            1 => { m.name = .Some(text(b[f.from..f.to])) }
+            2 => { m.alias = .Some(f.bits) }
+            4 => { m.kind = f.bits.to_u32() }
+            7 => { m.null = f.bits != 0 }
+            10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 => { m.value = f }
+            _ => ()
+        }
+    }
+    m
+}
+
+/// Writes a value as JSON. Tables, templates and files become null.
+priv fn push_value(b: [u8], m: Metric, kind: u32, mut out: std.bytes.Bytes) {
+    let v = m.value.bits
+    if m.null { out.push_bytes("null"); return }
+    match m.value.number {
+        // Small negative numbers come as 32 bits, and only the type says so.
+        10 => match kind {
+            1 => out.push_i64(v.to_u8().to_i8().to_i64())
+            2 => out.push_i64(v.to_u16().to_i16().to_i64())
+            3 => out.push_i64(v.to_u32().to_i32().to_i64())
+            _ => out.push_u64(v)
+        }
+        11 => { if kind == 4 { out.push_i64(v.to_i64()) } else { out.push_u64(v) } }
+        12 => {
+            let x = std.f32.from_bits(v.to_u32())
+            if x.is_finite() { out.push_str("$x") } else { out.push_bytes("null") }
+        }
+        13 => {
+            let x = std.f64.from_bits(v)
+            if x.is_finite() { out.push_str("$x") } else { out.push_bytes("null") }
+        }
+        14 => out.push_bytes(if v != 0 { "true" } else { "false" })
+        15 => aorta.route.push_json_text(std.bytes.of_str(text(b[m.value.from..m.value.to])), mut out)
+        _ => out.push_bytes("null")
+    }
+}
+
+/// Reads one message. A reading goes to `out` as a JSON object, and the time it was taken comes back.
+/// `None` means that there is nothing in it to pass on.
+pub fn Nodes.read(mut n: Nodes, topic: [u8], payload: [u8], now_ms: u64, mut out: std.bytes.Bytes) -> Option<u64> fails { Bad } {
+    let kind = aorta.route.level(topic, 3)
+    let birth = kind.eq("NBIRTH") || kind.eq("DBIRTH")
+    if !birth && !kind.eq("NDATA") && !kind.eq("DDATA") { return .None }
+    let group = aorta.route.level(topic, 2)
+    let name = aorta.route.level(topic, 4)
+    let id = group.to_vec()
+    id.push('/')
+    id.push_bytes(name)
+    if n.bytes > MAX_BYTES {
+        n.nodes.clear()
+        n.bytes = 0
+    }
+    if n.nodes.index_of_slice_opt(id) is .None {
+        n.bytes += id.len() + 256
+        n.nodes.insert(id.clone(), Node { names: std.SecureMap.with_key<u64, Known>(n.key) })
+    }
+    let slot = n.nodes.index_of_slice_opt(id) ?? return .None
+    // A node that is born again starts from nothing, and so do its devices.
+    if kind.eq("NBIRTH") { n.nodes.with_value_mut(slot) { mut x => x.names.clear() } }
+
+    let ts = now_ms
+    let missing = false
+    let at: u64 = 0
+    let learned: u64 = 0
+    while next(payload, mut at)? is .Some(f) {
+        if f.number == 1 && f.bits > 0 { ts = f.bits }
+        if f.number != 2 { continue }
+        let b = payload[f.from..f.to]
+        let m = metric(b)?
+        let known: Option<Known> = if m.alias is .Some(a) { n.nodes.values_view()[slot].names.get_cloned(a) } else { .None }
+        let kind = m.kind
+        let label = ""
+        if m.name is .Some(x) { label = x.clone() }
+        if known is .Some(k) {
+            if label.is_empty() { label = k.name.clone() }
+            if kind == 0 { kind = k.kind }
+        }
+        if label.is_empty() { missing = true; continue }
+        if birth { if m.alias is .Some(a) {
+            learned += label.len() + 96
+            let entry = Known { name: label.clone(), kind }
+            n.nodes.with_value_mut(slot) { mut x => x.names.insert(a, entry.clone()) }
+        } }
+        // Controls of the node itself, such as "Node Control/Rebirth", and its counter are not readings.
+        if label.starts_with("Node Control/") || label == "bdSeq" { continue }
+        out.push_byte(if out.is_empty() { '{' } else { ',' })
+        aorta.route.push_json_text(std.bytes.of_str(label), mut out)
+        out.push_byte(':')
+        push_value(b, m, kind, mut out)
+    }
+    n.bytes += learned
+    if missing && now_ms >= n.nodes.values_view()[slot].asked_ms + PATIENCE_MS {
+        n.nodes.with_value_mut(slot) { mut x => x.asked_ms = now_ms }
+        let t = std.bytes.of_str(PREFIX)
+        t.push_bytes(group)
+        t.push_bytes("/NCMD/")
+        t.push_bytes(name)
+        n.wanted.push(move t)
+    }
+    if out.is_empty() { return .None }
+    out.push_byte('}')
+    .Some(ts)
+}
+
+/// The message that asks a node to repeat its birth: `Node Control/Rebirth` set to true.
+pub fn rebirth(now_ms: u64) -> Vec<u8> {
+    let m = std.bytes.Bytes.new()
+    let name = "Node Control/Rebirth"
+    m.push_byte(0x0a)
+    m.push_byte(name.len().to_u8())
+    m.push_str(name)
+    m.push_bytes([0x20, 11, 0x70, 1]) // a boolean, and it is true
+    let p = std.bytes.Bytes.new()
+    p.push_byte(0x08)
+    let t = now_ms
+    while t >= 0x80 {
+        p.push_byte((t & 0x7f).to_u8() | 0x80)
+        t = t >> 7
+    }
+    p.push_byte(t.to_u8())
+    p.push_byte(0x12)
+    p.push_byte(m.len().to_u8())
+    p.push_bytes(m)
+    p.into_vec()
+}

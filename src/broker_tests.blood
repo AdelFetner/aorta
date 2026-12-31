@@ -8,7 +8,7 @@ priv struct Rig {
 
 priv fn rig_with(move limits: Limits) -> Rig {
     let key = std.crypto.SipKey.from_bytes(b"0123456789abcdef")
-    Rig { b: Broker.new(key, move limits, [], true, aorta.flow.Flows.new([], [])) }
+    Rig { b: Broker.new(key, move limits, [], true, aorta.flow.Flows.new(key, [])) }
 }
 priv fn rig() -> Rig { rig_with(Limits {}) }
 
@@ -276,7 +276,7 @@ test "a slow subscriber loses QoS 0 messages instead of growing" {
 
 test "passwords" {
     let key = std.crypto.SipKey.from_bytes(b"0123456789abcdef")
-    let r = Rig { b: Broker.new(key, Limits {}, [User { name: "u", password: "p" }], false, aorta.flow.Flows.new([], [])) }
+    let r = Rig { b: Broker.new(key, Limits {}, [User { name: "u", password: "p" }], false, aorta.flow.Flows.new(key, [])) }
     for (user, password, code) in [("u", "p", 0u8), ("u", "x", 5), ("x", "p", 5), ("", "", 5)] {
         let c = r.b.open(0)
         let out = std.bytes.Bytes.new()
@@ -402,7 +402,7 @@ test "MQTT 5: every matching subscription id comes along" {
 /// What a client may do, as `publish/subscribe`, with the SUBACK code or `-`.
 priv fn powers(move access: Access, client: str, topic: str, filter: str) -> str {
     let key = std.crypto.SipKey.from_bytes(b"0123456789abcdef")
-    let r = Rig { b: Broker.new(key, Limits {}, [User { name: "u1", password: "p", access: move access }], false, aorta.flow.Flows.new([], [])) }
+    let r = Rig { b: Broker.new(key, Limits {}, [User { name: "u1", password: "p", access: move access }], false, aorta.flow.Flows.new(key, [])) }
     let c = r.b.open(0)
     let out = std.bytes.Bytes.new()
     aorta.mqtt.push_connect(mut out, aorta.mqtt.Hello { client_id: client.clone(), user: "u1", password: "p" })
@@ -434,7 +434,7 @@ test "access rules bound what a login can reach" {
 
 test "a hashed login waits for its check, and only the first time" {
     let key = std.crypto.SipKey.from_bytes(b"0123456789abcdef")
-    let r = Rig { b: Broker.new(key, Limits {}, [User { name: "u", password: "pbkdf2:1:x:y" }], false, aorta.flow.Flows.new([], [])) }
+    let r = Rig { b: Broker.new(key, Limits {}, [User { name: "u", password: "pbkdf2:1:x:y" }], false, aorta.flow.Flows.new(key, [])) }
     let hello = std.bytes.Bytes.new()
     aorta.mqtt.push_connect(mut hello, aorta.mqtt.Hello { client_id: "c", user: "u", password: "p" })
     aorta.mqtt.push_empty(mut hello, aorta.mqtt.PINGREQ)
@@ -461,7 +461,7 @@ test "a hashed login waits for its check, and only the first time" {
 test "new rules reach clients that are already connected" {
     let key = std.crypto.SipKey.from_bytes(b"0123456789abcdef")
     let old: Vec<User> = [User { name: "a", password: "1" }, User { name: "b", password: "1" }, User { name: "c", password: "1" }, User { name: "d", password: "1" }]
-    let r = Rig { b: Broker.new(key, Limits {}, move old, true, aorta.flow.Flows.new([], [])) }
+    let r = Rig { b: Broker.new(key, Limits {}, move old, true, aorta.flow.Flows.new(key, [])) }
     let conns: Vec<u32> = []
     for name in ["a", "b", "c", "d", ""] {
         let c = r.b.open(0)

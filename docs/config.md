@@ -225,3 +225,17 @@ The log says when a reading is left out, and `/metrics` counts them in `aorta_up
 A field that always changes, such as a counter or a time, defeats `on_change`: leave it out with `fields`. Skipped readings still reach local subscribers.
 
 Templates know `{1}`, `{2}`... for topic levels, `{topic}` and `{device}`. A payload that is an array makes one reading per element.
+
+### Sparkplug B
+
+Messages on `spBv1.0/...` are Sparkplug B, and routes see them as JSON. There is nothing to turn on:
+
+```toml
+[[route]]
+from = "spBv1.0/+/DDATA/+/+"   # or spBv1.0/# for the births too
+to = "cloud"
+device = "{4}-{5}"             # edge node and device
+fields = ["Motor/Speed as speed"]
+```
+
+Devices may send numbers instead of names once they have introduced themselves. If aorta started after that, it asks them to do so again (`Node Control/Rebirth`). Tables, templates and files read as `null`. Uplinks with `format = "raw"` get the original bytes.

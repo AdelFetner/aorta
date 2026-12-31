@@ -1,0 +1,55 @@
+namespace aorta.sparkplug
+
+priv fn nodes() -> Nodes { Nodes.new(std.crypto.SipKey.from_bytes(b"0123456789abcdef")) }
+
+priv fn read(mut n: Nodes, topic: str, payload: [u8], now: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    match (try n.read(topic, payload, now, mut out)) {
+        .Ok(.Some(ts)) => "$ts ${out.to_str() ?? "?"}"
+        .Ok(.None) => "nothing"
+        .Err(_) => "bad"
+    }
+}
+
+/// Time 5, and one metric: name "ab", alias 3, an 8-bit signed -2.
+priv const BIRTH: [u8; 20] = b"\x08\x05\x12\x10\x0a\x02ab\x10\x03\x20\x01\x50\xfe\xff\xff\xff\x0f\x18\x01"
+/// The same metric by its alias alone, now 7.
+priv const DATA: [u8; 8] = b"\x08\x06\x12\x04\x10\x03\x50\x07"
+
+test "names are learned once and used from then on" {
+    let n = nodes()
+    assert read(mut n, "spBv1.0/g/NDATA/n", DATA, 40_000) == "nothing"
+    assert n.wanted == [std.bytes.of_str("spBv1.0/g/NCMD/n")]
+    // One question is enough for a while.
+    assert read(mut n, "spBv1.0/g/NDATA/n", DATA, 41_000) == "nothing" && n.wanted.len() == 1
+    assert read(mut n, "spBv1.0/g/NBIRTH/n", BIRTH, 42_000) == "5 {\"ab\":-2}"
+    assert read(mut n, "spBv1.0/g/DDATA/n/d", DATA, 43_000) == "6 {\"ab\":7}"
+    // Another node's numbers mean something else.
+    assert read(mut n, "spBv1.0/g/NDATA/other", DATA, 44_000) == "nothing" && n.wanted.len() == 2
+    assert read(mut n, "spBv1.0/g/NCMD/n", DATA, 45_000) == "nothing"
+}
+
+test "what it asks can be read back" {
+    let n = nodes()
+    let m = rebirth(300)
+    let at: u64 = 0
+    assert next(m, mut at)? is .Some(f) && f.bits == 300
+    let .Some(f) = next(m, mut at)? else { assert false; return }
+    let x = metric(m.view_of()[f.from..f.to])?
+    assert x.name == .Some("Node Control/Rebirth") && x.kind == 11 && x.value.bits == 1 && at == m.len()
+    assert read(mut n, "spBv1.0/g/NBIRTH/n", m, 0) == "nothing"
+}
+
+test "any bytes give valid JSON or nothing" (seed: u64, mut t: std.Tape) {
+    let n = nodes()
+    let kinds: [str; 4] = ["NBIRTH", "NDATA", "DBIRTH", "DDATA"]
+    for _ in 0..t.pick(8) {
+        let b = if t.pick(2) == 0 { BIRTH.to_vec() } else { DATA.to_vec() }
+        for _ in 0..t.pick(4) { let i = t.pick(b.len()); b[i] = t.pick(256).to_u8() }
+        for _ in 0..t.pick(12) { b.push(t.pick(256).to_u8()) }
+        let said = read(mut n, "spBv1.0/g/${kinds[t.pick(4)]}/n", b, 0)
+        let brace = said.find("{") ?? continue
+        let text = said[brace..].clone()
+        assert std.json.Cursor.new(text).raw()?.len() == text.len()
+    }
+}

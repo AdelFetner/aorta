@@ -1087,7 +1087,10 @@ pub fn Broker.relay(mut b: Broker, topic: [u8], payload: [u8], old: bool, now: u
 }
 
 priv fn publish(mut b: Broker, topic: [u8], payload: [u8], props: [u8], how: Pub, now: u64) {
-    if now < b.watch_until { note(mut b, topic, payload, now) }
+    let translated = b.flows.translate(topic, payload)
+    if now < b.watch_until {
+        if translated && b.flows.translation().len() > 0 { let text = b.flows.translation().to_vec(); note(mut b, topic, text, now) } else { note(mut b, topic, payload, now) }
+    }
     if how.retain {
         if payload.is_empty() {
             let _ = b.retained.remove(topic.to_vec())
@@ -1112,7 +1115,7 @@ priv fn publish(mut b: Broker, topic: [u8], payload: [u8], props: [u8], how: Pub
         let t = hits[at]
         at += 1
         if t.flags & ROUTE != 0 {
-            b.flows.offer(t.owner & ~ROUTE_BIT, topic, payload)
+            b.flows.offer(t.owner & ~ROUTE_BIT, topic, payload, translated)
             continue
         }
         if t.flags & TAP != 0 {

@@ -716,6 +716,39 @@ def test_opcua_encrypted(tmp):
     s.stop()
 
 
+def test_sparkplug(tmp):
+    if not importlib.util.find_spec("pysparkplug"):
+        return "skipped, for want of pip install pysparkplug"
+    import pysparkplug as sp
+    cloud = MqttCloud(free_port())
+    a = Aorta(tmp, f'[[uplink]]\nname = "cloud"\nurl = "mqtt://127.0.0.1:{cloud.port}"\n[[route]]\nfrom = "spBv1.0/+/DDATA/+/+"\nto = "cloud"\ntopic = "{{device}}"\ndevice = "{{4}}-{{5}}"\n')
+    c = Client(a.port, "node")
+    T = sp.DataType
+    m = lambda name, kind, value, alias=None: sp.Metric(timestamp=1767225600123, name=name, datatype=kind, value=value, alias=alias)
+
+    def send(kind, payload, tail=""):
+        c.publish(f"spBv1.0/plant/{kind}/edge{tail}", payload.encode(), 1)
+
+    def readings():
+        return [(t, json.loads(b)) for t, b in cloud.got]
+
+    c.subscribe("spBv1.0/plant/NCMD/edge")
+    data = lambda *ms: sp.DData(timestamp=1767225600456, seq=1, metrics=ms)
+    # Numbers whose names nobody sent yet: aorta asks for them.
+    send("DDATA", data(sp.Metric(timestamp=1, name=None, datatype=T.FLOAT, value=1.5, alias=7)), "/pump")
+    assert until(lambda: c.heard)
+    asked = sp.NCmd.decode(c.heard[0][1])
+    assert [(x.name, x.value) for x in asked.metrics] == [("Node Control/Rebirth", True)]
+    born = [m("Motor/Speed", T.FLOAT, 1.5, 7), m("Level", T.INT16, -12, 8), m("Total", T.UINT64, 2**63 + 5, 9), m("Label", T.STRING, 'a "b"', 10), m("On", T.BOOLEAN, True, 11)]
+    send("DBIRTH", sp.DBirth(timestamp=1767225600123, seq=0, metrics=born), "/pump")
+    send("DDATA", data(*[sp.Metric(timestamp=1, name=None, datatype=x.datatype, value=x.value, alias=x.alias) for x in born]), "/pump")
+    assert until(lambda: readings())
+    topic, got = readings()[0]
+    assert topic == "edge-pump" and got["ts"] == 1767225600456, got
+    assert got["values"] == {"Motor/Speed": 1.5, "Level": -12, "Total": 2**63 + 5, "Label": 'a "b"', "On": True}, got
+    a.stop()
+
+
 def http(port, method, path, body=None, headers={}):
     import http.client
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
