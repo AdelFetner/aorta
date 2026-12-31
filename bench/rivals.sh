@@ -22,6 +22,7 @@ port_up() { for _ in $(seq 300); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/nul
 
 broker() { start mosquitto -c "$R/mq/ingress.conf"; port_up 1883; }
 case $name in
+  mosquitto)        broker ;;
   mosquitto-bridge) start mosquitto -c "$R/mq/bridge.conf"; port_up 1883 ;;
   thingsboard)      broker; export TB_GW_CONFIG_DIR=$R/tbconf/; start "$R/tb/bin/thingsboard-gateway" ;;
   node-red)         broker; start node "$R/nr/node_modules/node-red/red.js" -u "$R/nrdata" ;;

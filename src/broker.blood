@@ -690,7 +690,7 @@ priv fn publish(mut b: Broker, topic: [u8], payload: [u8], props: [u8], how: Pub
     }
     for t in hits {
         if t.flags & ROUTE != 0 {
-            b.flows.offer(t.owner & ~ROUTE_BIT, topic, payload, now)
+            b.flows.offer(t.owner & ~ROUTE_BIT, topic, payload)
         } else {
             if t.flags & NO_LOCAL != 0 && t.owner == how.from { continue }
             let retain = how.retain && t.flags & AS_PUBLISHED != 0

@@ -229,6 +229,7 @@ func main() {
 	pids := flag.String("pids", "", "comma-separated gateway pids to meter")
 	ready := flag.Duration("ready", 60*time.Second, "how long to wait for the first reading to come through")
 	stop := flag.Bool("stop", true, "stop at the first step that loses readings")
+	subscribe := flag.String("subscribe", "", "measure a broker instead: subscribe to every device at this address")
 	maxLoss := flag.Float64("max-loss", 1, "percentage of lost readings that ends the ramp")
 	flag.Parse()
 
@@ -251,6 +252,35 @@ func main() {
 		s.scan(b)
 		w.WriteHeader(204)
 	}))
+
+	if *subscribe != "" {
+		var c net.Conn
+		var r *bufio.Reader
+		for t := 0; t < 50; t++ {
+			if c, r, err = dialMQTT(*subscribe, "load-sub"); err == nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		r = bufio.NewReaderSize(r, 1<<18)
+		c.Write(packet(0x82, append(append([]byte{0, 1}, mqttString("devices/#")...), 0)))
+		go func() {
+			var buf []byte
+			for {
+				h, p, err := readPacket(r, buf)
+				if err != nil {
+					log.Fatal("subscriber: ", err)
+				}
+				buf = p
+				if h>>4 == 3 {
+					s.scan(p[2+int(binary.BigEndian.Uint16(p)):])
+				}
+			}
+		}()
+	}
 
 	type dev struct {
 		c     net.Conn
