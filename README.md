@@ -100,3 +100,7 @@ aorta --check aorta.toml && aorta aorta.toml
 - [Design](docs/design.md)
 - [Switchblade extension](extras/switchblade)
 - [Changelog](CHANGELOG.md)
+
+## License
+
+[MIT](LICENSE). What it is built with: [notices](THIRD-PARTY-NOTICES.txt).
