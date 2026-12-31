@@ -3,10 +3,26 @@ namespace aorta.modbus
 priv fn point(name: str, address: u16, kind: Type) -> Point { Point { name: name.clone(), address, kind } }
 
 priv fn device(move points: Vec<Point>, max_gap: u64) -> Device {
-    let d = Device.new(Config { name: "plc", host: "h", topic: "t", points: move points, max_gap })
+    ready_device(Config { name: "plc", host: "h", topic: "t", points: move points, max_gap })
+}
+
+priv fn ready_device(move cfg: Config) -> Device {
+    let d = Device.new(move cfg)
     d.dialing(0)
     d.connected(0)
     d
+}
+
+/// What there is to publish, as `topic body` lines, and forgets it.
+priv fn heard(mut d: Device) -> str {
+    let out = std.bytes.Bytes.new()
+    for m in std.mem.take(mut d.ready) {
+        if !out.is_empty() { out.push_byte('\n') }
+        out.push_str(m.topic)
+        out.push_byte(' ')
+        out.push_bytes(m.body)
+    }
+    out.to_str() ?? "?"
 }
 
 /// Answers the request in `tx` with `data`.
@@ -69,9 +85,9 @@ test "a poll reads every block and makes one reading" {
     d.step(0)?
     assert d.tx.view_of().eq(b"\x00\x01\x00\x00\x00\x06\x01\x01\x00\x09\x00\x01")
     reply(mut d, b"\x01")?
-    assert !d.ready && d.tx.view_of().eq(b"\x00\x02\x00\x00\x00\x06\x01\x03\x00\x00\x00\x02")
+    assert d.ready.is_empty() && d.tx.view_of().eq(b"\x00\x02\x00\x00\x00\x06\x01\x03\x00\x00\x00\x02")
     reply(mut d, b"\x00\x2a\x00\x04")?
-    assert d.ready && d.body.to_str()? == "{\"run\":true,\"t\":42,\"alarm\":true}"
+    assert heard(mut d) == "t {\"run\":true,\"t\":42,\"alarm\":true}"
     // The next one waits its turn.
     d.step(999)?
     assert d.tx.is_empty()
@@ -86,7 +102,7 @@ test "a refused block costs only its own values" {
     d.rx.push_bytes(b"\x00\x01\x00\x00\x00\x03\x01\x83\x02")
     d.input(1)?
     reply(mut d, b"\x00\x07")?
-    assert d.ready && d.body.to_str()? == "{\"b\":7}" && d.error.contains("no such address")
+    assert heard(mut d) == "t {\"b\":7}" && d.error.contains("no such address")
 }
 
 test "silence, nonsense and stale answers" {
@@ -96,7 +112,7 @@ test "silence, nonsense and stale answers" {
     // An answer to an earlier transaction is skipped.
     d.rx.push_bytes(b"\x00\x09\x00\x00\x00\x05\x01\x03\x02\x00\x01")
     assert (try d.input(1)) is .Ok(_)
-    assert !d.ready
+    assert d.ready.is_empty()
     d.rx.push_bytes(b"HTTP/1.1 400")
     assert (try d.input(1)) is .Err(_)
 }
@@ -113,4 +129,90 @@ test "random answers never trap" (seed: u64, mut t: std.Tape) {
         if (try d.input(i * 1000)) is .Err(_) { d.connected(i * 1000) }
     }
     assert d.rx.len() < 300
+}
+
+priv fn writable(name: str, address: u16, kind: Type) -> Point { Point { name: name.clone(), address, kind, write: true } }
+
+test "the checksum from the standard" {
+    assert crc16(b"\x01\x03\x00\x00\x00\x0a") == 0xcdc5
+}
+
+test "RTU: units share a line, noise is skipped, and a dead unit costs only itself" {
+    let ps: Vec<Point> = [Point { name: "a", address: 0, unit: 1 }, Point { name: "b", address: 0, unit: 2 }, Point { name: "c", address: 0, unit: 3 }]
+    let d = ready_device(Config { name: "bus", host: "", topic: "m/{unit}", points: move ps, rtu: true })
+    d.step(10)?
+    assert d.tx.view_of().eq(b"\x01\x03\x00\x00\x00\x01\x84\x0a")
+    d.tx.clear()
+    // Two bytes of noise, then the answer in two halves.
+    d.rx.push_bytes(b"\x00\xff\x01\x03\x02")
+    d.input(12)?
+    d.rx.push_bytes(b"\x00\x2a\x39\x9b")
+    d.input(13)?
+    // The line rests before the next request.
+    assert d.tx.is_empty()
+    d.step(16)?
+    assert d.tx.byte(0) == 2
+    d.tx.clear()
+    d.step(2016)?
+    d.step(2019)?
+    assert d.tx.byte(0) == 3 && d.error.contains("unit 2")
+    let answer: Vec<u8> = b"\x03\x03\x02\x00\x07"
+    answer.push_u16_le(crc16(answer))
+    d.rx.push_bytes(answer)
+    d.input(2020)?
+    assert heard(mut d) == "m/1 {\"a\":42}\nm/3 {\"c\":7}"
+}
+
+/// The request a command makes for one point, or nothing.
+priv fn write_of(p: Point, value: str) -> Vec<u8> { encode(p, std.json.Cursor.new(value)) ?? [] }
+
+test "what a write puts in the registers" {
+    let r = writable("x", 5, .U16)
+    assert write_of(r, "258") == b"\x06\x00\x05\x01\x02"
+    assert write_of(Point { kind: .I16, scale: 0.1, ..r.clone() }, "-1.5") == b"\x06\x00\x05\xff\xf1"
+    assert write_of(Point { kind: .F32, ..r.clone() }, "21.3") == b"\x10\x00\x05\x00\x02\x04\x41\xaa\x66\x66"
+    assert write_of(Point { kind: .F32, swapped: true, ..r.clone() }, "21.3") == b"\x10\x00\x05\x00\x02\x04\x66\x66\x41\xaa"
+    assert write_of(Point { kind: .U64, ..r.clone() }, "18446744073709551615") == b"\x10\x00\x05\x00\x04\x08\xff\xff\xff\xff\xff\xff\xff\xff"
+    assert write_of(Point { table: .Coil, kind: .Bool, ..r.clone() }, "true") == b"\x05\x00\x05\xff\x00"
+    // Better nothing than something else.
+    for bad in ["65536", "-1", "1.5", "\"5\"", "null", "true"] { assert write_of(r, bad).is_empty() }
+}
+
+test "whatever is written reads back the same" (seed: u64, mut t: std.Tape) {
+    let kinds: [Type; 7] = [.U16, .I16, .U32, .I32, .U64, .I64, .F64]
+    let p = Point { name: "x", address: 0, kind: kinds[t.pick(7)], swapped: t.pick(2) == 1, scale: [1.0f64, 0.1, 0.01, 0.5][t.pick(4)] }
+    let value = scaled(t.pick(30_000).to_f64(), p)
+    let pdu = write_of(p, "$value")
+    assert !pdu.is_empty()
+    let words: [u8] = if pdu[0] == 6 { pdu.view_of()[3..] } else { pdu.view_of()[6..] }
+    let out = std.bytes.Bytes.new()
+    assert push_value(p, words, mut out)
+    assert std.num.parse_f64(out.to_str()?)? == value
+}
+
+test "a command is answered once everything is written" {
+    let d = device([writable("a", 0, .U16), writable("b", 9, .U16), point("c", 20, .U16)], 0)
+    d.command("t/set", "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"a\":-1}")
+    assert d.ready.is_empty()
+    d.step(0)?
+    assert d.tx.view_range(7, 12).eq(b"\x06\x00\x00\x00\x01")
+    d.tx.clear()
+    d.rx.push_bytes(b"\x00\x01\x00\x00\x00\x06\x01\x06\x00\x00\x00\x01")
+    d.input(1)?
+    assert d.tx.view_range(7, 12).eq(b"\x06\x00\x09\x00\x02")
+    d.rx.push_bytes(b"\x00\x02\x00\x00\x00\x03\x01\x86\x03")
+    d.input(1)?
+    assert heard(mut d) == "t/set/result {\"ok\":false,\"written\":{\"a\":true},\"failed\":{\"c\":\"there is nothing to write by that name\",\"d\":\"there is nothing to write by that name\",\"a\":\"the value does not fit\",\"b\":\"it does not take that value\"}}"
+}
+
+test "commands do not wait for a machine that is away" {
+    let d = device([writable("a", 0, .U16)], 0)
+    d.command("t/set", "{\"a\":1}")
+    d.step(0)?
+    d.lost("gone", 1)
+    assert heard(mut d) == "t/set/result {\"ok\":false,\"written\":{},\"failed\":{\"a\":\"gone\"}}" && d.queue.is_empty()
+    d.command("t/set", "{\"a\":1}")
+    assert heard(mut d).contains("away")
+    d.command("t/set", "nonsense")
+    assert heard(mut d).contains("not a JSON object")
 }

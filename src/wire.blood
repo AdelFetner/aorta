@@ -27,6 +27,8 @@ pub struct Role {
 
 priv linear struct Sock {
     fd: std.os.Fd
+    /// Set for a serial line, which is read and written differently.
+    line: Option<aorta.serial.Line>
     tls: Option<aorta.tls.Session>
     /// WebSocket bytes that do not make a whole frame yet.
     ws: Option<std.bytes.Bytes>
@@ -70,7 +72,7 @@ pub fn Wires.close(move w: Wires) needs { std.sys.Poll, std.sys.Net, aorta.tls.N
 }
 
 priv fn close_sock(move s: Sock) needs { std.sys.Net, aorta.tls.Native } {
-    let Sock { fd, tls, ws: _, out: _, out_sent: _ } = move s
+    let Sock { fd, line: _, tls, ws: _, out: _, out_sent: _ } = move s
     if move tls is .Some(t) { t.close() }
     std.sys.Net.close_quiet(move fd)
 }
@@ -86,13 +88,27 @@ pub fn Wires.find(w: Wires, token: std.sys.Token) -> Option<(Key, Role)> {
 pub fn Wires.add(mut w: Wires, move fd: std.os.Fd, role: Role, tls: Option<aorta.tls.Context>, host: str) -> Key
     needs { std.sys.Poll, std.sys.Net, aorta.tls.Native } fails { std.sys.IoError }
 {
+    w.put(move fd, .None, role, tls, host)?
+}
+
+/// Opens and watches a serial line.
+pub fn Wires.add_line(mut w: Wires, s: aorta.modbus.Serial, role: Role) -> Key
+    needs { std.sys.Poll, std.sys.Net, aorta.tls.Native, aorta.serial.Port } fails { std.sys.IoError, std.os.Errno }
+{
+    let line = aorta.serial.open(s)?
+    w.put(std.os.from_raw(line.raw), .Some(line), role, .None, "")?
+}
+
+priv fn Wires.put(mut w: Wires, move fd: std.os.Fd, line: Option<aorta.serial.Line>, role: Role, tls: Option<aorta.tls.Context>, host: str) -> Key
+    needs { std.sys.Poll, std.sys.Net, aorta.tls.Native } fails { std.sys.IoError }
+{
     let out = std.bytes.Bytes.new()
     let session: Option<aorta.tls.Session> = match tls {
         .Some(c) => c.open(host, mut out)
         .None => .None
     }
     let secured = session is .Some(_)
-    let key = Key { k: w.socks.insert(Sock { fd: move fd, tls: move session, ws: .None, out: move out, out_sent: 0 }) }
+    let key = Key { k: w.socks.insert(Sock { fd: move fd, line, tls: move session, ws: .None, out: move out, out_sent: 0 }) }
     let i = slot(key)
     while w.roles.len() <= i { w.roles.push(role); w.writing.push(false) }
     w.roles[i] = role
@@ -158,7 +174,7 @@ pub enum Flow {
 }
 
 /// Appends what arrived to `into`.
-pub fn Wires.receive(mut w: Wires, key: Key, mut into: std.bytes.Bytes) -> Flow needs { std.sys.Net, std.sys.Poll, aorta.tls.Native } {
+pub fn Wires.receive(mut w: Wires, key: Key, mut into: std.bytes.Bytes) -> Flow needs { std.sys.Net, std.sys.Poll, aorta.tls.Native, aorta.serial.Port } {
     let flow: Flow = .Wait
     let scratch = std.mem.take(mut w.scratch)
     let max = w.max_frame
@@ -170,7 +186,13 @@ pub fn Wires.receive(mut w: Wires, key: Key, mut into: std.bytes.Bytes) -> Flow 
     flow
 }
 
-priv fn receive(mut s: Sock, mut scratch: std.bytes.Bytes, max: u64, mut into: std.bytes.Bytes) -> Flow needs { std.sys.Net, aorta.tls.Native } {
+priv fn receive(mut s: Sock, mut scratch: std.bytes.Bytes, max: u64, mut into: std.bytes.Bytes) -> Flow needs { std.sys.Net, aorta.tls.Native, aorta.serial.Port } {
+    if s.line is .Some(l) {
+        return match (try l.receive(mut into)) {
+            .Ok(n) => if n == 0 { .Wait } else { .Done }
+            .Err(e) => .Gone(e.message())
+        }
+    }
     let plain = s.tls is .None && s.ws is .None
     let before = into.len()
     let got: Result<u64, std.sys.IoError> = if plain { try std.sys.Net.recv_upto(s.fd, mut into, READ_CHUNK) } else {
@@ -239,11 +261,11 @@ priv fn Wires.settle(mut w: Wires, key: Key) needs { std.sys.Net, std.sys.Poll }
 }
 
 /// Writes `tx` from `sent` on, and empties it once all of it is out.
-pub fn Wires.send(mut w: Wires, key: Key, mut tx: std.bytes.Bytes, mut sent: u64) -> Flow needs { std.sys.Net, std.sys.Poll, aorta.tls.Native } {
+pub fn Wires.send(mut w: Wires, key: Key, mut tx: std.bytes.Bytes, mut sent: u64) -> Flow needs { std.sys.Net, std.sys.Poll, aorta.tls.Native, aorta.serial.Port } {
     let flow: Flow = .Done
     let blocked = false
     w.socks.update(key.k) { mut s =>
-        flow = if s.tls is .None && s.ws is .None { send_plain(s.fd, tx, mut sent) } else { send_wrapped(mut s, tx, mut sent) }
+        flow = if s.line is .Some(l) { send_line(l, tx, mut sent) } else if s.tls is .None && s.ws is .None { send_plain(s.fd, tx, mut sent) } else { send_wrapped(mut s, tx, mut sent) }
         blocked = flow is .Wait && (!s.out.is_empty() || (s.tls is .None && s.ws is .None))
     } ?? ()
     if flow is .Gone(_) { return flow }
@@ -258,6 +280,16 @@ pub fn Wires.send(mut w: Wires, key: Key, mut tx: std.bytes.Bytes, mut sent: u64
     flow
 }
 
+priv fn send_line(l: aorta.serial.Line, tx: std.bytes.Bytes, mut sent: u64) -> Flow needs { aorta.serial.Port } {
+    while sent < tx.len() {
+        match (try l.send(tx.view_range(sent, tx.len()))) {
+            .Ok(n) => { if n == 0 { return .Wait }; sent += n }
+            .Err(e) => return .Gone(e.message())
+        }
+    }
+    .Done
+}
+
 priv fn send_plain(fd: std.os.Fd, tx: std.bytes.Bytes, mut sent: u64) -> Flow needs { std.sys.Net } {
     while sent < tx.len() {
         match (try std.sys.Net.send_from(fd, tx, sent)) {
@@ -269,7 +301,7 @@ priv fn send_plain(fd: std.os.Fd, tx: std.bytes.Bytes, mut sent: u64) -> Flow ne
 }
 
 /// Wraps a piece at a time, so that a slow peer's backlog stays where its limits are kept.
-priv fn send_wrapped(mut s: Sock, tx: std.bytes.Bytes, mut sent: u64) -> Flow needs { std.sys.Net, aorta.tls.Native } {
+priv fn send_wrapped(mut s: Sock, tx: std.bytes.Bytes, mut sent: u64) -> Flow needs { std.sys.Net, aorta.tls.Native, aorta.serial.Port } {
     loop {
         let f = flush(mut s)
         if !(f is .Done) || sent == tx.len() { return f }
@@ -296,7 +328,7 @@ priv const LEAVE_MS: u64 = 5000
 
 /// Ends our side and lets the other one finish. Closing at once while it is still sending would
 /// reset the connection, and it might never read why we left.
-pub fn Wires.goodbye(mut w: Wires, key: Key, now: u64) needs { std.sys.Net, std.sys.Poll, aorta.tls.Native } {
+pub fn Wires.goodbye(mut w: Wires, key: Key, now: u64) needs { std.sys.Net, std.sys.Poll, aorta.tls.Native, aorta.serial.Port } {
     w.reassign(key, Role { kind: .Leaving, peer: 0 })
     w.leaving.push((key, now + LEAVE_MS))
     w.watch(key, false)
@@ -312,7 +344,7 @@ pub fn Wires.goodbye(mut w: Wires, key: Key, now: u64) needs { std.sys.Net, std.
     } ?? ()
 }
 
-pub fn Wires.listen(mut w: Wires, addr: std.sys.SocketAddr, role: Role) needs { std.sys.Net, std.sys.Poll, aorta.tls.Native } fails { std.sys.IoError } {
+pub fn Wires.listen(mut w: Wires, addr: std.sys.SocketAddr, role: Role) needs { std.sys.Net, std.sys.Poll, aorta.tls.Native, aorta.serial.Port } fails { std.sys.IoError } {
     let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: LISTEN_BACKLOG })?
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
         std.sys.Net.close_quiet(move fd)
@@ -321,7 +353,7 @@ pub fn Wires.listen(mut w: Wires, addr: std.sys.SocketAddr, role: Role) needs { 
     let _ = w.add(move fd, role, .None, "")?
 }
 
-pub fn Wires.bind(mut w: Wires, addr: std.sys.SocketAddr, role: Role) -> Key needs { std.sys.Net, std.sys.Poll, aorta.tls.Native } fails { std.sys.IoError } {
+pub fn Wires.bind(mut w: Wires, addr: std.sys.SocketAddr, role: Role) -> Key needs { std.sys.Net, std.sys.Poll, aorta.tls.Native, aorta.serial.Port } fails { std.sys.IoError } {
     let fd = std.sys.bind_udp(addr)?
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
         std.sys.Net.close_quiet(move fd)
@@ -347,7 +379,7 @@ pub fn Wires.accept(mut w: Wires, listener: Key) -> Option<std.os.Fd> needs { st
 }
 
 /// Throws away what a leaving connection still sends, and closes it when it is done.
-pub fn Wires.discard(mut w: Wires, key: Key) needs { std.sys.Net, std.sys.Poll, aorta.tls.Native } {
+pub fn Wires.discard(mut w: Wires, key: Key) needs { std.sys.Net, std.sys.Poll, aorta.tls.Native, aorta.serial.Port } {
     let gone = false
     let scratch = std.mem.take(mut w.scratch)
     w.socks.update(key.k) { mut s =>
@@ -363,7 +395,7 @@ pub fn Wires.discard(mut w: Wires, key: Key) needs { std.sys.Net, std.sys.Poll, 
 
 /// Wakes listeners that ran out of descriptors, and drops connections that took too long to leave.
 /// Call it every second or so.
-pub fn Wires.tidy(mut w: Wires, now: u64) needs { std.sys.Net, std.sys.Poll, aorta.tls.Native } {
+pub fn Wires.tidy(mut w: Wires, now: u64) needs { std.sys.Net, std.sys.Poll, aorta.tls.Native, aorta.serial.Port } {
     for (key, at) in std.mem.take(mut w.leaving) {
         if !w.socks.contains(key.k) { continue }
         if now >= at { w.drop(key) } else { w.leaving.push((key, at)) }

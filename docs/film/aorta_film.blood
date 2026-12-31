@@ -1,0 +1,315 @@
+/// aorta, the film. One take inside an artery: the flow is stuck behind a clog, the heart pushes, and
+/// everything runs. Path-traced plate and type are rendered apart: --set layer=0 or --set layer=1.
+namespace bloodshot.aorta_film
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+/// Where the clog sits along the vessel, and when it gives way.
+priv const CLOG: f32 = 6.4
+priv const BURST: f32 = 4.6
+priv const CUT: f32 = 10.4
+priv const END: f32 = 14.4
+priv const LENGTH: f32 = 74.0
+priv const SPAN: f32 = 26.0
+priv const CELLS: u64 = 420
+priv const BLOBS: u64 = 64
+
+/// Repeatable noise in 0..1.
+priv fn h(i: u64, salt: u64) -> f32 {
+    let x = (i.wrapping_mul(0x9E3779B97F4A7C15) ^ salt.wrapping_mul(0xC2B2AE3D27D4EB4F)).wrapping_mul(0xD6E8FEB86659FD93)
+    let y = (x ^ (x >> 32)).wrapping_mul(0xD6E8FEB86659FD93)
+    ((y ^ (y >> 32)) & 0xffffff).to_f32() / 16777215.0
+}
+
+priv fn sin(x: f32) -> f32 { std.f32.sin(x) }
+priv fn cos(x: f32) -> f32 { std.f32.cos(x) }
+priv fn clamp01(x: f32) -> f32 { ui.clamp01(x) }
+priv fn smooth(x: f32) -> f32 { let u = clamp01(x); u * u * (3.0 - 2.0 * u) }
+
+/// The middle of the vessel at `s` along it.
+priv fn center(s: f32) -> bloodshot.V3 { v(1.05 * sin(0.17 * s), 0.55 * sin(0.13 * s + 0.8), 0.0 - s) }
+priv fn ahead(s: f32) -> bloodshot.V3 { center(s + 0.05).sub(center(s - 0.05)).unit() }
+
+priv fn radius(s: f32, a: f32) -> f32 {
+    1.16 + 0.055 * sin(3.0 * a + 0.9 * s) + 0.05 * sin(2.0 * a - 1.7 * s) + 0.03 * sin(5.0 * a + 2.6 * s) + 0.022 * sin(9.0 * a - 3.9 * s) + 0.03 * sin(4.4 * s)
+}
+
+/// A point at angle `a` and distance `r` from the middle.
+priv fn place(s: f32, a: f32, r: f32) -> bloodshot.V3 {
+    let f = ahead(s)
+    let right = f.cross(v(0.0, 1.0, 0.0)).unit()
+    let up = right.cross(f)
+    center(s).add(right.mul(cos(a) * r)).add(up.mul(sin(a) * r))
+}
+
+priv fn vessel() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let around: u64 = 112
+    let along: u64 = 760
+    for i in 0..along + 1 {
+        let s = -4.0 + (LENGTH + 4.0) * i.to_f32() / along.to_f32()
+        for j in 0..around + 1 {
+            let a = 6.2831853 * j.to_f32() / around.to_f32()
+            let p = place(s, a, radius(s, a))
+            let da = place(s, a + 0.02, radius(s, a + 0.02)).sub(place(s, a - 0.02, radius(s, a - 0.02)))
+            let ds = place(s + 0.03, a, radius(s + 0.03, a)).sub(place(s - 0.03, a, radius(s - 0.03, a)))
+            let n = da.cross(ds).unit()
+            let inward = center(s).sub(p)
+            m.vertex(p, if n.dot(inward) < 0.0 { n.mul(-1.0) } else { n }, j.to_f32() / around.to_f32(), s * 0.2)
+        }
+    }
+    let row = around + 1
+    for i in 0..along {
+        for j in 0..around {
+            let q = i * row + j
+            m.triangle(q, q + 1, q + row)
+            m.triangle(q + 1, q + row + 1, q + row)
+        }
+    }
+    m
+}
+
+priv fn p(r: f32, y: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, y) }
+
+/// A red blood cell: a disc, thick at the rim and dented in the middle.
+priv fn cell() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe([
+        p(0.0, -0.028), p(0.045, -0.031), p(0.085, -0.043), p(0.12, -0.056), p(0.148, -0.058), p(0.172, -0.047), p(0.187, -0.026), p(0.192, 0.0)
+        p(0.187, 0.026), p(0.172, 0.047), p(0.148, 0.058), p(0.12, 0.056), p(0.085, 0.043), p(0.045, 0.031), p(0.0, 0.028)
+    ], 40)
+}
+
+/// A lump of plaque.
+priv fn lump(seed: u64) -> bloodshot.Mesh3D {
+    let src = bloodshot.Mesh3D.icosphere(1.0, 4)
+    let k = h(seed, 3) * 6.0
+    let out = bloodshot.Mesh3D {}
+    let shape: Vec<bloodshot.V3> = []
+    for i in 0..src.positions.len() {
+        let q = src.positions[i]
+        let d = 1.0 + 0.16 * sin(3.1 * q.x + k) * cos(2.7 * q.y - k) + 0.10 * sin(6.3 * q.z + 2.0 * k) * sin(5.1 * q.x) + 0.05 * sin(13.0 * q.y + k) * sin(11.0 * q.z)
+        shape.push(q.mul(d))
+    }
+    for i in 0..shape.len() { out.vertex(shape[i], src.normals[i], 0.0, 0.0) }
+    for t in 0..src.indices.len() / 3 { out.triangle(src.indices[t * 3].to_u64(), src.indices[t * 3 + 1].to_u64(), src.indices[t * 3 + 2].to_u64()) }
+    out.creased_normals(180.0)
+}
+
+/// The push of each heartbeat: a bump that rises fast and lets go slowly.
+priv fn beat(t: f32) -> f32 {
+    let amount: f32 = 0.0
+    for at in [0.55f32, 1.55, 2.55, 3.55] {
+        let u = t - at
+        if u > 0.0 && u < 0.9 { amount += sin(clamp01(u / 0.14) * 1.5707963) * std.f32.exp(-4.5 * u) }
+    }
+    amount
+}
+
+/// Seconds since the clog gave way.
+priv fn free(t: f32) -> f32 { if t > BURST { t - BURST } else { 0.0 } }
+
+/// How far the blood has moved. Stuck at first, shoved a little by each beat; then it runs, and at the
+/// end it calms down behind the title.
+priv fn flow(t: f32) -> f32 {
+    let q = free(t)
+    let run = 9.0 * (q - 0.32 * (1.0 - std.f32.exp(-q / 0.32)))
+    if t > CUT { return 9.0 * (CUT - BURST - 0.32) + 3.2 * (t - CUT) }
+    0.05 * t + 0.16 * beat(t) + run
+}
+
+priv fn eye_at(t: f32) -> f32 {
+    let q = free(t)
+    if t > CUT { return 34.0 + 0.9 * (t - CUT) }
+    0.2 + 0.56 * std.f32.min(t, BURST) + 5.4 * (q - 0.55 * (1.0 - std.f32.exp(-q / 0.55)))
+}
+
+priv fn camera(t: f32) -> bloodshot.Camera3D {
+    let s = eye_at(t)
+    let kick = std.f32.exp(-5.0 * free(t)) * (if t > BURST { 1.0 } else { 0.0 })
+    let shake = 0.035 * kick
+    let eye = center(s).add(v(0.10 * sin(0.9 * t) + shake * sin(71.0 * t), 0.07 * sin(0.7 * t + 1.0) + shake * sin(57.0 * t + 1.0), 0.0))
+    let aim = center(s + 3.4)
+    let wide = 62.0 + 9.0 * smooth(free(t) / 1.2) - 3.0 * beat(t)
+    bloodshot.Camera3D { eye, target: aim, fov_y_deg: wide, focus_distance: 3.1, lens_radius: 0.022, roll_deg: 4.0 * sin(0.45 * t) }
+}
+
+@derive(Copy)
+pub struct Vein {
+    priv vessel: bloodshot.MeshId
+    priv cell: bloodshot.MeshId
+    priv lumps: [bloodshot.MeshId; 3]
+    priv panel: bloodshot.MeshId
+    priv type_only: bool
+    priv spp: u32
+}
+
+priv fn cell_pose(i: u64, t: f32) -> Option<bloodshot.Transform3D> {
+    // They wait in a crowd that thickens towards the clog.
+    let start = CLOG - 0.75 - SPAN * std.f32.pow(h(i, 1), 1.55)
+    let speed = 0.72 + 0.56 * h(i, 2)
+    let s = start + flow(t) * (if free(t) > 0.0 { speed } else { 1.0 })
+    let cam = eye_at(t)
+    if free(t) > 0.0 || t > CUT {
+        while s > cam + SPAN - 3.0 { s -= SPAN }
+        while s < cam - 3.0 && t > CUT { s += SPAN }
+    }
+    if s < cam + 0.5 || s > LENGTH - 2.0 { return .None }
+    let a = 6.2831853 * h(i, 4) + 0.10 * sin(t + i.to_f32())
+    let r = 0.95 * std.f32.sqrt(h(i, 5))
+    // Leave the lens a little room, and a view of what is in the way.
+    let clear = if t > CUT { 0.30 } else { 0.56 - 0.26 * smooth(free(t) * 1.4) }
+    let close = 1.0 - smooth((s - cam - 0.9) / 3.2)
+    r = r + (clear + (1.0 - clear) * r - r) * std.f32.max(close, 0.35)
+    let axis = v(h(i, 6) - 0.5, h(i, 7) - 0.5, h(i, 8) - 0.5).unit()
+    let spin = 6.28 * h(i, 9) + (0.25 * t + 0.55 * flow(t)) * (h(i, 10) - 0.35)
+    let size = 0.86 + 0.34 * h(i, 11)
+    .Some(bloodshot.Transform3D.at(place(s, a, r)).rotated_about(axis, spin).scaled(size, size, size))
+}
+
+priv fn blob_pose(i: u64, t: f32) -> Option<bloodshot.Transform3D> {
+    let q = free(t)
+    let a = 6.2831853 * h(i, 21)
+    let r = 1.04 * std.f32.pow(h(i, 22), 0.42)
+    let size = 0.19 + 0.17 * h(i, 23)
+    let s = CLOG + 0.55 * (h(i, 24) - 0.5) + 0.05 * beat(t) * (1.0 - r * 0.6)
+    if q > 0.0 {
+        if q > 1.7 { return .None }
+        s += (9.0 + 9.0 * h(i, 25)) * q * (1.0 - 0.12 * q)
+        r = r * (1.0 - 0.35 * smooth(q * 1.5))
+        size = size * (1.0 - smooth((q - 0.35) / 1.3))
+    }
+    if size < 0.01 { return .None }
+    let axis = v(h(i, 26) - 0.5, h(i, 27) - 0.5, h(i, 28) - 0.5).unit()
+    .Some(bloodshot.Transform3D.at(place(s, a, r)).rotated_about(axis, 6.28 * h(i, 29) + 9.0 * q * (h(i, 30) - 0.5)).scaled(size, size * 0.86, size))
+}
+
+priv fn plate(k: Vein, mut s: bloodshot.Scene3D, t: f32, shutter: f32) {
+    let q = free(t)
+    let glow = 0.55 + 0.9 * beat(t) + 2.2 * smooth(q / 0.5)
+    let calm = if t > CUT { 0.6 } else { 1.0 }
+    let t2 = t + shutter
+    s.begin_shutter(camera(t), camera(t2), bloodshot.Trace3D {
+        spp: k.spp, bounces: 4, denoise_passes: 5, coverage_filter: 0.6, sample_key: .Some((t * 1000.0).to_u64())
+        environment: v(0.02, 0.003, 0.004), exposure: 1.0 * calm
+        fog: bloodshot.Fog { density: 0.085, start_m: 2.0, color: v(0.075 * glow, 0.004 * glow, 0.006 * glow), max_opacity: 0.97 }
+    })
+    s.instance(k.vessel, bloodshot.Transform3D {}, bloodshot.Material3D {
+        albedo: v(0.42, 0.034, 0.034), roughness: 0.44, clearcoat: 0.8, coat_roughness: 0.17, coat_ior: 1.38, subsurface: 0.35, subsurface_radius: v(0.20, 0.03, 0.02)
+    })
+    let blood = bloodshot.Material3D { albedo: v(0.60, 0.022, 0.026), roughness: 0.36, clearcoat: 0.7, coat_roughness: 0.2, subsurface: 0.3, subsurface_radius: v(0.10, 0.01, 0.01) }
+    // One in eleven is pale, like a white cell.
+    let bright = bloodshot.Material3D { albedo: v(0.93, 0.86, 0.80), roughness: 0.3, clearcoat: 0.8, coat_roughness: 0.15 }
+    for i in 0..CELLS {
+        let .Some(open) = cell_pose(i, t) else { continue }
+        // A cell that wraps around during the exposure stays put instead of streaking.
+        let close = cell_pose(i, t2) ?? open
+        if close.origin.distance(open.origin) > 1.5 { close = open }
+        s.moving_instance_trs(k.cell, open, close, if i % 11 == 4 { bright } else { blood })
+    }
+    let fat = bloodshot.Material3D { albedo: v(0.80, 0.60, 0.24), roughness: 0.46, clearcoat: 0.45, coat_roughness: 0.3, subsurface: 0.4, subsurface_radius: v(0.12, 0.08, 0.03) }
+    if t < CUT {
+        for i in 0..BLOBS {
+            let .Some(open) = blob_pose(i, t) else { continue }
+            s.moving_instance_trs(k.lumps[i % 3], open, blob_pose(i, t2) ?? open, fat)
+        }
+    }
+    let cam = eye_at(t)
+    let near = 1.25 + 1.5 * smooth(q)
+    s.point_light(k.panel, bloodshot.PointLight3D { position: place(cam + 0.3, 2.1, 0.62), intensity: v(near, near * 0.80, near * 0.68), softening2: 0.02, radius: 0.12 })
+    // A cold lamp on the plaque, so that it reads as the thing in the way.
+    if q < 1.2 && t < CUT {
+        let on = (4.6 + 3.0 * beat(t)) * (1.0 - smooth((q - 0.4) / 0.8))
+        s.point_light(k.panel, bloodshot.PointLight3D { position: place(CLOG - 1.75 + 9.0 * q, 1.2, 0.55), intensity: v(on, on * 0.92, on * 0.74), softening2: 0.02, radius: 0.15 })
+    }
+    // The way out is bright, and shows once the clog is gone.
+    let far = 2.0 + 5.0 * beat(t) + 48.0 * smooth(q / 0.6)
+    s.point_light(k.panel, bloodshot.PointLight3D { position: center(cam + 8.0), intensity: v(far, far * 0.42, far * 0.30), softening2: 0.05, radius: 0.25 })
+}
+
+priv fn white(a: f32) -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, a) }
+
+/// A centred line that rises into place, and leaves when it is told.
+priv fn line(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, text: str, size: f32, face: u8, y: f32, t: f32, from: f32, to: f32) {
+    let a = smooth((t - from) / 0.28) * (1.0 - smooth((t - to) / 0.25))
+    if a <= 0.003 { return }
+    let style = bloodshot.TypeStyle.new(size, face, white(a)).tracking(-0.03)
+    stage.type_line(mut view, key, text, bloodshot.StyledTextSpec { x: 480.0 - style.width(text) * 0.5, y: y + 12.0 * (1.0 - smooth((t - from) / 0.42)), style })
+}
+
+priv fn thousands(n: u64) -> str {
+    let k = n / 1000
+    if k == 0 { return "$n" }
+    let rest = n % 1000
+    let pad = if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }
+    "$k,$pad$rest"
+}
+
+priv fn words(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: f32) {
+    let b = ui.FACE_BOLD
+    let m = ui.FACE_SEMIBOLD
+    line(mut view, mut stage, "a1", "Your IoT gateway", 60.0, b, 352.0, t, 0.35, 4.35)
+    line(mut view, mut stage, "a2", "has clogged arteries.", 60.0, b, 420.0, t, 1.45, 4.35)
+    if t > BURST + 0.35 && t < CUT {
+        // 800,000 a second is what the benchmark in the repository measured.
+        let u = clamp01((t - BURST - 0.35) / 1.5)
+        let n = 800_000.0 * (1.0 - std.f32.pow(1.0 - u, 3.0))
+        let shown: u64 = if u >= 1.0 { 800_000 } else { n.to_u64() }
+        line(mut view, mut stage, "n", thousands(shown), 118.0, b, 176.0, t, BURST + 0.35, 7.55)
+        line(mut view, mut stage, "n2", "readings a second, on one CPU core", 27.0, m, 306.0, t, BURST + 0.7, 7.55)
+        line(mut view, mut stage, "in", "MQTT, Modbus, CoAP and HTTP in.", 46.0, b, 206.0, t, 7.85, CUT - 0.25)
+        line(mut view, mut stage, "out", "Any cloud out.", 46.0, b, 262.0, t, 8.75, CUT - 0.25)
+    }
+    if t >= CUT {
+        line(mut view, mut stage, "t", "aorta", 150.0, b, 142.0, t, CUT + 0.25, 99.0)
+        line(mut view, mut stage, "t2", "An IoT gateway written in Blood", 31.0, m, 312.0, t, CUT + 0.7, 99.0)
+        line(mut view, mut stage, "t3", "github.com/AdelFetner/aorta", 21.0, ui.FACE_MEDIUM, 372.0, t, CUT + 1.15, 99.0)
+    }
+}
+
+impl bloodshot.Painter for Vein {
+    fn draw(k: Vein, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let t = bloodshot.secs(sample.t_ns)
+            if k.type_only { words(mut v, mut stage, t) } else {
+                plate(k, mut stage.scene3d, t, stage.shutter_s)
+                stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.06, bloom_threshold: 1.0, bloom_intensity: 0.10, bloom_radius_px: 22.0, vignette: 0.30 })
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Settings { type_only: bool, spp: u32 }
+
+priv fn controls(mut p: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
+    let layer = p.float(bloodshot.FloatParam { name: "layer", domain: .Look, initial: 0.0, min: 0.0, max: 1.0, help: "0 for the plate, 1 for the type" })?
+    let spp = p.float(bloodshot.FloatParam { name: "spp", domain: .Look, initial: 16.0, min: 1.0, max: 256.0, help: "Paths per pixel" })?
+    Settings { type_only: layer > 0.5, spp: spp.to_u32() }
+}
+
+priv fn film(s: Settings) -> bloodshot.Scene<Vein> fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let rig = Vein {
+        vessel: g.add(vessel()), cell: g.add(cell()), lumps: [g.add(lump(1)), g.add(lump(2)), g.add(lump(3))]
+        panel: g.add(bloodshot.Mesh3D.panel()), type_only: s.type_only, spp: s.spp
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Clogged")
+    seq.seek(bloodshot.ms((BURST * 1000.0).to_u64()))
+    let _ = seq.beat("Burst")
+    seq.seek(bloodshot.ms((CUT * 1000.0).to_u64()))
+    let _ = seq.beat("Title")
+    seq.seek(bloodshot.ms((END * 1000.0).to_u64()))
+    bloodshot.Scene<Vein> {
+        title: "aorta", duration_ns: bloodshot.ms((END * 1000.0).to_u64()), rig: move rig, geometry: move g
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(30), ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?, audio: [], cuts: [bloodshot.ms((CUT * 1000.0).to_u64())]
+    }
+}
+
+priv fn bind(mut p: bloodshot.FilmParams) -> Result<Settings, bloodshot.Error> { try { .Ok(controls(mut p)?) } catch { e => .Err(e) } }
+priv fn build(s: Settings) -> Result<bloodshot.Scene<Vein>, bloodshot.Error> { try { .Ok(film(s)?) } catch { e => .Err(e) } }
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } { bloodshot.run_parametric_cli(std.os.args(), bind, build) }
+}

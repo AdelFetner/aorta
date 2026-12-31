@@ -111,6 +111,8 @@ pub fn metrics(w: aorta.server.World, now: u64) -> str {
         for d in w.devices { out.push_str("aorta_modbus_up{device=\"${d.cfg.name}\"} ${if is_up(d.state) { "1" } else { "0" }}\n") }
         metric(mut out, "modbus_polls_total", "counter", "Finished polls.")
         for d in w.devices { out.push_str("aorta_modbus_polls_total{device=\"${d.cfg.name}\"} ${d.polls}\n") }
+        metric(mut out, "modbus_writes_total", "counter", "Registers and coils written on command.")
+        for d in w.devices { out.push_str("aorta_modbus_writes_total{device=\"${d.cfg.name}\"} ${d.writes}\n") }
         metric(mut out, "modbus_errors_total", "counter", "Refused requests and lost connections.")
         for d in w.devices { out.push_str("aorta_modbus_errors_total{device=\"${d.cfg.name}\"} ${d.errors}\n") }
     }
@@ -179,7 +181,7 @@ pub fn live(w: aorta.server.World, now: u64) -> str {
         if i > 0 { out.push_byte(',') }
         out.push_bytes(if is_up(d.state) { "{\"up\":true" } else { "{\"up\":false" })
         text(mut out, "name", d.cfg.name)
-        text(mut out, "address", "${d.cfg.host}:${d.cfg.port}")
+        text(mut out, "address", if d.cfg.serial.path.is_empty() { "${d.cfg.host}:${d.cfg.port}" } else { d.cfg.serial.path.clone() })
         text(mut out, "topic", d.cfg.topic)
         text(mut out, "error", d.error)
         number(mut out, "polls", d.polls)

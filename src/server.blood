@@ -33,6 +33,8 @@ pub struct World {
     pub recent: aorta.coap.Recent
     pub coap_messages: u64 = 0
     pub version: str = ""
+    /// Which device each broker tap belongs to.
+    pub taps: Vec<u32> = []
     /// Messages received in each of the last seconds, newest last, and the total before.
     pub past: std.VecDeque<u64>
     pub past_total: u64 = 0
@@ -96,7 +98,7 @@ priv struct Desk {
 }
 
 /// All a turn may touch outside the process.
-pub layer Io = { std.sys.Host, aorta.tls.Native }
+pub layer Io = { std.sys.Host, aorta.tls.Native, aorta.serial.Port }
 
 priv const TICK_MS: u64 = 1000
 /// Seconds of history the dashboard opens with.
@@ -134,6 +136,7 @@ pub fn run(move plan: aorta.setup.Plan, file: str, version: str) needs { Io, std
     }
     w.b.strangers = move strangers
     set_routes(mut w, move routes)
+    set_taps(mut w)
 
     // Opened before any other thread exists, so that all of them leave the signals to it.
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
@@ -273,6 +276,7 @@ priv fn turn(
             for c in w.http.idle(now, HTTP_IDLE_MS) { drop_http(d, mut net, mut w, c) }
             net.tidy(now)
         }
+        deliver_commands(mut d, mut w, now)
         if w.devices.len() > 0 && now >= d.devices_due { run_devices(mut d, mut net, mut w, questions, now) }
         // Readings reach the disk before their devices hear that they arrived.
         for i in 0..w.b.flows.uplinks.len() { w.b.flows.uplinks[i].log.sync() }
@@ -404,6 +408,7 @@ priv fn reload(mut cfg: Config, mut d: Desk, mut net: aorta.wire.Wires, mut w: W
     }
     d.devices_due = 0
     set_routes(mut w, move routes)
+    set_taps(mut w)
     w.b.set_users(move users, anonymous, move strangers)
     say("configuration reloaded; $kept of ${d.links.len()} uplinks and devices kept their connection")
 }
@@ -686,6 +691,7 @@ priv fn far_connected(mut d: Desk, mut w: World, i: u64, now: u64) {
 /// Starts connecting, by way of the resolver when there is a host name.
 priv fn dial(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, questions: std.sync.Channel<Question>, now: u64) needs { Io } {
     if is_uplink(w, i) { w.b.flows.uplinks[i].dialing(now) } else { let k = device_at(w, i); w.devices[k].dialing(now) }
+    if !is_uplink(w, i) && !w.devices[device_at(w, i)].cfg.serial.path.is_empty() { return open_line(mut d, mut net, mut w, i, now) }
     let host = far_host(w, i)
     let literal: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_bytes("$host:${far_port(w, i)}")
     if literal is .Some(a) { return connect(mut d, mut net, mut w, i, a, now) }
@@ -696,6 +702,26 @@ priv fn dial(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, quest
         return connect(mut d, mut net, mut w, i, a, now)
     }
     let _ = questions.try_send(Question.Resolve { far: i.to_u32(), epoch: d.epoch, host: move host })
+}
+
+/// A serial line is ready as soon as it is open.
+priv fn open_line(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, now: u64) needs { Io } {
+    let k = device_at(w, i)
+    let path = w.devices[k].cfg.serial.path.clone()
+    let r: Result<aorta.wire.Key, str> = try { .Ok(net.add_line(w.devices[k].cfg.serial, aorta.wire.Role { kind: .Far, peer: i.to_u32() })?) } catch {
+        std.os.Errno { code } => .Err((std.os.Errno { code }).message())
+        std.sys.IoError { kind, .. } => .Err(kind.message())
+    }
+    match r {
+        .Err(why) => lose(mut d, mut net, mut w, i, "cannot open $path: $why", now)
+        .Ok(key) => {
+            d.links[i].key = .Some(key)
+            far_connected(mut d, mut w, i, now)
+            d.links[i].was_up = true
+            d.links[i].said = ""
+            say("${far_name(w, i)} is up")
+        }
+    }
 }
 
 priv fn resolved(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, i: u64, hosts: Vec<str>, now: u64) needs { Io } {
@@ -787,11 +813,38 @@ priv fn read_device(mut net: aorta.wire.Wires, mut w: World, key: aorta.wire.Key
         .Wait => ()
         .Gone(why) => return why.clone()
     }
-    if w.devices[k].ready {
-        w.devices[k].ready = false
-        w.b.publish(w.devices[k].cfg.topic, w.devices[k].body, false, now)
-    }
+    publish_device(mut w, k, now)
     ""
+}
+
+/// Publishes the readings and results a device has ready.
+priv fn publish_device(mut w: World, k: u64, now: u64) {
+    for m in std.mem.take(mut w.devices[k].ready) { w.b.publish(std.bytes.of_str(m.topic), m.body, false, now) }
+}
+
+/// Hands commands to the machines they are for.
+priv fn deliver_commands(mut d: Desk, mut w: World, now: u64) {
+    if w.b.tapped.is_empty() { return }
+    for m in std.mem.take(mut w.b.tapped) {
+        let k = w.taps[m.tap.to_u64()].to_u64()
+        w.devices[k].command(m.topic, m.payload)
+        publish_device(mut w, k, now)
+    }
+    d.devices_due = 0
+}
+
+/// Listens for commands to every device that can be written.
+priv fn set_taps(mut w: World) {
+    let topics: Vec<Vec<u8>> = []
+    let taps: Vec<u32> = []
+    for k in 0..w.devices.len() {
+        for t in w.devices[k].command_topics() {
+            topics.push(std.bytes.of_str(t))
+            taps.push(k.to_u32())
+        }
+    }
+    w.taps = move taps
+    w.b.set_taps(move topics)
 }
 
 /// Lets every Modbus device do what is due, and notes when the next one is.
@@ -800,6 +853,7 @@ priv fn run_devices(mut d: Desk, mut net: aorta.wire.Wires, mut w: World, questi
     for k in 0..w.devices.len() {
         if w.devices[k].wants_dial(now) { dial(mut d, mut net, mut w, base + k, questions, now) }
         if (try w.devices[k].step(now)) is .Err(e) { lose(mut d, mut net, mut w, base + k, e.why, now) }
+        publish_device(mut w, k, now)
         if d.links[base + k].key is .Some(key) && !w.devices[k].tx.is_empty() {
             if net.send(key, mut w.devices[k].tx, mut w.devices[k].sent) is .Gone(why) { lose(mut d, mut net, mut w, base + k, why, now) }
         }

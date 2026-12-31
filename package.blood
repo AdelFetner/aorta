@@ -1,7 +1,7 @@
 /// aorta, an IoT gateway.
 ///
-/// `ffi` is there for TLS alone: `src/native/tls.c` is a thin layer over AWS-LC, which comes
-/// prebuilt and pinned by checksum. Blood's own TLS is neither audited nor able to speak TLS 1.2 or
+/// `ffi` is there for two things. `src/native/serial.c` opens serial lines, and `src/native/tls.c` is
+/// a thin layer over AWS-LC, which comes prebuilt and pinned by checksum. Blood's own TLS is neither audited nor able to speak TLS 1.2 or
 /// present client certificates, and gateways need all three.
 Package {
     name: "aorta"
@@ -11,7 +11,7 @@ Package {
     toolchain: "0.0.28"
     deps: [Dep { name: "toml", source: .Blood, caps: [] }]
     ffi: Ffi {
-        symbols: ["aorta_tls_*"]
+        symbols: ["aorta_tls_*", "aorta_serial_*"]
         archives: [
             Archive {
                 target: "linux-x64"
@@ -30,8 +30,8 @@ Package {
             }
         ]
         common: Link {
-            c_sources: ["src/native/tls.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            c_sources: ["src/native/tls.c", "src/native/serial.c"]
+            c_flags: ["-std=c11", "-D_DEFAULT_SOURCE", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra", "-O2"]
             libs: ["anomaly_awslc_ssl", "anomaly_awslc_crypto"]
         }
     }

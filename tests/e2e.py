@@ -3,7 +3,7 @@
 
 Needs only Python 3 and a built aorta: python3 tests/e2e.py [build/aorta] [name...]
 """
-import base64, json, os, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
+import base64, json, os, random, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -11,10 +11,21 @@ from pathlib import Path
 BIN = sys.argv[1] if len(sys.argv) > 1 else str(Path(__file__).parent.parent / "build/aorta")
 
 
+handed_out = set()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port nobody listens on, below the range the system uses for outgoing connections."""
+    while True:
+        port = random.randrange(20000, 32000)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        if port not in handed_out:
+            handed_out.add(port)
+            return port
 
 
 def until(what, timeout=10):
@@ -335,48 +346,103 @@ def test_unresolvable_host_does_not_stall_devices(tmp):
     a.stop()
 
 
+def crc16(b):
+    c = 0xFFFF
+    for x in b:
+        c ^= x
+        for _ in range(8):
+            c = c >> 1 ^ 0xA001 if c & 1 else c >> 1
+    return struct.pack("<H", c)
+
+
 class Plc:
-    """A Modbus TCP server with 200 holding registers, and coils that alternate."""
+    """Modbus devices with 200 holding registers each, and coils that alternate until written."""
 
-    def __init__(self):
-        self.regs, self.asked = [0] * 200, []
-        self.l = socket.create_server(("127.0.0.1", 0))
-        self.port = self.l.getsockname()[1]
-        threading.Thread(target=self.accept, daemon=True).start()
+    def __init__(self, units=None):
+        self.units, self.banks, self.coils, self.asked = units, {}, {}, []
 
-    def accept(self):
-        while True:
-            c, _ = self.l.accept()
-            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+    def regs(self, unit=7):
+        return self.banks.setdefault(unit, [0] * 200)
+
+    def answer(self, unit, pdu):
+        """The answer to one request, or nothing from a unit that is not there."""
+        if self.units and unit not in self.units:
+            return None
+        fn, at, n = struct.unpack(">BHH", pdu[:5])
+        self.asked.append((unit, fn, at, n))
+        regs = self.regs(unit)
+        if fn == 1:
+            bits = [self.coils.get(at + i, (at + i) % 2) for i in range(n)]
+            data = bytes(sum(b << j for j, b in enumerate(bits[i:i + 8])) for i in range(0, n, 8))
+        elif fn == 5:
+            self.coils[at] = n >> 15
+            return pdu[:5]
+        elif at + (n if fn != 6 else 1) > 200:
+            return bytes([fn | 0x80, 2])
+        elif fn == 6:
+            regs[at] = n
+            return pdu[:5]
+        elif fn == 16:
+            regs[at:at + n] = struct.unpack(f">{n}H", pdu[6:])
+            return pdu[:5]
+        else:
+            data = struct.pack(f">{n}H", *regs[at:at + n])
+        return bytes([fn, len(data)]) + data
+
+    def listen(self):
+        l = socket.create_server(("127.0.0.1", 0))
+
+        def accept():
+            while True:
+                c, _ = l.accept()
+                c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+
+        threading.Thread(target=accept, daemon=True).start()
+        return l.getsockname()[1]
 
     def serve(self, c):
         f = c.makefile("rb")
-        while len(q := f.read(12)) == 12:
-            tid, _, _, unit, fn, at, n = struct.unpack(">HHHBBHH", q)
-            self.asked.append((unit, fn, at, n))
-            if fn == 1:
-                bits = [(at + i) % 2 for i in range(n)]
-                data = bytes(sum(b << j for j, b in enumerate(bits[i:i + 8])) for i in range(0, n, 8))
-            elif at + n > 200:
-                c.sendall(struct.pack(">HHHBBB", tid, 0, 3, unit, fn | 0x80, 2))
-                continue
-            else:
-                data = struct.pack(f">{n}H", *self.regs[at:at + n])
-            out = struct.pack(">HHHBBB", tid, 0, len(data) + 3, unit, fn, len(data)) + data
+        while len(h := f.read(7)) == 7:
+            tid, _, n, unit = struct.unpack(">HHHB", h)
+            pdu = self.answer(unit, f.read(n - 1))
+            out = struct.pack(">HHHB", tid, 0, len(pdu) + 1, unit) + pdu
             # Real devices answer in dribs and drabs.
             c.sendall(out[:5])
             time.sleep(0.005)
             c.sendall(out[5:])
 
+    def serve_line(self, fd):
+        """RTU on a serial line that echoes, as cheap adapters do, with noise before every answer."""
+        buf = b""
+        while True:
+            try:
+                buf += os.read(fd, 256)
+            except OSError:
+                return
+            size = 9 + buf[6] if len(buf) > 6 and buf[1] == 16 else 8
+            if len(buf) < size:
+                continue
+            q, buf = buf[:size], buf[size:]
+            assert crc16(q[:-2]) == q[-2:], q
+            os.write(fd, q + b"\x00\xff\x13")
+            if (pdu := self.answer(q[0], q[1:-2])) is not None:
+                out = bytes([q[0]]) + pdu
+                out += crc16(out)
+                os.write(fd, out[:3])
+                time.sleep(0.003)
+                os.write(fd, out[3:])
+
 
 def test_modbus(tmp):
     plc, cloud = Plc(), MqttCloud(free_port())
-    plc.regs[10:12] = struct.unpack(">2H", struct.pack(">f", 21.3))
-    plc.regs[12] = 65535 - 14
+    port = plc.listen()
+    plc.regs()[10:12] = struct.unpack(">2H", struct.pack(">f", 21.3))
+    plc.regs()[12] = 65535 - 14
     a = Aorta(tmp, f'''
 [[modbus]]
 name = "boiler"
-address = "127.0.0.1:{plc.port}"
+address = "127.0.0.1:{port}"
 unit = 7
 every_ms = 100
 [[modbus.read]]
@@ -411,6 +477,70 @@ to = "cloud"
     n = len(c.heard)
     time.sleep(1)
     assert 8 <= len(c.heard) - n <= 11, len(c.heard) - n
+    a.stop()
+
+
+def test_modbus_commands(tmp):
+    plc = Plc()
+    a = Aorta(tmp, f'''
+[[modbus]]
+name = "oven"
+address = "127.0.0.1:{plc.listen()}"
+unit = 7
+every_ms = 200
+[[modbus.read]]
+name = "setpoint"
+address = 4
+type = "f32"
+write = true
+[[modbus.read]]
+name = "fan"
+table = "coil"
+address = 2
+write = true
+[[modbus.read]]
+name = "serial_number"
+address = 0
+''')
+    c = Client(a.port, "panel")
+    c.subscribe("modbus/oven/#")
+    assert until(lambda: c.heard)
+    c.publish("modbus/oven/set", '{"setpoint": 180.5, "fan": true}', 1)
+    done = lambda: [json.loads(b) for t, b in c.heard if t == "modbus/oven/set/result"]
+    assert until(done)
+    assert done()[0] == {"ok": True, "written": {"setpoint": True, "fan": True}, "failed": {}}
+    assert struct.unpack(">f", struct.pack(">2H", *plc.regs()[4:6]))[0] == 180.5
+    assert until(lambda: json.loads(c.heard[-1][1]) == {"fan": True, "setpoint": 180.5, "serial_number": 0}), c.heard[-1]
+    c.publish("modbus/oven/set", '{"serial_number": 1}', 1)
+    assert until(lambda: len(done()) == 2) and not done()[1]["ok"]
+    assert plc.regs()[0] == 0
+    a.stop()
+
+
+def test_modbus_serial_line(tmp):
+    import pty
+    here, there = pty.openpty()
+    plc = Plc(units=[1, 3])
+    plc.regs(1)[0], plc.regs(3)[0] = 11, 33
+    threading.Thread(target=plc.serve_line, args=(here,), daemon=True).start()
+    a = Aorta(tmp, f'''
+[[modbus]]
+name = "meters"
+serial = "{os.ttyname(there)}"
+baud = 115200
+parity = "even"
+every_ms = 300
+timeout_ms = 60
+topic = "meter/{{unit}}"
+''' + "".join(f'[[modbus.read]]\nname = "kwh"\nunit = {u}\naddress = 0\ntype = "u32"\nword_order = "little"\nwrite = true\n' for u in (1, 2, 3)))
+    c = Client(a.port, "panel")
+    c.subscribe("meter/#")
+    # Unit 2 is not there, and the others do not mind.
+    assert until(lambda: len(c.heard) >= 6), c.heard
+    assert {t: json.loads(b) for t, b in c.heard} == {"meter/1": {"kwh": 11}, "meter/3": {"kwh": 33}}
+    c.publish("meter/3/set", '{"kwh": 65537}', 1)
+    assert until(lambda: plc.regs(3)[:2] == [1, 1]), plc.regs(3)[:2]
+    assert plc.regs(1)[:2] == [11, 0]
     a.stop()
 
 

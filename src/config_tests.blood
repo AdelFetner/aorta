@@ -1,6 +1,6 @@
 namespace aorta.config
 
-priv fn why(text: str) -> str needs { std.sys.Env } {
+priv fn why(text: str) -> str needs { std.sys.Env, aorta.serial.Port } {
     match (try parse(text)) {
         .Ok(_) => "fine"
         .Err(e) => e.why.clone()
@@ -8,7 +8,7 @@ priv fn why(text: str) -> str needs { std.sys.Env } {
 }
 
 test "the smallest useful file" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.Env.Test, aorta.serial.Port } {
         let c = parse("""
             [[uplink]]
             name = "cloud"
@@ -26,7 +26,7 @@ test "the smallest useful file" {
 }
 
 test "secrets come from the environment" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.Env.Test, aorta.serial.Port } {
         std.sys.Env.TestControl.set("TOKEN", "s3cret")
         let c = parse("[[uplink]]\nname=\"a\"\nurl=\"http://h/x\"\npassword=\"<$${TOKEN}>\"\nuser=\"u\"")?
         assert c.uplinks[0].password == "<s3cret>" && c.uplinks[0].headers == ["Authorization: Basic dTo8czNjcmV0Pg=="]
@@ -35,9 +35,14 @@ test "secrets come from the environment" {
 }
 
 test "mistakes are named" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.Env.Test, aorta.serial.Port } {
         let up = "[[uplink]]\nname=\"c\"\nurl=\"mqtt://h\"\n"
-        let cases: [(str, str); 15] = [
+        let cases: [(str, str); 20] = [
+            ("[[modbus]]\nname=\"m\"\naddress=\"h\"", "nothing to read")
+            ("[[modbus]]\nname=\"m\"\nserial=\"/dev/x\"\nbaud=1", "baud must be")
+            ("[[modbus]]\nname=\"m\"\naddress=\"h\"\nbaud=9600", "baud only makes sense")
+            ("[[modbus]]\nname=\"m\"\naddress=\"h\"\ntopic=\"a/{x}\"", "only placeholder")
+            ("[[modbus]]\nname=\"m\"\naddress=\"h\"\n[[modbus.read]]\nname=\"r\"\naddress=1\ntable=\"input\"\nwrite=true", "can be written")
             ("[mqtt]\nlisten = 5", "listen must be a string")
             ("[mqtt]\nlisten = \"nowhere\"", "not \"nowhere\"")
             ("[mqtt]\nlisten = ", "line 2")

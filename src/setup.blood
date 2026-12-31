@@ -11,7 +11,7 @@ pub struct Plan {
 /// Without a file, aorta is a plain broker for this computer.
 priv const DEFAULT: str = "[mqtt]\nlisten = \"127.0.0.1:1883\"\n"
 
-pub fn load(file: str) -> Plan needs { std.sys.Fs, std.sys.Env, aorta.tls.Native } fails { aorta.config.BadConfig, std.sys.IoError, std.Malformed } {
+pub fn load(file: str) -> Plan needs { std.sys.Fs, std.sys.Env, aorta.tls.Native, aorta.serial.Port } fails { aorta.config.BadConfig, std.sys.IoError, std.Malformed } {
     let cfg = aorta.config.parse(if file.is_empty() { DEFAULT } else { std.sys.Fs.read_text(file)? })?
     // Certificates are part of the configuration, so a bad one is found here and not at 3 in the morning.
     let own: Option<aorta.tls.Context> = match cfg.tls {

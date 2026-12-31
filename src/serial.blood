@@ -1,0 +1,38 @@
+/// Serial lines, for Modbus RTU.
+namespace aorta.serial
+
+/// The C layer in `src/native/serial.c`.
+pub shareable extern service Port {
+    priv fn knows(baud: u32) -> i32 = "aorta_serial_knows"
+    priv fn open(path: [u8], baud: u32, parity: u32, stop_bits: u32) -> i32 = "aorta_serial_open"
+    priv fn read(fd: i32, mut out: [u8]) -> i64 = "aorta_serial_read"
+    priv fn write(fd: i32, data: [u8]) -> i64 = "aorta_serial_write"
+}
+
+/// An open line. The descriptor belongs to whoever made an `Fd` of `raw`.
+@derive(Copy)
+pub struct Line { pub raw: i32 }
+
+pub fn knows_baud(baud: u32) -> bool needs { Port } { Port.knows(baud) == 1 }
+
+pub fn open(s: aorta.modbus.Serial) -> Line needs { Port } fails { std.os.Errno } {
+    let fd = Port.open(s.path, s.baud, s.parity.to_u32(), s.stop_bits.to_u32())
+    if fd < 0 { fail std.os.Errno { code: 0 - fd } }
+    Line { raw: fd }
+}
+
+/// Appends what arrived to `into`, and answers how much that was.
+pub fn Line.receive(l: Line, mut into: std.bytes.Bytes) -> u64 needs { Port } fails { std.os.Errno } {
+    let buf: [u8; 512] = [0; 512]
+    let n = Port.read(l.raw, mut buf)
+    if n < 0 { fail std.os.Errno { code: (0 - n).to_i32() } }
+    into.push_bytes(buf[0..n.to_u64()])
+    n.to_u64()
+}
+
+/// Answers how much the line took.
+pub fn Line.send(l: Line, data: [u8]) -> u64 needs { Port } fails { std.os.Errno } {
+    let n = Port.write(l.raw, data)
+    if n < 0 { fail std.os.Errno { code: (0 - n).to_i32() } }
+    n.to_u64()
+}
