@@ -1,0 +1,55 @@
+{
+  "broker": {
+    "host": "127.0.0.1",
+    "port": 1883,
+    "clientId": "tbgw",
+    "version": 5,
+    "maxMessageNumberPerWorker": 10,
+    "maxNumberOfWorkers": 100,
+    "security": {
+      "type": "anonymous"
+    }
+  },
+  "mapping": [
+    {
+      "topicFilter": "devices/+/telemetry",
+      "subscriptionQos": 0,
+      "converter": {
+        "type": "json",
+        "deviceInfo": {
+          "deviceNameExpressionSource": "message",
+          "deviceNameExpression": "${device}",
+          "deviceProfileExpressionSource": "constant",
+          "deviceProfileExpression": "default"
+        },
+        "sendDataOnlyOnChange": false,
+        "timeout": 60000,
+        "attributes": [],
+        "timeseries": [
+          {
+            "type": "double",
+            "key": "temperature",
+            "value": "${temperature}"
+          },
+          {
+            "type": "double",
+            "key": "humidity",
+            "value": "${humidity}"
+          },
+          {
+            "type": "integer",
+            "key": "sent_ns",
+            "value": "${sent_ns}"
+          },
+          {
+            "type": "integer",
+            "key": "seq",
+            "value": "${seq}"
+          }
+        ]
+      }
+    }
+  ],
+  "requestsMapping": {},
+  "id": "00cbe209-f2f6-4c92-b008-779a596d9d28"
+}

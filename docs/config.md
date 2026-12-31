@@ -1,0 +1,97 @@
+# Configuration
+
+aorta reads one TOML file. Any string may contain `${NAME}`, which is replaced from the environment, so secrets stay out of the file. A setting aorta does not know is an error.
+
+Check a file without starting anything: `aorta --check aorta.toml`.
+
+## `[mqtt]`: the broker devices connect to
+
+| Setting | Default | |
+|---|---|---|
+| `listen` | `"0.0.0.0:1883"` | Address and port, or `"off"` |
+| `anonymous` | `true` without users | Whether clients may connect without a login |
+| `max_connections` | `65536` | |
+| `max_packet_kb` | `1024` | Larger packets are refused |
+| `max_queued` | `1000` | Messages kept per client that is away or slow |
+| `session_hours` | `24` | How long an MQTT 3 session outlives its connection |
+
+## `[[user]]`: who may log in
+
+`name` and `password`. As soon as there is one user, strangers are kept out, over MQTT and HTTP alike.
+
+## `[http]` and `[coap]`: other ways in
+
+| Setting | Default | |
+|---|---|---|
+| `listen` | off | Address and port, such as `"0.0.0.0:8080"` or `"0.0.0.0:5683"` |
+| `prefix` | `""` | Put in front of the path to make the topic |
+
+`POST /plant/1` publishes the body on `plant/1`. HTTP also answers `GET /health` and `GET /metrics`, without a login. CoAP has no logins, so it cannot be combined with `anonymous = false`.
+
+## `[[modbus]]`: devices to poll
+
+| Setting | Default | |
+|---|---|---|
+| `name` | required | Letters, digits, `-` and `_` |
+| `address` | required | Host and port; the port is 502 if left out |
+| `unit` | `1` | Unit id |
+| `every_ms` | `1000` | Time between polls |
+| `timeout_ms` | `2000` | |
+| `topic` | `"modbus/<name>"` | Where the reading is published |
+| `max_gap` | `0` | Unwanted registers to read along to save a request. Some devices refuse to |
+
+Each value is a `[[modbus.read]]`:
+
+| Setting | Default | |
+|---|---|---|
+| `name` | required | Its name in the JSON |
+| `address` | required | From 0. A manual that says 40001 means holding register 0 |
+| `table` | `"holding"` | `holding`, `input`, `coil` or `discrete` |
+| `type` | `"u16"` | `bool`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64`, `f32`, `f64` |
+| `scale`, `offset` | `1`, `0` | The value is `raw * scale + offset` |
+| `word_order` | `"big"` | `"little"` when the low word comes first |
+| `bit` | `0` | Which bit of the register, for `bool` |
+
+## `[spool]`: the disk queue
+
+| Setting | Default | |
+|---|---|---|
+| `dir` | none | Without it, readings wait in memory and a restart loses them |
+| `max_mb` | `1024`, or `64` in memory | Per uplink. Past it, the oldest readings go first |
+| `fsync` | `false` | Force every write to the device. Survives a power cut, not only a crash, and costs speed |
+
+## `[[uplink]]`: where readings go
+
+| Setting | Default | |
+|---|---|---|
+| `name` | required | |
+| `url` | required | `mqtt://host[:port]` or `http://host[:port]/path` |
+| `format` | `"json"` | `json`, `thingsboard`, `influx` or `raw` |
+| `batch` | 1 for JSON over MQTT, else 500 | Most readings per message. Above 1, JSON messages are arrays |
+| `user`, `password` | | MQTT login or HTTP basic auth |
+| `timeout` | `15` | Seconds without an answer before reconnecting |
+| `qos` | `1` | MQTT: 0 or 1 |
+| `window` | `64` | MQTT: messages in flight |
+| `client_id` | `"aorta-<name>"` | MQTT |
+| `mqtt_version` | `"3.1.1"` | or `"5"` |
+| `keep_alive` | `30` | MQTT, in seconds |
+| `commands` | `[]` | MQTT: topics to bring down, as `"cloud/filter -> local/topic"` |
+| `headers` | `[]` | HTTP: extra headers, as `"Name: value"` |
+
+There is no batching delay to set. Whatever piled up while the last message was on its way goes out together.
+
+## `[[route]]`: what goes where
+
+| Setting | Default | |
+|---|---|---|
+| `from` | required | Topic filter, with `+` and `#` |
+| `to` | required | Name of an uplink |
+| `topic` | `"{topic}"` | Topic at the cloud. For HTTP, the path; empty means the one in `url` |
+| `device` | the first `+` | Device name, such as `"{2}"` |
+| `device_field` | | Take the device name from this field instead |
+| `time_field` | | Take the time from this field: seconds, ms, µs or ns since 1970 |
+| `fields` | all | Fields to keep: `"a"`, `"a.b"` or `"a.b as c"` |
+| `value_name` | `"value"` | What to call a payload that is a bare value, such as `21.5` |
+| `measurement` | `"readings"` | InfluxDB measurement |
+
+Templates know `{1}`, `{2}`... for topic levels, `{topic}` and `{device}`. A payload that is an array makes one reading per element.
