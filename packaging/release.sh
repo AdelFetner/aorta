@@ -26,4 +26,4 @@ echo "$notes"
 
 git tag -a "$tag" -m "aorta $version"
 git push origin "$tag"
-gh release create "$tag" dist/* --verify-tag --title "aorta $version" --notes "$notes"
+gh release create "$tag" dist/* --verify-tag --latest --title "aorta $version" --notes "$notes"
