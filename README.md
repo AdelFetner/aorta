@@ -4,6 +4,8 @@
 
 If your current gateway has clogged arteries, this is the bypass. Written in [Blood](https://github.com/anomalyco/blood), of course.
 
+[![Eighteen seconds inside an artery: a clog, and then 800,000 readings a second going through](docs/film/preview.webp)](docs/film/aorta.mp4)
+
 > **Status: alpha.** Tested hard, but young, and written in a young language. Settings may still change between versions. See the [changelog](CHANGELOG.md).
 
 ```

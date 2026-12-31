@@ -2,6 +2,10 @@
 
 Versions follow [semver](https://semver.org). While they carry `-alpha`, settings and formats may change from one to the next, and this file says how.
 
+## Unreleased
+
+**New:** a [Switchblade extension](extras/switchblade), to see a gateway and send commands to a machine from your keyboard.
+
 ## 0.1.0-alpha.1
 
 The first release.
