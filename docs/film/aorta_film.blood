@@ -246,7 +246,7 @@ priv fn thousands(n: u64) -> str {
 
 /// What it says over the dashboard, which is cut in between the flow and the title.
 priv fn caption(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: f32) {
-    line(mut view, mut stage, "c", "The dashboard is inside.", 40.0, ui.FACE_BOLD, 462.0, t, 0.3, 3.3)
+    line(mut view, mut stage, "c", "Dashboard included.", 40.0, ui.FACE_BOLD, 462.0, t, 0.3, 3.3)
 }
 
 priv fn words(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: f32) {
@@ -256,11 +256,13 @@ priv fn words(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stag
     line(mut view, mut stage, "a2", "has clogged arteries.", 60.0, b, 420.0, t, 1.45, 4.35)
     if t > BURST + 0.35 && t < CUT {
         // 800,000 a second is what the benchmark in the repository measured.
-        let u = clamp01((t - BURST - 0.35) / 1.5)
+        // By whole frames, or motion blur would smear the digits into each other.
+        let frame = (t * 30.0 + 0.5).floor() / 30.0
+        let u = clamp01((frame - BURST - 0.35) / 1.5)
         let n = 800_000.0 * (1.0 - std.f32.pow(1.0 - u, 3.0))
         let shown: u64 = if u >= 1.0 { 800_000 } else { n.to_u64() }
         line(mut view, mut stage, "n", thousands(shown), 118.0, b, 176.0, t, BURST + 0.35, 7.55)
-        line(mut view, mut stage, "n2", "readings a second, on one CPU core", 27.0, m, 306.0, t, BURST + 0.7, 7.55)
+        line(mut view, mut stage, "n2", "readings a second, on one CPU core", 27.0, m, 319.0, t, BURST + 0.7, 7.55)
         line(mut view, mut stage, "in", "MQTT, Modbus and OPC UA in.", 46.0, b, 206.0, t, 7.85, CUT - 0.25)
         line(mut view, mut stage, "out", "Any cloud out.", 46.0, b, 262.0, t, 8.75, CUT - 0.25)
     }

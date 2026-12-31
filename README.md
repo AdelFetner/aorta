@@ -117,6 +117,7 @@ A device that publishes `{"temperature": 21.5, "gps": {"lat": -32.9}, "debug": 7
 | MQTT 3.1, 3.1.1 and 5 | A full broker: QoS 0, 1 and 2, retained messages, wills, persistent sessions, shared subscriptions. Over TCP, TLS or WebSockets |
 | Modbus | TCP, RTU over TCP, and RTU on serial lines with many units. 16 to 64-bit integers and floats, either word order. Writes registers and coils on command |
 | OPC UA | Subscribes to nodes, so changes arrive as they happen. Every scalar type and arrays. Writes nodes on command. Signed and encrypted connections |
+| Sparkplug B | Over MQTT. Turned into JSON on the way to the cloud, with every value under its name |
 | CoAP | POST or PUT to a path |
 | HTTP and HTTPS | POST or PUT to a path |
 
