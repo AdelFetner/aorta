@@ -2,6 +2,11 @@ namespace aorta
 
 pub const VERSION: str = "0.1.0"
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("aorta $VERSION\n")?
+pub fn main() fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    provide { std.sys.Host } {
+        let key = std.crypto.SipKey.random()?
+        let b = aorta.broker.Broker.new(key, aorta.broker.Limits {}, [], true, aorta.flow.Flows {})
+        let addr = std.sys.SocketAddr.parse_bytes("127.0.0.1:1883")?
+        aorta.server.run(aorta.server.Config { mqtt: .Some(addr) }, mut b)?
+    }
 }
